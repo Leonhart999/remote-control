@@ -86,17 +86,21 @@ class Response:
 class AsgiClient:
     """Minimal HTTP client over ASGI (the console venv has no httpx, so no TestClient)."""
 
-    def __init__(self, app, client):
+    def __init__(self, app, client, host='localhost:8000'):
         self.app = app
         self.client = client
+        self.host = host
 
     async def _call(self, method, path, body, headers):
         path, _, query = path.partition('?')
         data = json.dumps(body).encode() if body is not None else b''
-        hdrs = [(b'host', b'testserver')]
+        hdrs = [(b'host', self.host.encode())]
         if body is not None:
             hdrs.append((b'content-type', b'application/json'))
-        hdrs += [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+        extra = {k.lower(): v for k, v in (headers or {}).items()}
+        if 'host' in extra:
+            hdrs = [h for h in hdrs if h[0] != b'host']
+        hdrs += [(k.encode(), v.encode()) for k, v in extra.items()]
         scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': method,
                  'scheme': 'http', 'path': path, 'raw_path': path.encode(), 'query_string': query.encode(),
                  'root_path': '', 'headers': hdrs, 'client': self.client, 'server': ('testserver', 80)}
@@ -145,6 +149,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(rcwin, 'INTEROP_PATHS', [str(marker)])
     monkeypatch.setenv('FAKE_RC_DIR', str(tmp_path))
     monkeypatch.setenv('PATH', f'{bin_dir}:/usr/bin:/bin')
+    monkeypatch.setattr(backend, 'LOBBY_WAIT', 0)
     rcwin.clear_cache()
 
     class Env:
@@ -271,8 +276,8 @@ def test_same_origin_and_config_pairs():
 
 
 def test_manifest_validation():
-    ok = rcwin.validate_manifest({'version': '0.3.5', 'sha256': 'A' * 64, 'urls': ['http://x', 'https://y/r.exe']})
-    assert ok == {'version': '0.3.5', 'sha256': 'a' * 64, 'urls': ['https://y/r.exe']}
+    ok = rcwin.validate_manifest(dict(SIGNED, urls=['http://x', SIGNED['urls'][0]], sha256='0' * 64, version='v0.3.1'))
+    assert ok == {'version': '0.3.1', 'sha256': '0' * 64, 'urls': [SIGNED['urls'][0]]}
     for bad in ({'version': 'x', 'sha256': 'a' * 64, 'urls': ['https://y']},
                 {'version': '1.0', 'sha256': 'zz', 'urls': ['https://y']},
                 {'version': '1.0', 'sha256': 'a' * 64, 'urls': ['http://y']}, []):
@@ -340,11 +345,18 @@ def test_guard(env):
     local, _ = make_client(env)
     r = local.post('/api/ext/remote_control/launch', headers={'Origin': 'https://evil.example'})
     assert r.status_code == 403 and code_of(r) == 'cross_origin'
-    r = local.post('/api/ext/remote_control/launch', headers={'Origin': 'http://testserver'})
+    r = local.post('/api/ext/remote_control/launch', headers={'Origin': 'http://localhost:8000'})
     assert r.status_code == 200
     assert any('Start-Process' in c for c in env.ps_calls())
-    # reading the status needs no guard
-    assert client.get('/api/ext/remote_control/status').status_code == 200
+    # the status lists connection codes: guarded as well
+    r = client.get('/api/ext/remote_control/status')
+    assert r.status_code == 403 and code_of(r) == 'not_local'
+    # DNS rebinding: a loopback client but a foreign Host (and a matching Origin)
+    r = local.get('/api/ext/remote_control/status',
+                  headers={'Host': 'rc.example:8000', 'Origin': 'http://rc.example:8000'})
+    assert r.status_code == 403 and code_of(r) == 'not_local'
+    for host in ('127.0.0.1:8000', '[::1]:8000', 'localhost'):
+        assert local.get('/api/ext/remote_control/status', headers={'Host': host}).status_code == 200
 
 
 def test_config(env):
@@ -382,6 +394,7 @@ def test_service_and_update_jobs(env):
     p = ctx.jobs.records[0]['params']
     assert p['action'] == 'install' and p['powershell'].endswith('powershell.exe')
     assert code_of(client.post('/api/ext/remote_control/service', json={'action': 'uninstall'})) == 'busy'
+    ctx.jobs.records[0]['state'] = 'succeeded'
     r = client.post('/api/ext/remote_control/update')
     assert r.status_code == 200 and ctx.jobs.records[1]['params']['exe_wsl'] == env.exe
 
@@ -508,3 +521,90 @@ def test_worker_update(env, worker):
     assert code == 0 and res['before'] == '0.3.5' and res['after'] == '0.3.5'
     assert 'updated to 0.3.6' in res['output']
     assert ['update', '-y'] in env.calls()
+
+
+# ---------------------------------------------------------------- review round 1 guards
+
+SIGNED = {'version': '0.3.1', 'sha256': '0' * 64, 'notes': 'test',
+          'urls': ['https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.1/remote-control.exe'],
+          'sig': 'fc107aa84f23e17d30fa3bdf4088801a508d40269e7465e2eb3ce6aa70f24c5319a42156cd07255f733fe97c20832466d13a9c8feb9381510362f2076f27ae0c'}
+
+
+def test_manifest_signature():
+    # the test vector of upstream's update.rs
+    assert rcwin.validate_manifest(SIGNED)['version'] == '0.3.1'
+    for change in ({'version': '0.3.2'}, {'sha256': '1' * 64}, {'sig': '00' * 64}, {'sig': ''}, {'sig': 'zz'}):
+        with pytest.raises(ValueError):
+            rcwin.validate_manifest(dict(SIGNED, **change))
+    with pytest.raises(ValueError):
+        rcwin.validate_manifest(dict(SIGNED, urls=7))
+
+
+def test_ps_quote_unicode_quotes():
+    for q in "'\u2018\u2019\u201a\u201b":
+        assert rcwin.ps_quote(f'C:\\O{q}Neill') == f"'C:\\O{q}{q}Neill'"
+
+
+def test_lobby_detection():
+    assert rcwin.lobby_in(['"D:\\AI\\remote-control.exe" lobby --hidden'])
+    assert rcwin.lobby_in(['"D:\\AI\\remote-control.exe"', ''])
+    assert rcwin.lobby_in(['D:\\AI\\remote-control.exe'])
+    assert not rcwin.lobby_in(['', '"D:\\x.exe" service --key k', 'D:\\AI\\remote-control.exe  shell abc',
+                               '"D:\\AI\\remote-control.exe" view abc --proof-stdin'])
+
+
+def test_parse_saved_devices():
+    text = (f'this device: LEONHART ({ME})\n'
+            f'{PHONE}  HUAWEI ICL-AL20  my computer  192.168.1.5:5000\n'
+            f'{"c" * 64}  PETER PC         trusted  \n')
+    devs = rcwin.parse_devices(text)
+    assert [(d['name'], d['my_computer'], d['status']) for d in devs] == [
+        ('HUAWEI ICL-AL20', True, 'offline'), ('PETER PC', False, 'offline')]
+
+
+def test_no_exe_calls_while_updating(env):
+    client, ctx = make_client(env)
+    assert client.get('/api/ext/remote_control/status').status_code == 200
+    ctx.jobs.records.append({'id': 'u', 'kind': 'update', 'state': 'running', 'params': {}})
+    before = len(env.calls())
+    s = client.get('/api/ext/remote_control/status?refresh=1').json()
+    assert len(env.calls()) == before and s['jobs_active'] == ['update'] and s['node']['id'] == ME
+    for method, path, body in (('POST', '/code', None), ('POST', '/launch', None), ('PUT', '/config', {'lan': True}),
+                               ('POST', '/update', None), ('POST', '/service', {'action': 'install'})):
+        r = client.request(method, '/api/ext/remote_control' + path, json=body)
+        assert r.status_code == 409 and code_of(r) == 'busy', path
+    assert len(env.calls()) == before
+
+
+def test_code_opens_the_lobby_first(env):
+    env.mode(code='rc1TESTCODE')
+    client, _ = make_client(env)
+    assert client.post('/api/ext/remote_control/code').status_code == 200
+    assert any('Start-Process' in c and '-Verb' not in c for c in env.ps_calls())
+
+
+def test_service_refused_while_lobby_runs(env):
+    env.mode(lobby_cmd='"D:\\AI\\remote-control.exe" lobby --hidden')
+    client, ctx = make_client(env)
+    r = client.post('/api/ext/remote_control/service', json={'action': 'install'})
+    assert r.status_code == 409 and code_of(r) == 'lobby_running' and not ctx.jobs.records
+
+
+def test_worker_install_never_overwrites(env, worker, monkeypatch):
+    import hashlib
+    payload = b'MZ fake exe'
+    monkeypatch.setattr(worker.rcwin, 'fetch_manifest', lambda proxy, timeout: {
+        'version': '0.3.5', 'sha256': hashlib.sha256(payload).hexdigest(), 'urls': ['https://a/x.exe']})
+    monkeypatch.setattr(worker.rcwin, 'http_get', fake_download(payload))
+    folder = env.dir / 'inst2'
+    folder.mkdir()
+    victim = env.dir / 'victim.txt'
+    victim.write_text('keep me')
+    (folder / 'remote-control.exe.part').symlink_to(victim)
+    (folder / 'remote-control.exe').write_text('placed meanwhile')
+    code, err = run_job(worker, env.dir / 'job5', 'install',
+                        {'install_dir_wsl': str(folder), 'install_dir_win': 'C:\\x', 'proxy': ''})
+    assert code == 1 and err['code'] == 'plugin.remote_control.already_installed'
+    assert victim.read_text() == 'keep me'
+    assert (folder / 'remote-control.exe').read_text() == 'placed meanwhile'
+    assert not (folder / 'remote-control.exe.part').exists()

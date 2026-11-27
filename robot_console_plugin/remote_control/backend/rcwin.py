@@ -104,9 +104,12 @@ def find_powershell():
     return POWERSHELL_FALLBACK if os.path.isfile(POWERSHELL_FALLBACK) else None
 
 
+PS_QUOTES = "'\u2018\u2019\u201a\u201b"     # PowerShell takes each of these as a single quote
+
+
 def ps_quote(text):
-    """A PowerShell single-quoted string literal."""
-    return "'" + str(text).replace("'", "''") + "'"
+    """A PowerShell single-quoted string literal (every quote character PowerShell knows is doubled)."""
+    return "'" + ''.join(c + c if c in PS_QUOTES else c for c in str(text)) + "'"
 
 
 def ps_script(body):
@@ -202,8 +205,8 @@ async def running_exe():
     return value
 
 
-async def find_exe(setting, install_dir_win):
-    """Locate remote-control.exe. Returns {wsl, win, source, setting_invalid}; wsl/win/source None when absent."""
+def _find_local(setting, install_dir_win):
+    """The part of find_exe that touches the file system and wslpath (blocking: run it in a thread)."""
     out = {'wsl': None, 'win': None, 'source': None, 'setting_invalid': False}
     candidates = []
     if (setting or '').strip():
@@ -223,12 +226,58 @@ async def find_exe(setting, install_dir_win):
         if os.path.isfile(wsl):
             out.update(wsl=wsl, win=to_windows(wsl) or wsl, source=source)
             return out
+    return out
+
+
+def _local_file(win_path):
+    wsl = to_wsl(win_path)
+    return wsl if wsl and os.path.isfile(wsl) else None
+
+
+async def find_exe(setting, install_dir_win):
+    """Locate remote-control.exe. Returns {wsl, win, source, setting_invalid}; wsl/win/source None when absent.
+    Path conversion and file checks run in a thread (wslpath or a stalled drvfs mount must not block the loop)."""
+    out = await asyncio.to_thread(_find_local, setting, install_dir_win)
+    if out['wsl']:
+        return out
     proc = await running_exe()
     if proc:
-        wsl = to_wsl(proc)
-        if wsl and os.path.isfile(wsl):
+        wsl = await asyncio.to_thread(_local_file, proc)
+        if wsl:
             out.update(wsl=wsl, win=proc, source='process')
     return out
+
+
+def lobby_in(command_lines):
+    """True when one of the command lines (Win32_Process.CommandLine) is a Remote Control lobby: started without
+    a command or with `lobby`. The service, its helpers, view, shell and the plugin's short calls have others;
+    processes of other users or SYSTEM show an empty command line and are skipped."""
+    for cmd in command_lines:
+        cmd = cmd.strip()
+        if not cmd:
+            continue
+        if cmd.startswith('"'):
+            end = cmd.find('"', 1)
+            rest = cmd[end + 1:] if end > 0 else ''
+        else:
+            rest = cmd.split(None, 1)[1] if len(cmd.split(None, 1)) > 1 else ''
+        words = rest.split()
+        if not words or words[0] == 'lobby':
+            return True
+    return False
+
+
+async def lobby_running():
+    """True when a Remote Control lobby (window or tray icon) runs for this Windows user; None when unknown."""
+    try:
+        code, out, _ = await powershell(
+            "Get-CimInstance Win32_Process -Filter \"Name='remote-control.exe'\" | "
+            'ForEach-Object { Write-Output ("cmd:" + $_.CommandLine) }', 20)
+    except (OSError, TimeoutError):
+        return None
+    if code != 0:
+        return None
+    return lobby_in([ln[4:] for ln in strip_noise(out).splitlines() if ln.startswith('cmd:')])
 
 
 # ---------------------------------------------------------------- output parsing
@@ -340,10 +389,19 @@ def parse_peek(text, now=None):
 DEVICE_LINE_RE = re.compile(r'^(?P<name>.+?)\s+(?P<status>\S+)\s+(?P<id>[0-9a-f]{64})\s*$')
 
 
+SAVED_DEVICE_RE = re.compile(r'^(?P<id>[0-9a-f]{64})\s+(?P<name>.+?)\s+(?P<role>my computer|trusted)(?:\s.*)?$')
+
+
 def parse_devices(text):
-    """Device list from `devices` (lobby or service running): name, status, id."""
+    """Device list from `devices`: with a lobby or the service running `<name> <status> <id>`, else the saved
+    list `<id>  <name> <my computer|trusted> <addresses>` (status unknown, shown as offline)."""
     out = []
     for line in strip_noise(text).splitlines():
+        m = SAVED_DEVICE_RE.match(line.strip())
+        if m:
+            out.append({'id': m.group('id'), 'name': m.group('name').strip(), 'status': 'offline', 'rtt_ms': None,
+                        'my_computer': m.group('role') == 'my computer', 'listed': True, 'asking': None})
+            continue
         m = DEVICE_LINE_RE.match(line)
         if m:
             out.append({'id': m.group('id'), 'name': m.group('name').strip(), 'status': m.group('status'),
@@ -412,18 +470,109 @@ def http_get(url, proxy='', timeout=20, max_bytes=2 * 1024 * 1024, sink=None, pr
     return digest.hexdigest(), size
 
 
-def validate_manifest(data):
+# Ed25519 key that signs upstream's release manifests (UPDATE_PUBLIC_KEY_HEX in apps/remote-control/src/update.rs);
+# the signed message is canonical_payload() there.
+UPDATE_PUBLIC_KEY = bytes.fromhex('9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686')
+
+
+def manifest_payload(version, sha256):
+    return f'remote-control-update-v1\n{version.strip().lstrip("v")}\n{sha256.strip().lower()}\n'.encode()
+
+
+# Ed25519 signature check (RFC 8032, section 5.1.7), standard library only. Verifying uses no secret, so plain
+# (not constant-time) arithmetic is fine.
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _edd_add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    pa = (y1 - x1) * (y2 - x2) % _P
+    pb = (y1 + x1) * (y2 + x2) % _P
+    pc = 2 * t1 * t2 * _D % _P
+    pd = 2 * z1 * z2 % _P
+    e, f, g, h = pb - pa, pd - pc, pd + pc, pb + pa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _edd_mul(k, pt):
+    q = (0, 1, 1, 0)
+    while k:
+        if k & 1:
+            q = _edd_add(q, pt)
+        pt = _edd_add(pt, pt)
+        k >>= 1
+    return q
+
+
+def _edd_equal(a, b):
+    return (a[0] * b[2] - b[0] * a[2]) % _P == 0 and (a[1] * b[2] - b[1] * a[2]) % _P == 0
+
+
+def _edd_decode(data):
+    if len(data) != 32:
+        return None
+    y = int.from_bytes(data, 'little')
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    if x2 == 0:
+        if sign:
+            return None
+        x = 0
+    else:
+        x = pow(x2, (_P + 3) // 8, _P)
+        if (x * x - x2) % _P:
+            x = x * _SQRT_M1 % _P
+        if (x * x - x2) % _P:
+            return None
+        if (x & 1) != sign:
+            x = _P - x
+    return (x, y, 1, x * y % _P)
+
+
+_G = _edd_decode(bytes.fromhex('5866666666666666666666666666666666666666666666666666666666666666'))
+
+
+def ed25519_verify(public, message, signature):
+    if len(signature) != 64:
+        return False
+    a = _edd_decode(public)
+    r = _edd_decode(signature[:32])
+    s = int.from_bytes(signature[32:], 'little')
+    if a is None or r is None or s >= _L:
+        return False
+    h = int.from_bytes(hashlib.sha512(signature[:32] + public + message).digest(), 'little') % _L
+    return _edd_equal(_edd_mul(s, _G), _edd_add(r, _edd_mul(h, a)))
+
+
+def validate_manifest(data, key=None):
+    """{version, sha256, urls} of a release manifest whose Ed25519 signature checks out; raises ValueError."""
     if not isinstance(data, dict):
         raise ValueError('manifest is not an object')
-    version = str(data.get('version', '')).lstrip('v')
-    sha = str(data.get('sha256', '')).lower()
-    urls = [u for u in data.get('urls') or [] if isinstance(u, str) and u.startswith('https://')]
+    version = str(data.get('version', '')).strip().lstrip('v')
+    sha = str(data.get('sha256', '')).strip().lower()
+    raw_urls = data.get('urls')
+    if not isinstance(raw_urls, list):
+        raise ValueError('manifest has no URL list')
+    urls = [u for u in raw_urls if isinstance(u, str) and u.startswith('https://')]
     if not VERSION_RE.match(version):
         raise ValueError(f'bad version {version!r} in the manifest')
     if not SHA_RE.match(sha):
         raise ValueError('bad sha256 in the manifest')
     if not urls:
         raise ValueError('no https download URL in the manifest')
+    try:
+        sig = bytes.fromhex(str(data.get('sig', '')).strip())
+    except ValueError:
+        sig = b''
+    if not ed25519_verify(key or UPDATE_PUBLIC_KEY, manifest_payload(version, sha), sig):
+        raise ValueError('the manifest signature does not check out')
     return {'version': version, 'sha256': sha, 'urls': urls}
 
 

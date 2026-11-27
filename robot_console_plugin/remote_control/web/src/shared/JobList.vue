@@ -5,7 +5,11 @@ import { computed, reactive, ref, watch } from 'vue'
 import { ElButton, ElDialog, ElEmpty, ElMessage, ElProgress, ElTooltip } from 'element-plus'
 import { ACTIVE, fmtDuration, fmtTime, useKit, type Job } from './kit'
 
-const props = defineProps<{ jobs: Job[]; phaseText?: (job: Job) => string; selected?: string }>()
+const props = defineProps<{
+  jobs: Job[]; phaseText?: (job: Job) => string; selected?: string
+  /** false for jobs that cannot be stopped once started (default: every active job can be cancelled) */
+  cancellable?: (job: Job) => boolean
+}>()
 const emit = defineEmits<{ changed: []; select: [id: string] }>()
 const kit = useKit()
 const logOpen = ref(false)
@@ -111,7 +115,10 @@ const took = (j: Job) => (j.finished && j.started ? fmtDuration(j.finished - j.s
           <ElButton v-if="job.state === 'succeeded'" size="small" text @click="toggleExpand(job)">
             {{ kit.t(isExpanded(job) ? 'common.jobs.collapse' : 'common.jobs.expand') }}
           </ElButton>
-          <ElButton v-if="ACTIVE.includes(job.state)" size="small" text :loading="busy === job.id" @click="act(job, 'cancel')">
+          <ElButton
+            v-if="ACTIVE.includes(job.state) && (!props.cancellable || props.cancellable(job))" size="small" text
+            :loading="busy === job.id" @click="act(job, 'cancel')"
+          >
             {{ kit.t('common.jobs.cancel') }}
           </ElButton>
           <ElButton size="small" text @click="showLog(job)">{{ kit.t('common.jobs.log') }}</ElButton>

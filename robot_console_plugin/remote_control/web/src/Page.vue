@@ -103,6 +103,8 @@ function jobTitle(j: Job) {
 }
 
 const phaseText = (j: Job) => (j.phase ? t(`jobs.phase.${j.phase}`) : '')
+// An update or a service change runs on in Windows once started: stopping the job would only hide it
+const cancellable = (j: Job) => j.kind === 'install'
 
 function expiryText(c: { expires_at: number | null; used?: boolean }) {
   if (c.used) return t('pair.used')
@@ -205,7 +207,7 @@ async function openWindow() {
 }
 
 async function generate() {
-  const out = await act('code', () => kit.request<IssuedCode>('POST', '/code', undefined, 20000))
+  const out = await act('code', () => kit.request<IssuedCode>('POST', '/code', undefined, 40000))
   if (out) {
     issued.value = out
     load(true)
@@ -305,7 +307,7 @@ watch(now, () => {
         <p class="rmc-hint">{{ t('install.elsewhere') }}</p>
       </GlassPanel>
       <GlassPanel :title="t('jobs.title')">
-        <JobList :jobs="shownJobs" :phase-text="phaseText" @changed="refreshJobs" />
+        <JobList :jobs="shownJobs" :phase-text="phaseText" :cancellable="cancellable" @changed="refreshJobs" />
       </GlassPanel>
     </template>
 
@@ -494,7 +496,7 @@ watch(now, () => {
       </GlassPanel>
 
       <GlassPanel :title="t('jobs.title')">
-        <JobList :jobs="shownJobs" :phase-text="phaseText" @changed="refreshJobs">
+        <JobList :jobs="shownJobs" :phase-text="phaseText" :cancellable="cancellable" @changed="refreshJobs">
           <template #result="{ job }">
             <span v-if="job.kind === 'install' && job.result" class="rmc-dim">
               {{ t('jobs.installed', { version: String(job.result.version ?? ''), path: String(job.result.path_win ?? '') }) }}

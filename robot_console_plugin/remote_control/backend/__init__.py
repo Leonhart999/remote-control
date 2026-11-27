@@ -13,8 +13,9 @@ that a phone app or another Windows PC can control this computer. Routes under /
   POST code/revoke {token}   revoke one (ctl revoke)
   PUT  config {...}          change settings (remote-control.exe set ...)
 
-Everything that changes something is accepted only from a loopback client (unless allow_non_local) and only
-without a foreign Origin header, because the console has no login. Standard library + FastAPI only.
+Every route (status too: it lists connection codes) is accepted only from a loopback client with a loopback Host
+header (DNS rebinding) unless allow_non_local, and only without a foreign Origin header, because the console has
+no login. Standard library + FastAPI only.
 """
 import asyncio
 import json
@@ -28,8 +29,21 @@ from . import rcwin
 STATUS_TTL = 3.0
 EXE_TIMEOUT = 8.0
 LOOPBACK = {'127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost'}
+LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '[::1]'}
+QUIET_KINDS = ('update', 'service')   # while these run, remote-control.exe is not started for the status
+LOBBY_WAIT = 2.5                      # seconds for a lobby started by `code` to come up before the code is issued
 CONFIG_SWITCHES = ('public', 'lan', 'boot', 'lock', 'awake')
 ACTIVE = ('queued', 'running')
+
+
+def loopback_host(host):
+    """True when a Host header names this computer by a loopback name (any port)."""
+    host = (host or '').strip().lower()
+    if host.startswith('['):
+        name = host.split(']', 1)[0] + ']'
+    else:
+        name = host.rsplit(':', 1)[0] if host.count(':') == 1 else host
+    return name in LOOPBACK_HOSTS
 
 
 def same_origin(origin, host):
@@ -81,7 +95,8 @@ def setup(ctx):
     def guard(request: Request):
         settings = ctx.settings()
         client = request.client.host if request.client else ''
-        if client not in LOOPBACK and not settings.get('allow_non_local'):
+        if not settings.get('allow_non_local') and (
+                client not in LOOPBACK or not loopback_host(request.headers.get('host'))):
             raise ctx.error(403, 'not_local')
         if not same_origin(request.headers.get('origin'), request.headers.get('host')):
             raise ctx.error(403, 'cross_origin')
@@ -92,6 +107,12 @@ def setup(ctx):
 
     def active_kinds():
         return sorted({j.get('kind') for j in ctx.jobs.list() if j.get('state') in ACTIVE})
+
+    def need_quiet():
+        """Starting remote-control.exe while it updates itself (or while the service is being changed) can
+        delete the staged new exe; changing routes wait for those jobs."""
+        if any(k in QUIET_KINDS for k in active_kinds()):
+            raise ctx.error(409, 'busy')
 
     async def install_dir():
         configured = (ctx.settings().get('install_dir') or '').strip()
@@ -146,9 +167,10 @@ def setup(ctx):
         out['exe'].update(path=found['win'], source=found['source'], setting_invalid=found['setting_invalid'])
         if not found['wsl']:
             return out
-        version, service, peek, ident = await asyncio.gather(
-            quiet(found, '--version'), quiet(found, 'service-status'), quiet(found, 'ctl', 'peek'),
-            quiet(found, 'id'))
+        # `id` first: on a computer without a device key yet, each of these calls would create one
+        ident = await quiet(found, 'id')
+        version, service, peek = await asyncio.gather(
+            quiet(found, '--version'), quiet(found, 'service-status'), quiet(found, 'ctl', 'peek'))
         if version and version[0] == 0:
             out['exe']['version'] = rcwin.parse_version(version[1])
         if service and service[0] == 0:
@@ -171,7 +193,8 @@ def setup(ctx):
 
     async def status(refresh=False):
         async with lock:
-            if refresh or not state['status'] or time.monotonic() - state['at'] > STATUS_TTL:
+            quiet_now = state['status'] and any(k in QUIET_KINDS for k in active_kinds())
+            if not quiet_now and (refresh or not state['status'] or time.monotonic() - state['at'] > STATUS_TTL):
                 if refresh:
                     rcwin.clear_cache()
                 state['status'] = await build_status()
@@ -193,7 +216,8 @@ def setup(ctx):
     # ---------------------------------------------------------- routes
 
     @ctx.router.get('/status')
-    async def get_status(refresh: int = 0):
+    async def get_status(request: Request, refresh: int = 0):
+        guard(request)
         return await status(bool(refresh))
 
     @ctx.router.post('/check_update')
@@ -234,6 +258,7 @@ def setup(ctx):
     @ctx.router.post('/update')
     async def update(request: Request):
         guard(request)
+        need_quiet()
         found = await need_exe()
         ctx.log.info(f'updating {found["win"]}')
         return submit('update', {'exe_wsl': found['wsl'], 'exe_win': found['win']}, 'update', found['win'] or '')
@@ -244,18 +269,21 @@ def setup(ctx):
         action = (body or {}).get('action')
         if action not in ('install', 'uninstall'):
             raise ctx.error(400, 'bad_request', detail='action must be install or uninstall')
+        need_quiet()
         found = await need_exe()
         ps = rcwin.find_powershell()
         if not ps:
             raise ctx.error(500, 'exe_failed', detail='powershell.exe not found')
+        # With a lobby running, the service would start while the lobby holds the device key; the lobby's own
+        # Settings page does the handover. Unknown (None) is let through: the job reports what happens.
+        if await rcwin.lobby_running():
+            raise ctx.error(409, 'lobby_running')
         ctx.log.info(f'{action}-service via an elevated start of {found["win"]}')
         return submit('service', {'action': action, 'exe_win': found['win'], 'powershell': ps},
                       f'service {action}', found['win'] or '')
 
-    @ctx.router.post('/launch')
-    async def launch(request: Request):
-        guard(request)
-        found = await need_exe()
+    async def open_lobby(found):
+        """Starts the lobby; a running one (also in the tray) shows its window instead of a second one."""
         try:
             code, out, err = await rcwin.powershell(f'Start-Process -FilePath {rcwin.ps_quote(found["win"])}', 15)
         except TimeoutError:
@@ -265,12 +293,23 @@ def setup(ctx):
         if code != 0:
             raise ctx.error(500, 'launch_failed', detail=rcwin.short(err or out))
         invalidate()
+
+    @ctx.router.post('/launch')
+    async def launch(request: Request):
+        guard(request)
+        need_quiet()
+        await open_lobby(await need_exe())
         return {'ok': True}
 
     @ctx.router.post('/code')
     async def code(request: Request):
         guard(request)
+        need_quiet()
         found = await need_exe()
+        # A connection code only works while the lobby window is open (closing it voids the codes), and the
+        # phone's first connection is confirmed in that window: open it first.
+        await open_lobby(found)
+        await asyncio.sleep(LOBBY_WAIT)
         rc, out, err = await call(found, 'ctl', 'code')
         text = rcwin.parse_code(out) if rc == 0 else None
         if not text:
@@ -293,6 +332,7 @@ def setup(ctx):
         token = (body or {}).get('token')
         if not isinstance(token, str) or not rcwin.TOKEN_RE.match(token):
             raise ctx.error(400, 'bad_request', detail='token must be 16 hex digits')
+        need_quiet()
         found = await need_exe()
         rc, out, err = await call(found, 'ctl', 'revoke', token)
         if rc != 0 or not rcwin.strip_noise(out).startswith('ok'):
@@ -309,6 +349,7 @@ def setup(ctx):
             pairs = config_pairs(body)
         except ValueError as e:
             raise ctx.error(400, 'bad_request', detail=str(e)) from None
+        need_quiet()
         found = await need_exe()
         rc, out, err = await call(found, 'set', *pairs, timeout=20)
         if rc != 0:

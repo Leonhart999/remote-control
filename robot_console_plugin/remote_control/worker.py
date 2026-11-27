@@ -88,6 +88,27 @@ def download(manifest, job_dir, proxy):
     raise JobError('download_failed', detail='; '.join(errors)[-400:], url=manifest['urls'][-1])
 
 
+def publish(part, target, folder_win):
+    """Moves the staged exe into place without replacing an exe that appeared there meanwhile."""
+    try:
+        os.link(part, target)             # fails when target exists: no overwrite
+        remove(part)
+        return
+    except FileExistsError:
+        remove(part)
+        raise JobError('already_installed', path=folder_win.rstrip('\\') + '\\' + rcwin.EXE_NAME) from None
+    except OSError:
+        pass                              # file system without hard links: check, then rename
+    if os.path.lexists(target):
+        remove(part)
+        raise JobError('already_installed', path=folder_win.rstrip('\\') + '\\' + rcwin.EXE_NAME)
+    try:
+        os.rename(part, target)
+    except OSError:
+        remove(part)
+        raise JobError('file_in_use', path=folder_win) from None
+
+
 def install(params, job_dir):
     proxy = params.get('proxy') or ''
     folder_wsl = params['install_dir_wsl']
@@ -105,23 +126,20 @@ def install(params, job_dir):
     part = target + '.part'
     try:
         os.makedirs(folder_wsl, exist_ok=True)
-        with open(local, 'rb') as src, open(part, 'wb') as dst:
+        remove(part)                      # a stale one (or a link someone left there): unlinked, never followed
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o755)
+        with open(local, 'rb') as src, os.fdopen(fd, 'wb') as dst:
             while True:
                 chunk = src.read(1024 * 1024)
                 if not chunk:
                     break
                 dst.write(chunk)
-        os.chmod(part, 0o755)
     except OSError as e:
         remove(part)
         remove(local)
         raise JobError('download_failed', detail=f'cannot write {folder_win}: {e}'[-400:], url='') from None
     remove(local)
-    try:
-        os.replace(part, target)
-    except OSError:
-        remove(part)
-        raise JobError('file_in_use', path=folder_win) from None
+    publish(part, target, folder_win)
     version = manifest['version']
     try:
         code, out, _ = rcwin.run_sync([target, '--version'], 20)
