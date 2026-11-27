@@ -20,7 +20,7 @@ const { GlassPanel, InfoTip } = RC().ui
 const { jobs, refresh: refreshJobs, onFinished } = useJobs(kit)
 
 const status = ref<Status | null>(null)
-const statusAt = ref(0)          // ms when the shown status was requested
+const statusAt = ref(0)          // ms when the backend took the shown snapshot
 const loadError = ref('')
 const loading = ref(false)
 const acting = ref('')
@@ -102,9 +102,13 @@ function syncForm(s: Status | null) {
 }
 
 function show(s: Status, at = Date.now()) {
+  // Order by when the backend took the snapshot (fetched_at), not by when the answer arrived: a slow answer
+  // (a device action, an older poll) must not replace a newer one or clear a code issued in between
+  const taken = s.fetched_at ? s.fetched_at * 1000 : at
+  if (status.value && taken < statusAt.value) return
   const keepEdits = formDirty.value && status.value?.node
   status.value = s
-  statusAt.value = at
+  statusAt.value = taken
   loadError.value = ''
   if (!keepEdits) syncForm(s)
 }

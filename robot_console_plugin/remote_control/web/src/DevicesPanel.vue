@@ -135,8 +135,15 @@ const latency = (d: Device) => (isOnline(d) && d.rtt_ms != null && d.rtt_ms > 0 
         <template #default="{ row }">
           <span class="rmc-actions">
             <template v-if="row.listed === false">
+              <!-- an incoming request is answered in the banner above (Agree / Decline) -->
               <ElButton
-                v-if="row.asking !== 'out'" size="small" text type="primary" :disabled="!online"
+                v-if="row.asking === 'in'" size="small" text type="primary" :disabled="!online"
+                :loading="busy === `agree-${row.id}`" @click="agree(dev(row))"
+              >
+                {{ t('devices.agree') }}
+              </ElButton>
+              <ElButton
+                v-else-if="row.asking !== 'out'" size="small" text type="primary" :disabled="!online"
                 :loading="busy === `remember-${row.id}`" @click="remember(dev(row))"
               >
                 {{ t('devices.remember') }}

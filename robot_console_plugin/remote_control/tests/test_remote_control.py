@@ -410,9 +410,10 @@ def test_code_and_revoke(env):
     assert r.status_code == 200
     body = r.json()
     assert body['code'] == 'rc1TESTCODE' and body['token'] == '0123456789abcdef' and body['expires_at'] > 0
+    assert env.calls() == [['ctl', '--', 'code'], ['ctl', '--', 'peek']]
     assert code_of(client.post('/api/ext/remote_control/code/revoke', json={'token': 'xyz'})) == 'bad_request'
     r = client.post('/api/ext/remote_control/code/revoke', json={'token': '0123456789abcdef'})
-    assert r.status_code == 200 and ['ctl', 'revoke', '0123456789abcdef'] in env.calls()
+    assert r.status_code == 200 and ['ctl', '--', 'revoke', '0123456789abcdef'] in env.calls()
     env.mode(node=False)
     r = client.post('/api/ext/remote_control/code')
     assert r.status_code == 409 and code_of(r) == 'node_offline'
@@ -566,6 +567,13 @@ def test_parse_saved_devices():
         ('HUAWEI ICL-AL20', True, 'offline'), ('PETER PC', False, 'offline')]
 
 
+def test_saved_device_with_unicode_line_separator():
+    name = 'Lab\u2028workstation'
+    rows = f'{PC}  {name}  my computer  192.168.1.5:5000\r\n{PHONE}  Phone  trusted\r\n'
+    devices = rcwin.parse_devices(rows)
+    assert [(d['id'], d['name'], d['my_computer']) for d in devices] == [(PC, name, True), (PHONE, 'Phone', False)]
+
+
 def test_no_exe_calls_while_updating(env):
     client, ctx = make_client(env)
     assert client.get('/api/ext/remote_control/status').status_code == 200
@@ -686,7 +694,7 @@ def test_status_probe_intervals(env, monkeypatch, node):
         calls = env.calls()
         assert [calls.count([arg]) for arg in ('id', '--version', 'service-status')] == [slow] * 3
         assert lookup.await_count == slow
-        assert calls.count(['ctl', 'peek']) == live
+        assert calls.count(['ctl', '--', 'peek']) == live
         assert calls.count(['devices']) == (0 if node else live)
 
     def fetched(query=''):
@@ -743,7 +751,8 @@ def test_accept_incoming_device_request(env, action):
     assert fresh['devices'][0]['listed'] and fresh['devices'][0]['asking'] is None
     assert fresh['exe']['version'] == '0.4.0' and fresh == client.get(API + '/status').json()
     calls = env.calls()[offset:]
-    assert [call for call in calls if call[0] == 'ctl'] == [['ctl', 'peek'], ['ctl', action, PHONE], ['ctl', 'peek']]
+    assert [call for call in calls if call[0] == 'ctl'] == [
+        ['ctl', '--', 'peek'], ['ctl', '--', action, PHONE], ['ctl', '--', 'peek']]
     assert ctx.log.lines == [('info', f'device {action} {PHONE[:10]}')]
 
 
@@ -757,7 +766,7 @@ def test_refuse_request_then_send_and_cancel_own_request(env):
         device = r.json()['devices'][0]
         assert device['asking'] == asking and not device['listed']
         assert [a for a in env.calls()[offset:] if a[0] == 'ctl'] == [
-            ['ctl', 'peek'], ['ctl', command, PHONE], ['ctl', 'peek']]
+            ['ctl', '--', 'peek'], ['ctl', '--', command, PHONE], ['ctl', '--', 'peek']]
         assert ctx.log.lines[-1] == ('info', f'device {command} {PHONE[:10]}')
 
 
@@ -775,10 +784,17 @@ def test_edit_and_remove_listed_device(env):
     assert r.status_code == 200 and r.json()['devices'][1]['my_computer'] is False
     r = client.request('DELETE', path)
     assert r.status_code == 200 and [d['id'] for d in r.json()['devices']] == [PHONE]
-    commands = [a for a in env.calls() if a[0] == 'ctl' and a[1] != 'peek']
-    assert commands == [['ctl', 'rename', PC, name], ['ctl', 'auto', PC, '1'], ['ctl', 'rename', PC, ''],
-                        ['ctl', 'auto', PC, '0'], ['ctl', 'remove', PC]]
-    assert ctx.log.lines == [('info', f'device {a[1]} {PC[:10]}') for a in commands]
+    commands = [a for a in env.calls() if a[0] == 'ctl' and a[2] != 'peek']
+    assert commands == [['ctl', '--', 'rename', PC, name], ['ctl', '--', 'auto', PC, '1'],
+                        ['ctl', '--', 'rename', PC, ''], ['ctl', '--', 'auto', PC, '0'], ['ctl', '--', 'remove', PC]]
+    assert ctx.log.lines == [('info', f'device {a[2]} {PC[:10]}') for a in commands]
+
+
+def test_rename_device_with_leading_dash(env):
+    client, _ = make_client(env)
+    r = client.put(f'{API}/devices/{PC}', json={'name': '-Lab'})
+    assert r.status_code == 200 and r.json()['devices'][1]['name'] == '-Lab'
+    assert ['ctl', '--', 'rename', PC, '-Lab'] in env.calls()
 
 
 @pytest.mark.parametrize('body', [None, [], 'text', {}, {'extra': True}, {'name': 5}, {'name': 'x' * 41},
@@ -788,6 +804,44 @@ def test_device_put_bad_body(env, body):
     client, _ = make_client(env)
     r = client.put(f'{API}/devices/{PC}', json=body)
     assert r.status_code == 400 and code_of(r) == 'bad_request' and r.json()['detail']['params']['detail']
+    assert env.calls() == []
+
+
+@pytest.mark.parametrize('device_id,body', [('bad-id', {'name': 'Lab'}), (PC, {'name': 5})])
+def test_invalid_device_put_precedes_busy_check(env, device_id, body):
+    client, ctx = make_client(env)
+    ctx.jobs.records.append({'kind': 'update', 'state': 'running'})
+    r = client.put(f'{API}/devices/{device_id}', json=body)
+    assert r.status_code == 400 and code_of(r) == 'bad_request'
+    assert env.calls() == []
+
+
+def test_stalled_device_put_allows_update_submission(env):
+    client, _ = make_client(env)
+
+    async def race():
+        reading, resume = asyncio.Event(), asyncio.Event()
+
+        async def stalled_upload(scope, receive, send):
+            async def read_body():
+                reading.set()
+                await resume.wait()
+                return await receive()
+            await client.app(scope, read_body, send)
+
+        slow = AsgiClient(stalled_upload, client.client)
+        edit = asyncio.create_task(slow._call('PUT', f'{API}/devices/{PC}', {'name': 'Lab'}, None))
+        try:
+            await reading.wait()
+            update = await client._call('POST', API + '/update', None, None)
+        finally:
+            resume.set()
+            response = await edit
+        return update, response
+
+    update, edit = asyncio.run(asyncio.wait_for(race(), 10))
+    assert update.status_code == 200 and update.json()['kind'] == 'update'
+    assert edit.status_code == 409 and code_of(edit) == 'busy'
     assert env.calls() == []
 
 
@@ -806,7 +860,7 @@ def test_device_must_still_be_in_live_snapshot(env):
     env.mode(devices={})
     r = client.post(f'{API}/devices/{PHONE}/agree')
     assert r.status_code == 404 and code_of(r) == 'device_unknown'
-    assert env.calls()[offset:] == [['ctl', 'peek']]
+    assert env.calls()[offset:] == [['ctl', '--', 'peek']]
 
 
 @pytest.mark.parametrize('method,path,body,detail', [
@@ -818,7 +872,7 @@ def test_device_state_preconditions(env, method, path, body, detail):
     client, ctx = make_client(env)
     r = client.request(method, f'{API}/devices/{path}', json=body)
     assert r.status_code == 409 and code_of(r) == 'device_failed' and r.json()['detail']['params']['detail'] == detail
-    assert env.calls() == [['ctl', 'peek']] and ctx.log.lines == []
+    assert env.calls() == [['ctl', '--', 'peek']] and ctx.log.lines == []
 
 
 def test_failed_second_device_edit_exposes_first_change_on_next_poll(env):
@@ -836,8 +890,8 @@ def test_failed_second_device_edit_exposes_first_change_on_next_poll(env):
 
 
 @pytest.mark.parametrize('mode,commands', [
-    ({'node': False}, [['ctl', 'peek']]),
-    ({'offline_on': 'agree'}, [['ctl', 'peek'], ['ctl', 'agree', PHONE]]),
+    ({'node': False}, [['ctl', '--', 'peek']]),
+    ({'offline_on': 'agree'}, [['ctl', '--', 'peek'], ['ctl', '--', 'agree', PHONE]]),
 ])
 def test_device_node_offline(env, mode, commands):
     env.mode(**mode)
@@ -878,7 +932,7 @@ def test_update_submission_waits_for_device_change(env, monkeypatch):
         update_found_exe = asyncio.Event()
 
         async def pause_peek(argv, timeout):
-            if argv[1:] == ['ctl', 'peek'] and not peeking.is_set():
+            if argv[1:] == ['ctl', '--', 'peek'] and not peeking.is_set():
                 peeking.set()
                 await update_found_exe.wait()
             assert not ctx.jobs.records

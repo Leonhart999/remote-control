@@ -24,6 +24,8 @@ devices = mode.get('devices', {
 })
 args = sys.argv[1:]
 cmd = args[0] if args else ''
+if args[:2] == ['ctl', '--']:
+    del args[1]
 
 if cmd == '--version':
     print('remote-control ' + mode.get('version', '0.3.5'))

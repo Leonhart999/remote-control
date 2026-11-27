@@ -408,7 +408,7 @@ def parse_devices(text):
     """Device list from `devices`: with a lobby or the service running `<name> <status> <id>`, else the saved
     list `<id>  <name> <my computer|trusted> <addresses>` (status unknown, shown as offline)."""
     out = []
-    for line in strip_noise(text).splitlines():
+    for line in strip_noise(text).split('\n'):
         m = SAVED_DEVICE_RE.match(line.strip())
         if m:
             out.append({'id': m.group('id'), 'name': m.group('name').strip(), 'status': 'offline', 'rtt_ms': None,

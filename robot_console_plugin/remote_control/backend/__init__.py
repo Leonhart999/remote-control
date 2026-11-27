@@ -186,7 +186,7 @@ def setup(ctx):
     async def live_facts(found):
         node, devices = None, []
         if found:
-            peek = await quiet(found, 'ctl', 'peek')
+            peek = await quiet(found, 'ctl', '--', 'peek')
             snap = rcwin.parse_peek(peek[1]) if peek and peek[0] == 0 else None
             if snap:
                 node, devices = snap['node'], snap['devices']
@@ -357,12 +357,12 @@ def setup(ctx):
             # The code lives only while the lobby is open, and the first connection is confirmed there.
             await open_lobby(found)
             await asyncio.sleep(LOBBY_WAIT)
-            rc, out, err = await call(found, 'ctl', 'code')
+            rc, out, err = await call(found, 'ctl', '--', 'code')
             text = rcwin.parse_code(out) if rc == 0 else None
             if not text:
                 raise ctx.error(409, 'node_offline')
             token = expires = None
-            peek = await quiet(found, 'ctl', 'peek')
+            peek = await quiet(found, 'ctl', '--', 'peek')
             snap = rcwin.parse_peek(peek[1]) if peek and peek[0] == 0 else None
             for c in (snap or {}).get('node', {}).get('codes', []):
                 if c['code'] == text:
@@ -380,7 +380,7 @@ def setup(ctx):
         if not isinstance(token, str) or not rcwin.TOKEN_RE.match(token):
             raise ctx.error(400, 'bad_request', detail='token must be 16 hex digits')
         async with changing_exe() as found:
-            rc, out, err = await call(found, 'ctl', 'revoke', token)
+            rc, out, err = await call(found, 'ctl', '--', 'revoke', token)
             if rc != 0 or not rcwin.strip_noise(out).startswith('ok'):
                 if rc != 0 and not out.strip():
                     raise ctx.error(409, 'node_offline')
@@ -403,7 +403,7 @@ def setup(ctx):
             return await status_locked(True)
 
     async def device_ctl(found, *args):
-        rc, out, _ = await call(found, 'ctl', *args)
+        rc, out, _ = await call(found, 'ctl', '--', *args)
         if rc != 0:
             raise ctx.error(409, 'node_offline')
         error = rcwin.ctl_error(out)
@@ -413,17 +413,17 @@ def setup(ctx):
 
     async def change_device(request, id, action):
         guard(request)
-        async with changing_exe() as found:
-            if not rcwin.ID_RE.fullmatch(id):
-                raise ctx.error(400, 'bad_request', detail='id must be 64 lowercase hex digits')
-            if action == 'edit':
-                try:
-                    commands = device_edits(await request.json())
-                except ValueError as e:
-                    raise ctx.error(400, 'bad_request', detail=str(e)) from None
-            else:
-                commands = [(action,)]
+        if not rcwin.ID_RE.fullmatch(id):
+            raise ctx.error(400, 'bad_request', detail='id must be 64 lowercase hex digits')
+        if action == 'edit':
+            try:
+                commands = device_edits(await request.json())
+            except ValueError as e:
+                raise ctx.error(400, 'bad_request', detail=str(e)) from None
+        else:
+            commands = [(action,)]
 
+        async with changing_exe() as found:
             snap = rcwin.parse_peek(await device_ctl(found, 'peek'))
             if snap is None:
                 raise ctx.error(409, 'device_failed', detail='invalid device snapshot')
