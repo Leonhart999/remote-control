@@ -228,8 +228,16 @@ def setup(ctx):
         state['slow_until'] = state['live_until'] = float('-inf')
         rcwin.clear_cache()
 
+    def exe_settings():
+        s = ctx.settings()
+        return (s.get('exe_path') or '', s.get('install_dir') or '')
+
     async def status_locked(refresh=False):
         now = time.monotonic()
+        # the shown exe must be the one the changing routes use: a settings change drops the slow facts
+        if state.get('exe_settings') != exe_settings():
+            state['slow_until'] = float('-inf')
+            state['exe_settings'] = exe_settings()
         if any(k in QUIET_KINDS for k in active_kinds()):
             if state['status'] is None:
                 raise ctx.error(409, 'busy')
@@ -436,6 +444,9 @@ def setup(ctx):
                 raise ctx.error(409, 'device_failed', detail='no request')
             if action == 'remember' and device['listed']:
                 raise ctx.error(409, 'device_failed', detail='device already listed')
+            # `remember` while the other side asks is upstream's "agree": only send it with no request either way
+            if action == 'remember' and device['asking'] is not None:
+                raise ctx.error(409, 'device_failed', detail='a request is pending')
             if action in ('edit', 'remove') and not device['listed']:
                 raise ctx.error(409, 'device_failed', detail='device is temporary')
 

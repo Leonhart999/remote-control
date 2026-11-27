@@ -25,7 +25,7 @@ const enc = encodeURIComponent
 async function call(key: string, method: string, path: string, body?: unknown, done?: string) {
   busy.value = key
   try {
-    const s = await kit.request<Status>(method, `/devices/${path}`, body, 30000)
+    const s = await kit.request<Status>(method, `/devices/${path}`, body, 60000)
     emit('updated', s)
     if (done) ElMessage.success(done)
   } catch (e) {
@@ -75,7 +75,10 @@ const latency = (d: Device) => (isOnline(d) && d.rtt_ms != null && d.rtt_ms > 0 
 
     <div v-for="d in requests" :key="`ask-${d.id}`" class="rmc-request">
       <span class="rmc-request-dot" />
-      <span class="rmc-request-text">{{ t('devices.requestText', { name: d.name }) }}</span>
+      <span class="rmc-request-text">
+        {{ t('devices.requestText', { name: d.name }) }}
+        <span class="mono rmc-request-id" :title="d.id">{{ shortId(d.id) }}</span>
+      </span>
       <span class="rmc-request-actions">
         <ElButton
           size="small" type="primary" :disabled="!online" :loading="busy === `agree-${d.id}`" @click="agree(d)"
@@ -207,6 +210,11 @@ const latency = (d: Device) => (isOnline(d) && d.rtt_ms != null && d.rtt_ms > 0 
   flex: 1 1 240px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.rmc-request-id {
+  margin-left: 6px;
+  font-size: 11.5px;
+  opacity: 0.75;
 }
 .rmc-request-actions {
   display: flex;

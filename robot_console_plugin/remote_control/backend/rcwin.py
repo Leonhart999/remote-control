@@ -416,8 +416,9 @@ def parse_devices(text):
             continue
         m = DEVICE_LINE_RE.match(line)
         if m:
+            # this format also lists temporary devices and gives no role: whether it is listed is unknown
             out.append({'id': m.group('id'), 'name': m.group('name').strip(), 'status': m.group('status'),
-                        'rtt_ms': None, 'my_computer': None, 'listed': True, 'asking': None})
+                        'rtt_ms': None, 'my_computer': None, 'listed': None, 'asking': None})
     return out
 
 

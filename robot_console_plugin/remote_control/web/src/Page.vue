@@ -34,7 +34,7 @@ const service = computed(() => status.value?.service ?? null)
 const myId = computed(() => node.value?.id ?? status.value?.id ?? '')
 const busyKinds = computed(() => new Set(jobs.value.filter((j) => ACTIVE.includes(j.state)).map((j) => j.kind)))
 const formDirty = computed(() => JSON.stringify(form) !== formBase.value)
-const paired = computed(() => (status.value?.devices ?? []).filter((d) => d.listed !== false).length)
+const paired = computed(() => (status.value?.devices ?? []).filter((d) => d.listed === true).length)
 const requests = computed(() => (status.value?.devices ?? []).filter((d) => d.asking === 'in').length)
 
 const serviceState = computed(() => {
@@ -105,7 +105,9 @@ function show(s: Status, at = Date.now()) {
   // Order by when the backend took the snapshot (fetched_at), not by when the answer arrived: a slow answer
   // (a device action, an older poll) must not replace a newer one or clear a code issued in between
   const taken = s.fetched_at ? s.fetched_at * 1000 : at
-  if (status.value && taken < statusAt.value) return
+  // a little older: an answer overtaken by a newer one. Much older: the backend clock was set back or it
+  // restarted, and the answer is taken (the page must not freeze)
+  if (status.value && taken < statusAt.value && statusAt.value - taken < 30000) return
   const keepEdits = formDirty.value && status.value?.node
   status.value = s
   statusAt.value = taken
@@ -118,7 +120,7 @@ async function load(refresh = false) {
   loading.value = true
   try {
     const started = Date.now()
-    show(await kit.request<Status>('GET', refresh ? '/status?refresh=1' : '/status', undefined, 30000), started)
+    show(await kit.request<Status>('GET', refresh ? '/status?refresh=1' : '/status', undefined, 60000), started)
   } catch (e) {
     loadError.value = kit.errorText(e)
   } finally {
@@ -192,7 +194,7 @@ async function saveSettings() {
   const base = JSON.parse(formBase.value || '{}') as Record<string, unknown>
   for (const [k, v] of Object.entries(form)) if (base[k] !== v) body[k] = k === 'name' ? String(v).trim() : v
   if (!Object.keys(body).length) return
-  const s = await act('settings', () => kit.request<Status>('PUT', '/config', body, 30000))
+  const s = await act('settings', () => kit.request<Status>('PUT', '/config', body, 60000))
   if (s) {
     formBase.value = ''
     show(s)

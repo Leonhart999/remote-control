@@ -251,7 +251,7 @@ def test_parse_peek():
 def test_parse_devices_and_code():
     devs = rcwin.parse_devices(f'HUAWEI ICL-AL20  offline      {PHONE}\nno devices\n')
     assert devs == [{'id': PHONE, 'name': 'HUAWEI ICL-AL20', 'status': 'offline', 'rtt_ms': None,
-                     'my_computer': None, 'listed': True, 'asking': None}]
+                     'my_computer': None, 'listed': None, 'asking': None}]
     assert rcwin.parse_code('ok\trc1Fj4V19abc\n') == 'rc1Fj4V19abc'
     assert rcwin.parse_code('rc1Fj4V19abc') == 'rc1Fj4V19abc'
     assert rcwin.parse_code('err\tnope') is None
@@ -738,7 +738,7 @@ def test_changes_refresh_both_status_caches(env, method, path, body):
     assert env.calls().count(['id']) == 2
 
 
-@pytest.mark.parametrize('action', ['agree', 'remember'])
+@pytest.mark.parametrize('action', ['agree'])
 def test_accept_incoming_device_request(env, action):
     client, ctx = make_client(env)
     before = client.get(API + '/status').json()
@@ -954,3 +954,30 @@ def test_update_submission_waits_for_device_change(env, monkeypatch):
     change, update = asyncio.run(asyncio.wait_for(race(), 10))
     assert change.status_code == update.status_code == 200
     assert change.json()['devices'][0]['listed'] and update.json()['kind'] == 'update'
+
+
+# ---------------------------------------------------------------- UI polish review round 2 guards
+
+def test_live_devices_fallback_role_unknown():
+    d = rcwin.parse_devices(f'PETER            online       {"c" * 64}')[0]
+    assert d['listed'] is None and d['my_computer'] is None
+
+
+def test_exe_setting_change_drops_cached_exe(env, tmp_path):
+    client, ctx = make_client(env)
+    assert client.get('/api/ext/remote_control/status').json()['exe']['source'] == 'setting'
+    other = tmp_path / 'other' / 'remote-control.exe'
+    other.parent.mkdir()
+    shutil.copy(env.exe, other)
+    ctx.values['exe_path'] = str(other)
+    s = client.get('/api/ext/remote_control/status').json()
+    assert s['exe']['path'].endswith('other/remote-control.exe') or 'other' in s['exe']['path']
+
+
+def test_remember_refused_while_the_other_side_asks(env):
+    client, ctx = make_client(env)
+    assert client.get(API + '/status').json()['devices'][0]['asking'] == 'in'
+    offset = len(env.calls())
+    r = client.post(f'{API}/devices/{PHONE}/remember')
+    assert r.status_code == 409 and code_of(r) == 'device_failed'
+    assert ['ctl', '--', 'remember', PHONE] not in env.calls()[offset:]
