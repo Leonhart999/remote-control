@@ -14,10 +14,19 @@ try:
 except OSError:
     mode = {}
 
-if 'Get-CimInstance' in script:
+if 'Get-CimInstance' in script and '"p:"' in script:
+    print('p:4100:')                                         # the service (another user: no command line)
+    print('p:4200:"D:\\AI\\remote-control.exe" service --key k')
+    if mode.get('lobby_cmd'):
+        print('p:4300:' + mode['lobby_cmd'])
+    for pid, cmd in mode.get('procs', []):
+        print(f'p:{pid}:{cmd}')
+elif 'Get-CimInstance' in script:
     print('cmd:"D:\\AI\\remote-control.exe" service --key k')
     if mode.get('lobby_cmd'):
         print('cmd:' + mode['lobby_cmd'])
+elif 'USERPROFILE' in script:
+    print(mode.get('userprofile', 'C:\\Users\\tester'))
 elif 'LOCALAPPDATA' in script:
     print(mode.get('localappdata', 'C:\\Users\\tester\\AppData\\Local'))
 elif 'Get-Process' in script:

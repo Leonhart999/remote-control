@@ -396,6 +396,131 @@ def parse_peek(text, now=None):
     return {'node': node, 'devices': devices}
 
 
+def ctl_answer(text):
+    """('ok', body) or ('err', message) of one `ctl` reply; None when the text is neither."""
+    text = ANSI_RE.sub('', text or '').replace('\r\n', '\n')
+    lines = [ln for ln in text.split('\n') if not TRACE_RE.match(ln)]
+    text = '\n'.join(lines).strip('\n')
+    if text.startswith('ok\t'):
+        return 'ok', text[3:]
+    if text == 'ok':
+        return 'ok', ''
+    if text.startswith('err\t'):
+        return 'err', short(text[4:])
+    return None
+
+
+def _num(text, default=0.0):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_snapshot(text):
+    """Everything the lobby window shows (`ctl snapshot <window>`, node.rs `snapshot`), mirroring the lobby's
+    `parse_snap` (lobby/backend.rs). None when the text is not a snapshot."""
+    answer = ctl_answer(text)
+    if not answer or answer[0] != 'ok':
+        return None
+    snap = {'me': '', 'service': False, 'name': '', 'set_name': '', 'public': False, 'lan': False, 'boot': False,
+            'lock': False, 'awake': False, 'language': 'auto', 'host_only': False, 'relays': [], 'hosting': None,
+            'asking': None, 'notice': None, 'suggest': None, 'codes': [], 'devs': []}
+    for line in answer[1].split('\n'):
+        f = line.split('\t')
+        g = lambda i: f[i] if i < len(f) else ''          # noqa: E731
+        kind = f[0]
+        if kind == 'me' and ID_RE.match(g(1)):
+            snap['me'], snap['service'] = g(1), _bit(g(2))
+        elif kind == 'settings':
+            snap.update(name=g(1), set_name=g(2), public=_bit(g(3)), lan=_bit(g(4)), boot=_bit(g(5)),
+                        lock=_bit(g(6)), awake=_bit(g(7)), language=g(8) or 'auto', host_only=_bit(g(9)))
+        elif kind == 'relay' and g(1):
+            snap['relays'].append({'url': g(1), 'state': g(2)})
+        elif kind == 'hosting':
+            snap['hosting'] = {'id': g(1), 'name': g(2)}
+        elif kind == 'asking':
+            snap['asking'] = g(1)
+        elif kind == 'notice':
+            snap['notice'] = {'n': g(1), 'text': g(2)}
+        elif kind == 'suggest':
+            snap['suggest'] = g(1)
+        elif kind == 'code' and TOKEN_RE.match(g(1)):
+            snap['codes'].append({'token': g(1), 'age_s': int(_num(g(2)))})
+        elif kind == 'dev' and ID_RE.match(g(1)):
+            status = g(5)
+            refused = None
+            if status.startswith('refused:'):
+                refused = int(_num(status[8:], 1)) or 1
+                status = 'refused'
+            elif status not in ('online', 'offline', 'unreachable'):
+                status = 'checking'
+            ask = g(10).strip()
+            snap['devs'].append({
+                'id': g(1), 'listed': _bit(g(2)), 'auto': _bit(g(3)), 'met': g(4), 'status': status,
+                'refused': refused, 'rtt_ms': _num(g(6)), 'path': int(_num(g(7))), 'on_lan': _bit(g(8)),
+                'name': g(9), 'ask': ask if ask in ('in', 'out') else None,
+            })
+    return snap if snap['me'] else None
+
+
+def parse_dial(body):
+    """{addrs, via, own, public} of a `dial` answer (node.rs `dial`; lobby/backend.rs `session`)."""
+    f = body.split('\t')
+    lst = lambda i: [x for x in (f[i] if i < len(f) else '').split(',') if x]    # noqa: E731
+    return {'addrs': lst(0), 'via': lst(1), 'own': lst(2), 'public': (f[3] if len(f) > 3 else '1') != '0'}
+
+
+def parse_service_command(text):
+    """The exe path of the installed service (`service-status` prints `command: "<exe>" service --key ...`)."""
+    for line in strip_noise(text).splitlines():
+        if line.lower().startswith('command:'):
+            cmd = line.split(':', 1)[1].strip()
+            if cmd.startswith('"'):
+                end = cmd.find('"', 1)
+                return cmd[1:end] if end > 0 else None
+            # printed unquoted (Rust's Path::display): the path runs to the first `.exe`
+            end = cmd.lower().find('.exe')
+            return cmd[:end + 4] if end > 0 else (cmd.split(' ', 1)[0] or None)
+    return None
+
+
+def same_windows_path(a, b):
+    norm = lambda p: (p or '').strip().strip('"').replace('/', '\\').rstrip('\\').lower()   # noqa: E731
+    return bool(a) and bool(b) and norm(a) == norm(b)
+
+
+async def processes():
+    """[(pid, command line)] of this user's remote-control.exe processes (others' show an empty command line)."""
+    try:
+        code, out, _ = await powershell(
+            "Get-CimInstance Win32_Process -Filter \"Name='remote-control.exe'\" | "
+            'ForEach-Object { Write-Output ("p:" + $_.ProcessId + ":" + $_.CommandLine) }', 20)
+    except (OSError, TimeoutError):
+        return None
+    if code != 0:
+        return None
+    found = []
+    for ln in strip_noise(out).splitlines():
+        if ln.startswith('p:'):
+            pid, _, cmd = ln[2:].partition(':')
+            if pid.isdigit():
+                found.append((int(pid), cmd))
+    return found
+
+
+def command_words(cmd):
+    """The arguments after the exe of a Windows command line (split on spaces; enough for our own patterns)."""
+    cmd = (cmd or '').strip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        rest = cmd[end + 1:] if end > 0 else ''
+    else:
+        parts = cmd.split(None, 1)
+        rest = parts[1] if len(parts) > 1 else ''
+    return rest.split()
+
+
 DEVICE_LINE_RE = re.compile(r'^(?P<name>.+?)\s+(?P<status>\S+)\s+(?P<id>[0-9a-f]{64})\s*$')
 
 
@@ -552,6 +677,25 @@ def _edd_decode(data):
 _G = _edd_decode(bytes.fromhex('5866666666666666666666666666666666666666666666666666666666666666'))
 
 
+def _edd_encode(pt):
+    x, y, z, _ = pt
+    zinv = pow(z, _P - 2, _P)
+    x, y = x * zinv % _P, y * zinv % _P
+    return (y | ((x & 1) << 255)).to_bytes(32, 'little')
+
+
+def ed25519_public(seed):
+    """The Ed25519 public key of a 32-byte secret seed (an iroh SecretKey's bytes), RFC 8032 section 5.1.5.
+    Used for the session keys of `view --proof-stdin`; the seed never leaves this computer except to `view`."""
+    if len(seed) != 32:
+        raise ValueError('seed must be 32 bytes')
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], 'little')
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _edd_encode(_edd_mul(a, _G))
+
+
 def ed25519_verify(public, message, signature):
     if len(signature) != 64:
         return False
@@ -586,7 +730,9 @@ def validate_manifest(data, key=None):
         sig = b''
     if not ed25519_verify(key or UPDATE_PUBLIC_KEY, manifest_payload(version, sha), sig):
         raise ValueError('the manifest signature does not check out')
-    return {'version': version, 'sha256': sha, 'urls': urls}
+    notes = data.get('notes')
+    notes = notes.strip()[:2000] if isinstance(notes, str) else ''
+    return {'version': version, 'sha256': sha, 'urls': urls, 'notes': notes}
 
 
 def fetch_manifest(proxy='', timeout=20):

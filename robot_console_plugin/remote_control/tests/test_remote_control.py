@@ -77,6 +77,9 @@ class FakeCtx:
     def error(self, status, code, **params):
         return HTTPException(status, {'code': f'plugin.remote_control.{code}', 'params': params})
 
+    def on_shutdown(self, fn):
+        pass
+
 
 class Response:
     def __init__(self, status_code, body):
@@ -281,7 +284,7 @@ def test_same_origin_and_config_pairs():
 
 def test_manifest_validation():
     ok = rcwin.validate_manifest(dict(SIGNED, urls=['http://x', SIGNED['urls'][0]], sha256='0' * 64, version='v0.3.1'))
-    assert ok == {'version': '0.3.1', 'sha256': '0' * 64, 'urls': [SIGNED['urls'][0]]}
+    assert ok == {'version': '0.3.1', 'sha256': '0' * 64, 'urls': [SIGNED['urls'][0]], 'notes': SIGNED.get('notes', '')}
     for bad in ({'version': 'x', 'sha256': 'a' * 64, 'urls': ['https://y']},
                 {'version': '1.0', 'sha256': 'zz', 'urls': ['https://y']},
                 {'version': '1.0', 'sha256': 'a' * 64, 'urls': ['http://y']}, []):
@@ -595,11 +598,16 @@ def test_code_opens_the_lobby_first(env):
     assert any('Start-Process' in c and '-Verb' not in c for c in env.ps_calls())
 
 
-def test_service_refused_while_lobby_runs(env):
+def test_service_install_hands_the_lobby_over(env):
+    """A lobby without the service holds the device key: the job closes it first and starts it again hidden."""
     env.mode(lobby_cmd='"D:\\AI\\remote-control.exe" lobby --hidden')
     client, ctx = make_client(env)
     r = client.post('/api/ext/remote_control/service', json={'action': 'install'})
-    assert r.status_code == 409 and code_of(r) == 'lobby_running' and not ctx.jobs.records
+    assert r.status_code == 200
+    params = ctx.jobs.records[0]['params']
+    assert params['stop_lobbies'] == [4300] and params['restart_lobby'] is True
+    r = client.post('/api/ext/remote_control/service', json={'action': 'uninstall'})
+    assert r.status_code == 409          # one service job at a time
 
 
 def test_worker_install_never_overwrites(env, worker, monkeypatch):
@@ -991,6 +999,197 @@ def test_upstream_038_unified_manifest_uses_signed_windows_asset():
                 'urls': ['https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.8/remote-control.exe'],
                 'android': {'code': 3008, 'sha256': 'd20289c8e8abe63e902f935ad6c79c1a7734ecdca4f3b7d333896b9c6007bdad',
                             'urls': ['https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.8/remote-control.apk']}}
-    assert rcwin.validate_manifest(manifest) == {k: manifest[k] for k in ('version', 'sha256', 'urls')}
+    assert rcwin.validate_manifest(manifest) == {**{k: manifest[k] for k in ('version', 'sha256', 'urls')},
+                                                 'notes': ''}
     with pytest.raises(ValueError):
         rcwin.validate_manifest(dict(manifest, sha256=manifest['android']['sha256']))
+
+
+# ---------------------------------------------------------------- lobby page (backend/lobby.py)
+
+lobby = importlib.import_module('remote_control.backend.lobby')
+
+
+def run_in_one_loop(client, steps):
+    """Runs requests in one event loop, so tasks the routes start (sessions, checks) keep running between them."""
+    async def main():
+        async def req(method, path, body=None):
+            return await client._call(method, path, body, None)
+        return await steps(req)
+    return asyncio.run(main())
+
+
+def test_snapshot_parser_reads_every_record():
+    text = '\n'.join([
+        f'ok\tme\t{ME}\t1',
+        'settings\tLEONHART\tLab\t1\t0\t1\t1\t0\ten\t1',
+        'relay\thttps://a.example:7843/,https://[2001:db8::1]:7843/\thome\t',
+        f'hosting\t{PC}\tPETER',
+        'asking\tPHONE',
+        'notice\t7\tremembered each other',
+        'suggest\t1',
+        'code\t0123456789abcdef\t65\trc1abc',
+        f'dev\t{PHONE}\t0\t0\tcode\tonline\t12.5\t1\t1\tHUAWEI\tin',
+        f'dev\t{PC}\t1\t1\t-\trefused:3\t0.0\t0\t0\tPETER\t-',
+    ])
+    s = rcwin.parse_snapshot(text)
+    assert s['me'] == ME and s['service'] and s['set_name'] == 'Lab' and s['host_only'] and s['language'] == 'en'
+    assert s['public'] and not s['lan'] and s['boot'] and s['lock'] and not s['awake']
+    assert s['relays'][0]['state'] == 'home' and s['hosting'] == {'id': PC, 'name': 'PETER'}
+    assert s['notice'] == {'n': '7', 'text': 'remembered each other'}
+    assert s['codes'] == [{'token': '0123456789abcdef', 'age_s': 65}]
+    phone, pc = s['devs']
+    assert phone['status'] == 'online' and phone['path'] == 1 and phone['ask'] == 'in' and phone['met'] == 'code'
+    assert pc['status'] == 'refused' and pc['refused'] == 3 and pc['auto'] and pc['ask'] is None
+    assert rcwin.parse_snapshot('err\tno') is None and rcwin.parse_snapshot('') is None
+
+
+def test_service_command_parser():
+    out = 'service: Running\ncommand: D:\\My Tools\\remote-control.exe service --key C:\\x\\device.key\n'
+    assert rcwin.parse_service_command(out) == 'D:\\My Tools\\remote-control.exe'
+    assert rcwin.same_windows_path('D:\\AI\\Remote-Control.exe', 'd:/ai/remote-control.exe')
+
+
+def test_node_args_whitelist():
+    assert lobby.node_args(['set', 'public', '1']) == ['set', 'public', '1']
+    assert lobby.node_args(['rename', PC, '  New\tName ']) == ['rename', PC, 'New Name']
+    assert lobby.node_args(['set-name', '']) == ['set-name', '']
+    for bad in (['proof', PC], ['dial', PC], ['log', '20'], ['set', 'host-only', '1'], ['set', 'lan', 'on'],
+                ['remove', 'x'], ['auto', PC, '2'], ['set-language', 'fr'], ['relay-use', 'a b'], [], 'code',
+                ['rename', PC, 'x' * 41], ['revoke', 'zz']):
+        with pytest.raises(ValueError):
+            lobby.node_args(bad)
+
+
+def test_fix_args_and_open_targets():
+    assert lobby.fix_args(['allow-firewall']) == 'allow-firewall'
+    assert lobby.fix_args(['enable-ipv6', '--adapter', 'Wi "Fi"', '--fix-registry']) == \
+        'enable-ipv6 --adapter "Wi \\"Fi\\"" --fix-registry'
+    for bad in (['format-c'], ['allow-firewall', '--x'], ['enable-ipv6', '--adapter'], []):
+        with pytest.raises(ValueError):
+            lobby.fix_args(bad)
+    assert lobby.open_target('ncpa.cpl') == 'ncpa.cpl'
+    assert lobby.open_target('http://192.168.1.1') == 'http://192.168.1.1'
+    for bad in ('calc.exe', 'file:///c:/x', 'http://a" & calc', 'ms-settings:privacy'):
+        with pytest.raises(ValueError):
+            lobby.open_target(bad)
+
+
+def test_session_public_key_matches_rfc8032():
+    # RFC 8032 section 7.1, test 1
+    seed = bytes.fromhex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60')
+    assert rcwin.ed25519_public(seed).hex() == 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+
+
+def test_lobby_poll_acts_as_a_window(env):
+    env.mode(lobby_cmd='"D:\\AI\\remote-control.exe" lobby --hidden')
+    client, _ = make_client(env)
+    window = client.post(API + '/lobby/window').json()['window']
+    assert window.startswith('4300-c')
+    r = client.get(API + f'/lobby?window={window}')
+    body = r.json()
+    assert r.status_code == 200 and body['snap']['me'] == ME and body['trouble'] is None
+    assert ['ctl', '--', 'snapshot', window] in env.calls()
+    assert body['service']['installed'] and body['service']['running']
+    assert client.get(API + '/lobby?window=bad;id').status_code == 400
+    assert client.post(API + '/lobby/closed', json={'window': window}).status_code == 200
+    assert ['ctl', '--', 'lobby-closed', window] in env.calls()
+
+
+def test_lobby_without_node_starts_the_hidden_lobby(env):
+    env.mode(node=False, service='Stopped')
+    client, _ = make_client(env)
+    body = client.get(API + '/lobby').json()
+    assert body['snap'] is None and body['trouble'] == 'starting'
+    assert any("'lobby','--hidden'" in c for c in env.ps_calls())
+
+
+def test_node_route_passes_checked_requests(env):
+    client, _ = make_client(env)
+    r = client.post(API + '/node', json={'args': ['paste', ' rc1xyz ']})
+    assert r.status_code == 200 and r.json()['answer'] == 'f' * 64
+    assert ['ctl', '--', 'paste', 'rc1xyz'] in env.calls()
+    assert client.post(API + '/node', json={'args': ['proof', PC]}).status_code == 400
+    env.mode(ctl_err='这是中转码')
+    r = client.post(API + '/node', json={'args': ['paste', 'rcr1x']})
+    assert r.status_code == 409 and code_of(r) == 'node_error'
+    assert r.json()['detail']['params']['detail'] == '这是中转码'
+    r = client.post(API + '/node', json={'args': ['set', 'lan', '1']}, headers={'origin': 'https://evil.example'})
+    assert r.status_code == 403
+
+
+def test_control_session_runs_view_with_a_fresh_proof(env):
+    client, _ = make_client(env)
+
+    async def steps(req):
+        r = await req('POST', API + f'/control/{PC}', {'name': 'PETER'})
+        assert r.status_code == 200
+        r = await req('GET', API + '/lobby')
+        assert r.json()['sessions'][PC]['state'] in ('connecting', 'connected')
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            r = await req('GET', API + '/lobby')
+            if PC not in r.json()['sessions']:
+                break
+        return r.json()
+
+    body = run_in_one_loop(client, steps)
+    assert PC not in body['sessions'] and body['notes'] == []
+    view = next(c for c in env.calls() if c[:1] == ['view'])
+    assert view[:5] == ['view', PC, '--name', 'PETER', '--proof-stdin']
+    assert '--addr' in view and '192.0.2.7:4000' in view and '--relay' in view
+    key, proof = json.loads((env.dir / 'view_stdin.json').read_text())
+    pub = rcwin.ed25519_public(bytes.fromhex(key)).hex()
+    assert proof == 'PROOF-' + pub and ['ctl', '--', 'proof', pub] in env.calls()
+
+
+def test_control_failure_becomes_a_note(env):
+    env.mode(view_fail='对方拒绝了')
+    client, _ = make_client(env)
+
+    async def steps(req):
+        body = None
+        await req('POST', API + f'/control/{PC}', {'name': 'PETER'})
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            body = (await req('GET', API + '/lobby')).json()
+            if body['notes']:
+                break
+        return body
+
+    body = run_in_one_loop(client, steps)
+    assert body['notes'][0]['key'] == 'control_failed' and body['notes'][0]['params']['text'] == '对方拒绝了'
+
+
+def test_doctor_report_is_parsed(env):
+    client, _ = make_client(env)
+
+    async def steps(req):
+        d = None
+        await req('POST', API + '/doctor')
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            d = (await req('GET', API + '/doctor')).json()
+            if not d['running']:
+                break
+        return d
+
+    d = run_in_one_loop(client, steps)
+    assert d['report'] and d['report']['level'] == 'ok' and d['report']['elapsed_ms'] == 1234
+    assert client.post(API + '/doctor/fix', json={'fix': ['rm', '-rf']}).status_code == 400
+
+
+def test_skill_install_and_uninstall(env, monkeypatch):
+    home = env.dir / 'home'
+    home.mkdir()
+    client, _ = make_client(env)
+    real = rcwin.to_wsl
+    monkeypatch.setattr(rcwin, 'to_wsl', lambda p: str(home) if p == 'C:\\Users\\tester' else real(p))
+    assert client.get(API + '/skill').json()['state'] == 'not_installed'
+    r = client.post(API + '/skill', json={'action': 'install'})
+    assert r.json()['state'] == 'installed' and r.json()['where'] == ['~\\.claude\\skills', '~\\.agents\\skills']
+    text = (home / '.claude' / 'skills' / 'remote-control' / 'SKILL.md').read_text(encoding='utf-8')
+    assert '{exe}' not in text and 'remote-control' in text
+    (home / '.agents' / 'skills' / 'remote-control' / 'SKILL.md').write_text('old', encoding='utf-8')
+    assert client.get(API + '/skill').json()['state'] == 'outdated'
+    assert client.post(API + '/skill', json={'action': 'uninstall'}).json()['state'] == 'not_installed'

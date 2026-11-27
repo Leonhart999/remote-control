@@ -201,10 +201,71 @@ def service_script(action, exe_win):
         '[Console]::Error.WriteLine($_.Exception.Message); exit 1 }')
 
 
+LOBBY_STOP_WAIT = 15
+LOBBY_QUERY = ("Get-CimInstance Win32_Process -Filter \"Name='remote-control.exe'\" | "
+               'ForEach-Object { Write-Output (\"p:\" + $_.ProcessId + \":\" + $_.CommandLine) }')
+
+
+def lobby_pids(ps):
+    try:
+        code, out, _ = rcwin.run_sync([ps, '-NoProfile', '-NonInteractive', '-Command', rcwin.ps_script(LOBBY_QUERY)],
+                                      30)
+    except (OSError, TimeoutError):
+        return None
+    pids = []
+    for ln in rcwin.strip_noise(out).splitlines():
+        if ln.startswith('p:'):
+            pid, _, cmd = ln[2:].partition(':')
+            words = rcwin.command_words(cmd)
+            if pid.isdigit() and cmd.strip() and (not words or words[0] == 'lobby'):
+                pids.append(int(pid))
+    return pids if code == 0 else None
+
+
+def stop_lobbies(ps, pids):
+    """Closes the lobbies like `taskkill` without /f (WM_CLOSE to their goodbye window, goaway.rs): they close
+    their sessions with a reason and exit, so the service does not go online beside their node."""
+    taskkill = rcwin.shutil.which('taskkill.exe') or '/mnt/c/Windows/System32/taskkill.exe'
+    for pid in pids:
+        try:
+            rcwin.run_sync([taskkill, '/PID', str(pid)], 15)
+        except (OSError, TimeoutError) as e:
+            print(f'taskkill {pid}: {e}', file=sys.stderr, flush=True)
+    deadline = time.monotonic() + LOBBY_STOP_WAIT
+    while time.monotonic() < deadline:
+        left = lobby_pids(ps)
+        if left is not None and not set(left) & set(pids):
+            return
+        time.sleep(0.5)
+    print('a lobby did not close in time', file=sys.stderr, flush=True)
+
+
+def start_hidden_lobby(ps, exe_win):
+    if lobby_pids(ps):
+        return
+    script = f"Start-Process -FilePath {rcwin.ps_quote(exe_win)} -ArgumentList 'lobby','--hidden'"
+    try:
+        rcwin.run_sync([ps, '-NoProfile', '-NonInteractive', '-Command', rcwin.ps_script(script)], 30)
+        print('started the lobby hidden in the tray', flush=True)
+    except (OSError, TimeoutError) as e:
+        print(f'cannot start the lobby: {e}', file=sys.stderr, flush=True)
+
+
 def service(params, job_dir):
     action = params['action']
     if action not in ('install', 'uninstall'):
         raise JobError('bad_request', detail='action must be install or uninstall')
+    try:
+        if params.get('stop_lobbies'):
+            progress(0.05, 'stopping_lobby')
+            stop_lobbies(params['powershell'], [int(p) for p in params['stop_lobbies']])
+        return service_elevated(params, action)
+    finally:
+        if params.get('restart_lobby'):
+            start_hidden_lobby(params['powershell'], params['exe_win'])
+
+
+def service_elevated(params, action):
     progress(0.1, 'waiting_uac')
     argv = [params['powershell'], '-NoProfile', '-NonInteractive', '-Command',
             service_script(action, params['exe_win'])]

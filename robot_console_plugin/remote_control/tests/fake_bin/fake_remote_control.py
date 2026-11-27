@@ -34,7 +34,35 @@ elif cmd == 'id':
 elif cmd == 'service-status':
     print('service: ' + mode.get('service', 'Running'))
     print('command: D:\\AI\\remote-control.exe service --key C:\\x\\device.key')
-elif cmd == 'ctl' and args[1:2] == ['peek']:
+elif cmd == 'ctl' and args[1:2] == ['lobby-closed']:
+    print('ok\t')
+elif cmd == 'ctl' and args[1:2] == ['dial']:
+    print('ok\t192.0.2.7:4000\t\thttps://relay.example:7843/\t1')
+elif cmd == 'ctl' and args[1:2] == ['proof']:
+    print('ok\tPROOF-' + args[2])
+elif cmd == 'ctl' and args[1] in ('set', 'set-name', 'set-language', 'paste', 'relay-claim', 'relay-use',
+                                   'relay-remove', 'disconnect', 'unsuggest', 'dismiss', 'retry'):
+    if mode.get('ctl_err'):
+        print('err\t' + mode['ctl_err'])
+    else:
+        print('ok\t' + ('f' * 64 if args[1] == 'paste' else ''))
+elif cmd == 'view':
+    import time as _t
+    key, proof = sys.stdin.readline().strip(), sys.stdin.readline().strip()
+    with open(os.path.join(d, 'view_stdin.json'), 'w', encoding='utf-8') as f:
+        json.dump([key, proof], f)
+    print('@status connecting', flush=True)
+    print('@status connected', flush=True)
+    _t.sleep(float(mode.get('view_seconds', 0.2)))
+    if mode.get('view_fail'):
+        print('@status failed\t' + mode['view_fail'], flush=True)
+        sys.exit(1)
+    print('@status closed', flush=True)
+elif cmd == 'doctor':
+    print('正在检测网络环境，请稍候（约 3~5 秒）…')
+    print()
+    print(mode.get('doctor', 'Remote Control 0.3.8 — 网络诊断报告 (1234 ms)\n[OK] 网络良好\n'))
+elif cmd == 'ctl' and args[1:2] in (['peek'], ['snapshot']):
     if not mode.get('node', True):
         print('remote-control: Remote Control is not running', file=sys.stderr)
         sys.exit(1)

@@ -10,21 +10,41 @@ the Docker release) the page only says that the plugin cannot be used there.
 
 ## What the page does
 
-- **Install**: downloads `remote-control.exe` named by the upstream release manifest (`latest.json`), checks its
-  SHA-256 and puts it into `%LOCALAPPDATA%\Programs\remote-control` (or the folder set in the plugin settings).
-  An existing copy is found automatically (the `exe_path` setting, the install folder, `PATH`, or the running
-  program), so nothing is downloaded when Remote Control is already there.
-- **This PC**: version (with an update check and `remote-control update -y`), background service state, online
-  state, device name and ID. Opens the Remote Control window on the Windows desktop; installs or removes the
-  background service (`install-service` / `uninstall-service`, started elevated: someone at the PC confirms the
-  UAC prompt).
-- **Connect a phone**: issues a one-hour, single-use connection code and shows it as text and as a QR code; the
-  phone scans the QR code, and the text is pasted into the phone app. Codes can be revoked.
-- **Devices**: the device list with online state, role (my computer / trusted) and latency.
-- **Settings**: device name, LAN discovery, public relay assist, start-up, lock-screen control and stay-awake, the
-  same options as the Settings page of the Remote Control window (`remote-control set ...`).
+Until `remote-control.exe` is there, the page installs it: it downloads the exe named by the upstream release
+manifest (`latest.json`), checks the manifest's Ed25519 signature and the exe's SHA-256, and puts it into
+`%LOCALAPPDATA%\Programs\remote-control` (or the folder set in the plugin settings). An existing copy is found
+automatically (the `exe_path` setting, the install folder, `PATH`, or the running program).
 
-The plugin links to the [official Android APK for Remote Control v0.3.8](https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.8/remote-control.apk); it does not repackage the APK or display the desktop in the browser. The app needs Android 10+ on ARM64. On the same LAN select the PC from Available computers. Across networks, tap **+**, paste the PC connection code, tap **Add** and select the PC (see the [upstream Android guide](https://github.com/Peteroooooooo/remote-control/blob/v0.3.8/docs/android.en.md)). Windows updates still verify the signed top-level version and executable hash; the Android asset is separate.
+After that the page is the Remote Control window itself, rebuilt in the console's look: the same layout, texts
+and functions as the program's lobby window (`apps/remote-control/src/lobby/ui.rs`), with no feature of its own.
+
+- **Left pane**: this PC (name, online state; click to rename), the Devices and Settings pages, the private
+  relays and their state.
+- **Devices**: copy this PC's connection code (one-time, one hour), paste the other side's code, unused codes
+  with 撤销, banners (starting up, someone controlling this PC with 断开, a pending request, the service
+  suggestion), then 我的电脑 / 信任设备 / 临时设备. Each device: 控制 (opens the program's own session window),
+  记住, 同意 / 拒绝, 查看原因 with 重试 / 检测网络, and the ··· menu (终端, 重命名, 我的电脑 / 信任设备, 删除).
+- **Settings**: device name and language; public relay assist, LAN discovery and the network check with its
+  cards and fix buttons (elevated fixes ask for UAC on the desktop); private relays (latency, 设为首选, remove
+  with 撤回, add with a relay code); background service with start-up, lock-screen control and stay-awake; the
+  AI skill files for Claude Code and Codex; the version and the update.
+
+How it works: the lobby window only draws the node's snapshot and sends it requests over a named pipe;
+`remote-control ctl` sends the same requests, so the page polls `ctl snapshot <window>` as a second lobby window
+(connection codes and temporary devices live while it is open, as with the program's window) and sends the
+window's requests. What the lobby process does itself is done by the plugin backend the same way: a control
+session is `dial`, a fresh session key with its `proof`, then `view --proof-stdin`; the network check is
+`remote-control doctor`, whose text report is parsed back into cards and fix actions (`backend/doctor.py`);
+fixes run `remote-control fix-net` elevated. With no service and no lobby running, the page starts the lobby
+hidden in the tray (`lobby --hidden`, what Windows starts at logon). Installing the service first closes a running
+lobby like `taskkill` without `/f` does and starts it again in the tray afterwards.
+
+The plugin does not change or rebuild the exe: it uses the signed upstream release, so its own updater keeps
+working. When upstream changes the control requests or the report wording, the parsers here need an update.
+
+Phones: the [upstream Android APK](https://github.com/Peteroooooooo/remote-control/releases/download/android-v0.3.9/remote-control.apk)
+(Android 10+, ARM64) finds the PC on the same LAN; across networks, copy the connection code on this page and
+paste it into the app (**+**, paste, **Add**), then approve the connection on the PC.
 
 ## Safety
 
@@ -44,13 +64,17 @@ check; leave it off while the console is reachable from the network.
 
 ## Routes (`/api/ext/remote_control/`)
 
-`GET status?refresh=1`, `POST check_update`, `POST install` (job), `POST update` (job), `POST service
-{action: install|uninstall}` (job), `POST launch`, `POST code`, `POST code/revoke {token}`, `PUT config
-{name?, lan?, public?, boot?, lock?, awake?}`, plus the console's job routes.
+Install and jobs: `GET status?refresh=1`, `POST check_update`, `POST install` (job), `POST update` (job),
+`POST service {action: install|uninstall}` (job), plus the console's job routes.
 
-`ctl peek`, `ctl code` and `ctl revoke` are requests of the program's internal control channel (what its lobby
-window uses). When a newer Remote Control changes them, the page falls back to `devices` for the device list,
-and generating codes stops working until the plugin is updated.
+Lobby page (`backend/lobby.py`): `GET lobby?window=&since=` (snapshot, service state, sessions, messages),
+`POST lobby/window`, `POST lobby/closed {window}`, `POST node {args}` (one whitelisted node request; `proof`,
+`dial` and `log` are not reachable), `POST control/{id} {name}`, `POST control/{id}/cancel`,
+`POST terminal/{id}`, `POST open {target}` (ncpa.cpl, ms-settings:network-status or an http(s) URL),
+`GET|POST doctor`, `POST doctor/fix {fix, label}`, `GET relays/probe`, `GET|POST skill`.
+
+Older routes kept for compatibility: `POST launch`, `POST code`, `POST code/revoke {token}`, `PUT config`,
+`POST|PUT|DELETE devices/{id}...`.
 
 ## Develop
 

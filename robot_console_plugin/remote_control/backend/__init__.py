@@ -26,9 +26,12 @@ import time
 import unicodedata
 from contextlib import asynccontextmanager
 
+from types import SimpleNamespace
+
 from fastapi import Body, Request
 
 from . import rcwin
+from .lobby import setup_lobby
 
 STATUS_TTL = 3.0
 SLOW_TTL = 30.0
@@ -180,7 +183,7 @@ def setup(ctx):
         if not latest:
             return None
         current = (state['status'] or {}).get('exe', {}).get('version')
-        return {'version': latest['version'], 'checked_at': latest['checked_at'],
+        return {'version': latest['version'], 'checked_at': latest['checked_at'], 'notes': latest.get('notes', ''),
                 'update_available': bool(current) and rcwin.newer(latest['version'], current)}
 
     async def live_facts(found):
@@ -284,7 +287,8 @@ def setup(ctx):
             manifest = await asyncio.to_thread(rcwin.fetch_manifest, ctx.settings().get('proxy') or '', 20)
         except OSError as e:
             raise ctx.error(502, 'download_failed', detail=str(e)[:400]) from None
-        state['latest'] = {'version': manifest['version'], 'checked_at': int(time.time())}
+        state['latest'] = {'version': manifest['version'], 'checked_at': int(time.time()),
+                           'notes': manifest.get('notes', '')}
         try:
             tmp = latest_file + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as f:
@@ -331,13 +335,17 @@ def setup(ctx):
         ps = rcwin.find_powershell()
         if not ps:
             raise ctx.error(500, 'exe_failed', detail='powershell.exe not found')
-        # With a lobby running, the service would start while the lobby holds the device key; the lobby's own
-        # Settings page does the handover. Unknown (None) is let through: the job reports what happens.
-        if await rcwin.lobby_running():
-            raise ctx.error(409, 'lobby_running')
+        # A lobby without the service runs the node with this computer's device key: the service must not go
+        # online beside it. The lobby's own Settings page takes its node offline first; here the lobby is
+        # closed the way `taskkill` without /f does (it says goodbye to its sessions), and the job starts it
+        # again hidden in the tray afterwards, as Windows does at logon.
+        procs = await rcwin.processes() or []
+        lobbies = [p for p, c in procs if c and (not rcwin.command_words(c) or rcwin.command_words(c)[0] == 'lobby')]
         ctx.log.info(f'{action}-service via an elevated start of {found["win"]}')
-        return await submit('service', {'action': action, 'exe_win': found['win'], 'powershell': ps},
-                      f'service {action}', found['win'] or '')
+        return await submit('service', {'action': action, 'exe_win': found['win'], 'powershell': ps,
+                                        'stop_lobbies': lobbies if action == 'install' else [],
+                                        'restart_lobby': True},
+                            f'service {action}', found['win'] or '')
 
     async def open_lobby(found):
         """Starts the lobby; a running one (also in the tray) shows its window instead of a second one."""
@@ -456,6 +464,12 @@ def setup(ctx):
                 await device_ctl(found, command, id, *args)
                 ctx.log.info(f'device {command} {id[:10]}')
             return await status_locked()
+
+    def active_jobs():
+        return [j for j in ctx.jobs.list() if j.get('state') in ACTIVE]
+
+    setup_lobby(ctx, SimpleNamespace(guard=guard, need_host=need_host, need_quiet=need_quiet, exe=exe,
+                                     active_jobs=active_jobs, invalidate=invalidate))
 
     @ctx.router.post('/devices/{id}/agree')
     async def agree(request: Request, id: str):

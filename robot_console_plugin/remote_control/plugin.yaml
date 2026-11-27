@@ -3,11 +3,11 @@
 # control this computer. The console reaches Windows through WSL interop; on plain Linux the page says so.
 id: remote_control
 api: 1
-version: 0.2.1
+version: 0.3.0
 name: {zh: 远程控制, en: Remote control}
 description:
-  zh: 在运行控制台的这台 Windows 电脑上安装并管理 Remote Control（P2P 远程桌面，Apache-2.0），让手机 App 或其他 Windows 电脑远程控制这台电脑：一键下载安装、打开窗口、安装后台服务、生成连接码和二维码、查看设备、修改设置。需要控制台运行在 Windows 10/11 的 WSL 里。
-  en: 'Installs and manages Remote Control (P2P remote desktop, Apache-2.0) on the Windows PC this console runs on, so a phone app or another Windows PC can control this computer: download and install, open its window, install the background service, generate connection codes with a QR code, list devices and change settings. Needs the console in WSL on Windows 10/11.'
+  zh: 在运行控制台的这台 Windows 电脑上安装 Remote Control（P2P 远程桌面，Apache-2.0），并把它的窗口原样搬进控制台：设备列表、连接码、控制、终端、记住与删除设备、网络检测和一键修复、自建中转、后台服务、AI Skills、更新，布局、文案和功能与程序自己的窗口一致。需要控制台运行在 Windows 10/11 的 WSL 里。
+  en: 'Installs Remote Control (P2P remote desktop, Apache-2.0) on the Windows PC this console runs on and brings its window into the console as it is: device list, connection codes, control, terminal, remembering and removing devices, network check with one-click fixes, private relays, background service, AI skills and updates, with the same layout, texts and functions as the program''s own window. Needs the console in WSL on Windows 10/11.'
 author: Leonhart999
 license: Apache-2.0
 homepage: https://github.com/Leonhart999/remote-control/tree/main/robot_console_plugin/remote_control
