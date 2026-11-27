@@ -24,7 +24,7 @@ the Docker release) the page only says that the plugin cannot be used there.
 - **Settings**: device name, LAN discovery, public relay assist, start-up, lock-screen control and stay-awake, the
   same options as the Settings page of the Remote Control window (`remote-control set ...`).
 
-It does not show the remote desktop in the browser and does not ship a phone app.
+The plugin links to the [official Android APK for Remote Control v0.3.8](https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.8/remote-control.apk); it does not repackage the APK or display the desktop in the browser. The app needs Android 10+ on ARM64. On the same LAN select the PC from Available computers. Across networks, tap **+**, paste the PC connection code, tap **Add** and select the PC (see the [upstream Android guide](https://github.com/Peteroooooooo/remote-control/blob/v0.3.8/docs/android.en.md)). Windows updates still verify the signed top-level version and executable hash; the Android asset is separate.
 
 ## Safety
 

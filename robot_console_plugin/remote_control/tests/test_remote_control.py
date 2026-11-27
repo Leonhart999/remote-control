@@ -981,3 +981,16 @@ def test_remember_refused_while_the_other_side_asks(env):
     r = client.post(f'{API}/devices/{PHONE}/remember')
     assert r.status_code == 409 and code_of(r) == 'device_failed'
     assert ['ctl', '--', 'remember', PHONE] not in env.calls()[offset:]
+
+
+def test_upstream_038_unified_manifest_uses_signed_windows_asset():
+    manifest = {'version': '0.3.8',
+                'sha256': 'a38d2bad4c0f6a95c022949fd301971a8463fe04eb887ac5bbb9140f1ccf0130',
+                'sig': '6bdfb0f48fd946a75a46b02e3b7c311329260407276472f73db537e1846fc877'
+                       'c05fe84fceb6cddd9c55928f931fba4ebc019ba182e0ef2bf60c5f2e3137f607',
+                'urls': ['https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.8/remote-control.exe'],
+                'android': {'code': 3008, 'sha256': 'd20289c8e8abe63e902f935ad6c79c1a7734ecdca4f3b7d333896b9c6007bdad',
+                            'urls': ['https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.8/remote-control.apk']}}
+    assert rcwin.validate_manifest(manifest) == {k: manifest[k] for k in ('version', 'sha256', 'urls')}
+    with pytest.raises(ValueError):
+        rcwin.validate_manifest(dict(manifest, sha256=manifest['android']['sha256']))

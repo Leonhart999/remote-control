@@ -53,7 +53,7 @@ const zh = {
     title: '连接手机',
     tip: '连接码一小时内有效，只能用一次，并且只在 Remote Control 窗口开着时有效：关掉窗口或缩到托盘，没用过的连接码就作废。用过一次并在手机上点“记住”之后，手机就能直接连这台电脑，不用再输码。',
     step1: '点下方的“生成连接码”，电脑上会打开 Remote Control 窗口。用手机扫描二维码，复制扫出的文字。',
-    step2: '打开手机 App，把复制的文字粘贴到顶部的输入框，点连接。',
+    step2: '在 Android App 右上角点「+」，粘贴连接码，点「添加」，再选择这台电脑。',
     step3: '电脑上会弹出确认窗口，点“允许”。连上后在手机上点“记住”这台电脑，以后不用再输码。',
     generate: '生成连接码',
     regenerate: '再生成一个',
@@ -187,7 +187,7 @@ const en: typeof zh = {
     title: 'Connect a phone',
     tip: 'A connection code is valid for one hour, works once, and only while the Remote Control window is open: closing it or sending it to the tray voids unused codes. After one connection, mark this PC as remembered on the phone and it connects directly from then on, without a code.',
     step1: 'Click Generate code below; the Remote Control window opens on this PC. Scan the QR code with your phone and copy the text.',
-    step2: 'Open the phone app, paste the copied text into the box at the top and tap Connect.',
+    step2: 'In the Android app, tap + at the top right, paste the code, tap Add, then select this PC.',
     step3: 'Click Allow in the confirmation window on this PC. Then tap Remember on your phone to connect without a code next time.',
     generate: 'Generate code',
     regenerate: 'Generate another',
@@ -308,6 +308,8 @@ const enMore: typeof zhMore = {
 const sectionsZh = {
   local: { route: '中转', routeNone: '未使用（直连或公网辅助）' },
   pair: {
+    apk: '下载 Android APK · v0.3.8',
+    androidHint: '需要 Android 10 或更新版本、64 位 ARM 设备。同一局域网内，可直接从手机的「可用电脑」列表连接。',
     qrLabel: '连接码二维码',
     qrEmpty: '生成后在这里显示二维码',
     codeLabel: '连接码',
@@ -351,6 +353,8 @@ const sectionsZh = {
 const sectionsEn: typeof sectionsZh = {
   local: { route: 'Relay', routeNone: 'none in use (direct or public assist)' },
   pair: {
+    apk: 'Download Android APK · v0.3.8',
+    androidHint: 'Requires Android 10 or later on ARM64. On the same LAN, select this PC from Available computers in the app.',
     qrLabel: 'Connection code QR',
     qrEmpty: 'The QR code shows here once generated',
     codeLabel: 'Connection code',

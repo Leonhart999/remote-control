@@ -3,7 +3,7 @@
 # control this computer. The console reaches Windows through WSL interop; on plain Linux the page says so.
 id: remote_control
 api: 1
-version: 0.2.0
+version: 0.2.1
 name: {zh: 远程控制, en: Remote control}
 description:
   zh: 在运行控制台的这台 Windows 电脑上安装并管理 Remote Control（P2P 远程桌面，Apache-2.0），让手机 App 或其他 Windows 电脑远程控制这台电脑：一键下载安装、打开窗口、安装后台服务、生成连接码和二维码、查看设备、修改设置。需要控制台运行在 Windows 10/11 的 WSL 里。

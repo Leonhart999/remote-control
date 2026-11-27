@@ -100,6 +100,11 @@ onUnmounted(() => { if (clock) clearInterval(clock) })
 
 <template>
   <GlassPanel :title="t('pair.title')" :tip="t('pair.tip')">
+    <div class="rmc-android">
+      <a href="https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.8/remote-control.apk"
+         target="_blank" rel="noopener noreferrer">{{ t('pair.apk') }}</a>
+      <p class="rmc-hint">{{ t('pair.androidHint') }}</p>
+    </div>
     <div class="rmc-pair">
       <div class="rmc-qr-box" :class="{ empty: !qr }">
         <svg
@@ -169,6 +174,8 @@ onUnmounted(() => { if (clock) clearInterval(clock) })
 </template>
 
 <style scoped>
+.rmc-android { margin-bottom: 14px; }
+.rmc-android a { display: inline-block; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; margin-bottom: 4px; }
 .rmc-pair {
   display: flex;
   flex-wrap: wrap;
