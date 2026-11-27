@@ -608,3 +608,58 @@ def test_worker_install_never_overwrites(env, worker, monkeypatch):
     assert victim.read_text() == 'keep me'
     assert (folder / 'remote-control.exe').read_text() == 'placed meanwhile'
     assert not (folder / 'remote-control.exe.part').exists()
+
+
+# ---------------------------------------------------------------- review round 2 guards
+
+def test_exe_setting_must_name_remote_control(env, tmp_path):
+    other = tmp_path / 'calc.exe'
+    shutil.copy(env.exe, other)
+    client, _ = make_client(env, exe_path=str(other))
+    s = client.get('/api/ext/remote_control/status?refresh=1').json()
+    assert s['exe']['setting_invalid'] is True and s['exe']['source'] != 'setting'
+
+
+def test_status_busy_without_cache_while_updating(env):
+    client, ctx = make_client(env)
+    ctx.jobs.records.append({'id': 'u', 'kind': 'update', 'state': 'running', 'params': {}})
+    r = client.get('/api/ext/remote_control/status')
+    assert r.status_code == 409 and code_of(r) == 'busy' and env.calls() == []
+
+
+def test_update_and_service_exclude_each_other(env):
+    client, ctx = make_client(env)
+    assert client.post('/api/ext/remote_control/update').status_code == 200
+    ctx.jobs.records[0]['state'] = 'queued'
+    r = client.post('/api/ext/remote_control/service', json={'action': 'install'})
+    assert r.status_code == 409 and code_of(r) == 'busy'
+
+
+def test_saved_device_role_from_the_end():
+    line = f'{PHONE}  Office trusted backup  my computer  192.168.1.5:5000 [fe80::1]:6000'
+    d = rcwin.parse_devices(line)[0]
+    assert d['name'] == 'Office trusted backup' and d['my_computer'] is True
+
+
+def test_uninstall_passes_the_user_key(env, worker):
+    ps = shutil.which('powershell.exe')
+    code, _ = run_job(worker, env.dir / 'unsvc', 'service',
+                      {'action': 'uninstall', 'exe_win': r'D:\x\remote-control.exe', 'powershell': ps})
+    assert code == 0 and 'uninstall-service --from-lobby' in env.ps_calls()[-1]
+
+
+def test_install_fails_without_hard_links(env, worker, monkeypatch):
+    import hashlib
+    payload = b'MZ fake exe'
+    monkeypatch.setattr(worker.rcwin, 'fetch_manifest', lambda proxy, timeout: {
+        'version': '0.3.5', 'sha256': hashlib.sha256(payload).hexdigest(), 'urls': ['https://a/x.exe']})
+    monkeypatch.setattr(worker.rcwin, 'http_get', fake_download(payload))
+
+    def no_link(a, b):
+        raise PermissionError('operation not permitted')
+    monkeypatch.setattr(worker.os, 'link', no_link)
+    folder = env.dir / 'inst3'
+    code, err = run_job(worker, env.dir / 'job6', 'install',
+                        {'install_dir_wsl': str(folder), 'install_dir_win': r'C:\x', 'proxy': ''})
+    assert code == 1 and err['code'] == 'plugin.remote_control.download_failed'
+    assert not (folder / 'remote-control.exe').exists() and not (folder / 'remote-control.exe.part').exists()

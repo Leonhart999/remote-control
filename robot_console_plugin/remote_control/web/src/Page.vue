@@ -55,6 +55,8 @@ const loadError = ref('')
 const loading = ref(false)
 const acting = ref('')
 const issued = ref<IssuedCode | null>(null)
+const issuedAt = ref(0)        // ms; a status fetched before this cannot know the code yet
+const statusAt = ref(0)
 const now = ref(Date.now() / 1000)
 const form = reactive({ name: '', lan: true, public: true, boot: true, lock: true, awake: true })
 const formBase = ref('')
@@ -133,7 +135,9 @@ async function load(refresh = false) {
   if (loading.value) return
   loading.value = true
   try {
+    const started = Date.now()
     const s = await kit.request<Status>('GET', refresh ? '/status?refresh=1' : '/status', undefined, 30000)
+    statusAt.value = started
     const keepEdits = formDirty.value && status.value?.node
     status.value = s
     loadError.value = ''
@@ -210,6 +214,7 @@ async function generate() {
   const out = await act('code', () => kit.request<IssuedCode>('POST', '/code', undefined, 40000))
   if (out) {
     issued.value = out
+    issuedAt.value = Date.now()
     load(true)
   }
 }
@@ -268,9 +273,15 @@ onUnmounted(() => {
   if (clock) clearInterval(clock)
 })
 
-// A code that expired or was used stops being shown as the current one
+// A code that expired stops being shown as the current one
 watch(now, () => {
   if (issued.value?.expires_at && issued.value.expires_at <= now.value) issued.value = null
+})
+// ... and so does one the program dropped (used, revoked, or voided because its window was closed)
+watch(status, (s) => {
+  const cur = issued.value
+  if (!cur?.token || statusAt.value <= issuedAt.value) return
+  if (!s?.node || !s.node.codes.some((c) => c.token === cur.token && !c.used)) issued.value = null
 })
 </script>
 

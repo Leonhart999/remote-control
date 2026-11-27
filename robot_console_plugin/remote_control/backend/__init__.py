@@ -193,8 +193,10 @@ def setup(ctx):
 
     async def status(refresh=False):
         async with lock:
-            quiet_now = state['status'] and any(k in QUIET_KINDS for k in active_kinds())
-            if not quiet_now and (refresh or not state['status'] or time.monotonic() - state['at'] > STATUS_TTL):
+            if any(k in QUIET_KINDS for k in active_kinds()):
+                if not state['status']:
+                    raise ctx.error(409, 'busy')      # nothing cached yet, and the exe must not be started now
+            elif refresh or not state['status'] or time.monotonic() - state['at'] > STATUS_TTL:
                 if refresh:
                     rcwin.clear_cache()
                 state['status'] = await build_status()
@@ -206,12 +208,16 @@ def setup(ctx):
     def invalidate():
         state['at'] = 0.0
 
-    def submit(kind, params, title, target=''):
-        busy = {'install': ('install', 'update'), 'update': ('install', 'update'), 'service': ('service',)}[kind]
-        if any(k in busy for k in active_kinds()):
-            raise ctx.error(409, 'busy')
-        invalidate()
-        return ctx.jobs.submit(kind, params, title=title, target=target)
+    async def submit(kind, params, title, target=''):
+        """Queues a job. Holds the status lock, so no status probe of the exe is running when an update or a
+        service change starts (a probe can delete the updater's staged exe)."""
+        busy = {'install': ('install', 'update'), 'update': ('install', 'update', 'service'),
+                'service': ('service', 'update')}[kind]
+        async with lock:
+            if any(k in busy for k in active_kinds()):
+                raise ctx.error(409, 'busy')
+            invalidate()
+            return ctx.jobs.submit(kind, params, title=title, target=target)
 
     # ---------------------------------------------------------- routes
 
@@ -252,7 +258,7 @@ def setup(ctx):
         if not folder or not folder_wsl:
             raise ctx.error(400, 'bad_request', detail='no install folder (set one in the plugin settings)')
         ctx.log.info(f'installing remote-control.exe into {folder}')
-        return submit('install', {'install_dir_win': folder, 'install_dir_wsl': folder_wsl,
+        return await submit('install', {'install_dir_win': folder, 'install_dir_wsl': folder_wsl,
                                   'proxy': ctx.settings().get('proxy') or ''}, 'install', folder)
 
     @ctx.router.post('/update')
@@ -261,7 +267,7 @@ def setup(ctx):
         need_quiet()
         found = await need_exe()
         ctx.log.info(f'updating {found["win"]}')
-        return submit('update', {'exe_wsl': found['wsl'], 'exe_win': found['win']}, 'update', found['win'] or '')
+        return await submit('update', {'exe_wsl': found['wsl'], 'exe_win': found['win']}, 'update', found['win'] or '')
 
     @ctx.router.post('/service')
     async def service(request: Request, body: dict = Body(default=None)):
@@ -279,7 +285,7 @@ def setup(ctx):
         if await rcwin.lobby_running():
             raise ctx.error(409, 'lobby_running')
         ctx.log.info(f'{action}-service via an elevated start of {found["win"]}')
-        return submit('service', {'action': action, 'exe_win': found['win'], 'powershell': ps},
+        return await submit('service', {'action': action, 'exe_win': found['win'], 'powershell': ps},
                       f'service {action}', found['win'] or '')
 
     async def open_lobby(found):

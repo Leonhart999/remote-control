@@ -211,7 +211,8 @@ def _find_local(setting, install_dir_win):
     candidates = []
     if (setting or '').strip():
         wsl = to_wsl(setting)
-        if wsl and os.path.isfile(wsl):
+        # only a file named remote-control.exe: the setting must not turn the status probe into "run anything"
+        if wsl and os.path.basename(wsl.replace('\\', '/')).lower() == EXE_NAME and os.path.isfile(wsl):
             candidates.append((wsl, 'setting'))
         else:
             out['setting_invalid'] = True
@@ -389,7 +390,9 @@ def parse_peek(text, now=None):
 DEVICE_LINE_RE = re.compile(r'^(?P<name>.+?)\s+(?P<status>\S+)\s+(?P<id>[0-9a-f]{64})\s*$')
 
 
-SAVED_DEVICE_RE = re.compile(r'^(?P<id>[0-9a-f]{64})\s+(?P<name>.+?)\s+(?P<role>my computer|trusted)(?:\s.*)?$')
+# id, name (may contain anything, also the role words), role, then the saved addresses (ip:port, [v6]:port)
+SAVED_DEVICE_RE = re.compile(
+    r'^(?P<id>[0-9a-f]{64})\s+(?P<name>.+)\s+(?P<role>my computer|trusted)(?:\s+\S*:\d+)*\s*$')
 
 
 def parse_devices(text):

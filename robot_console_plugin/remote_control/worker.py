@@ -97,16 +97,11 @@ def publish(part, target, folder_win):
     except FileExistsError:
         remove(part)
         raise JobError('already_installed', path=folder_win.rstrip('\\') + '\\' + rcwin.EXE_NAME) from None
-    except OSError:
-        pass                              # file system without hard links: check, then rename
-    if os.path.lexists(target):
+    except OSError as e:
+        # no hard links here (Windows drives in WSL have them): a rename could replace an exe placed meanwhile
         remove(part)
-        raise JobError('already_installed', path=folder_win.rstrip('\\') + '\\' + rcwin.EXE_NAME)
-    try:
-        os.rename(part, target)
-    except OSError:
-        remove(part)
-        raise JobError('file_in_use', path=folder_win) from None
+        raise JobError('download_failed', detail=f'cannot place the exe in {folder_win} without overwriting: {e}'
+                       [-400:], url='') from None
 
 
 def install(params, job_dir):
@@ -191,10 +186,10 @@ def update(params, job_dir):
 def service_script(action, exe_win):
     """PowerShell text that starts `remote-control.exe install-service|uninstall-service` elevated and exits
     with its exit code, or prints UAC_MARKER (and exits 3) when the UAC prompt is declined."""
-    if action == 'install':
-        args = ("('install-service --from-lobby \"' + (Join-Path $env:APPDATA 'remote-control\\device.key') + '\"')")
-    else:
-        args = "'uninstall-service'"
+    # $env:APPDATA is read by this (not elevated) PowerShell, so the key path is the user's even when another
+    # administrator approves the prompt; upstream's lobby passes the same --from-lobby for both actions
+    verb = 'install-service' if action == 'install' else 'uninstall-service'
+    args = (f"('{verb} --from-lobby \"' + (Join-Path $env:APPDATA 'remote-control\\device.key') + '\"')")
     return rcwin.ps_script(
         'try { '
         f'$p = Start-Process -FilePath {rcwin.ps_quote(exe_win)} -ArgumentList {args} '
