@@ -269,7 +269,140 @@ const en: typeof zh = {
   },
 }
 
+// Texts of the redesigned page (status hero, readiness track, device actions), merged over the ones above
+const zhMore = {
+  loading: '正在读取 Remote Control 的状态……',
+  retry: '重试',
+  updatedNow: '刚刚更新',
+  updatedAgo: '{s} 秒前更新',
+  hero: {
+    offline: { title: 'Remote Control 没有运行', sub: '手机现在连不上这台电脑。打开它的窗口就能上线；装了后台服务后会开机自动上线。' },
+    request: { title: '有设备请求记住这台电脑', sub: '在下方“设备”里同意后，它以后就能直接连接 {name}。' },
+    unpaired: { title: '可以连接手机了', sub: '{name} 已在线。用下方的连接码让手机连上一次，再在手机上点“记住”。' },
+    ready: { title: '手机可以直接连接这台电脑', sub: '{name} 在线，记住过的设备无需连接码即可连接。' },
+  },
+  track: {
+    installed: { title: '安装', done: '已找到 remote-control.exe', todo: '还没有安装' },
+    online: { title: '在线', done: '窗口或后台服务正在运行', todo: '打开窗口或安装后台服务' },
+    paired: { title: '配对设备', done: '已记住 {n} 台设备', todo: '用连接码连接一次手机' },
+  },
+}
+const enMore: typeof zhMore = {
+  loading: 'Reading the state of Remote Control…',
+  retry: 'Retry',
+  updatedNow: 'updated just now',
+  updatedAgo: 'updated {s} s ago',
+  hero: {
+    offline: { title: 'Remote Control is not running', sub: 'The phone cannot reach this PC now. Open its window to go online; with the background service it goes online at start-up.' },
+    request: { title: 'A device asks to remember this PC', sub: 'Agree under Devices below, and it can connect to {name} directly from then on.' },
+    unpaired: { title: 'Ready to connect a phone', sub: '{name} is online. Connect the phone once with a code below, then tap Remember on the phone.' },
+    ready: { title: 'Your phone can connect directly', sub: '{name} is online; remembered devices connect without a code.' },
+  },
+  track: {
+    installed: { title: 'Install', done: 'remote-control.exe found', todo: 'not installed yet' },
+    online: { title: 'Online', done: 'its window or the background service runs', todo: 'open its window or install the service' },
+    paired: { title: 'Paired devices', done: '{n} remembered', todo: 'connect the phone once with a code' },
+  },
+}
+
+const sectionsZh = {
+  local: { route: '中转', routeNone: '未使用（直连或公网辅助）' },
+  pair: {
+    qrLabel: '连接码二维码',
+    qrEmpty: '生成后在这里显示二维码',
+    codeLabel: '连接码',
+    copyCode: '复制连接码',
+    afterCode: '手机粘贴连接码后，电脑上的 Remote Control 窗口会询问是否允许，点“允许”即可。',
+  },
+  devices: {
+    tip: '“我的电脑”可以不经确认直接连接；信任设备每次连接时这台电脑会弹窗询问。临时设备是用连接码或在局域网里认识的，窗口关掉后就会消失，点“记住”可保留。',
+    count: '{online}/{total} 在线',
+    requestText: '{name} 请求和这台电脑互相记住',
+    agree: '同意',
+    refuse: '拒绝',
+    agreed: '已记住 {name}',
+    temporary: '临时',
+    remember: '记住',
+    asked: '已发出请求，等对方同意',
+    cancelAsk: '取消请求',
+    myComputerHelp: '打开后，这台设备连接时不用在电脑上确认',
+    actions: '操作',
+    rename: '重命名',
+    renameTitle: '重命名设备',
+    renameBody: '只改这台电脑上显示的名称。留空则使用对方自己的名称。',
+    renamePlaceholder: '设备名称',
+    renameInvalid: '最多 40 个字符，不能包含控制字符',
+    remove: '移除',
+    removeConfirm: '从设备列表移除 {name}？之后它需要重新用连接码连接。',
+    removed: '已移除 {name}',
+    offlineNote: 'Remote Control 没有运行，设备的状态和操作暂时不可用。',
+  },
+  settings: {
+    groupNetwork: '网络',
+    groupService: '后台服务',
+    reset: '撤销修改',
+    unsaved: '有未保存的修改',
+  },
+  errors: {
+    device_unknown: '设备列表里没有这台设备，可能已经被移除。',
+    device_failed: '操作没有完成：{detail}',
+  },
+}
+const sectionsEn: typeof sectionsZh = {
+  local: { route: 'Relay', routeNone: 'none in use (direct or public assist)' },
+  pair: {
+    qrLabel: 'Connection code QR',
+    qrEmpty: 'The QR code shows here once generated',
+    codeLabel: 'Connection code',
+    copyCode: 'Copy code',
+    afterCode: 'After the phone pastes the code, the Remote Control window on this PC asks whether to allow it: click Allow.',
+  },
+  devices: {
+    tip: 'My computer devices connect without asking; for trusted devices this PC asks each time. Temporary devices were met with a code or on the LAN and disappear when the window closes; Remember keeps them.',
+    count: '{online}/{total} online',
+    requestText: '{name} asks to remember each other with this PC',
+    agree: 'Agree',
+    refuse: 'Decline',
+    agreed: '{name} remembered',
+    temporary: 'Temporary',
+    remember: 'Remember',
+    asked: 'Request sent; waiting for the other side',
+    cancelAsk: 'Cancel request',
+    myComputerHelp: 'When on, this device connects without a confirmation on the PC',
+    actions: 'Actions',
+    rename: 'Rename',
+    renameTitle: 'Rename device',
+    renameBody: 'Changes only the name shown on this PC. Leave it empty to use the device\'s own name.',
+    renamePlaceholder: 'Device name',
+    renameInvalid: 'At most 40 characters, no control characters',
+    remove: 'Remove',
+    removeConfirm: 'Remove {name} from the device list? It then has to connect with a code again.',
+    removed: '{name} removed',
+    offlineNote: 'Remote Control is not running; device states and actions are unavailable for now.',
+  },
+  settings: {
+    groupNetwork: 'Network',
+    groupService: 'Background service',
+    reset: 'Undo changes',
+    unsaved: 'Unsaved changes',
+  },
+  errors: {
+    device_unknown: 'This device is not in the device list; it may have been removed.',
+    device_failed: 'The action did not complete: {detail}',
+  },
+}
+
+type Tree = { [k: string]: unknown }
+function merge(base: Tree, extra: Tree): Tree {
+  const out: Tree = { ...base }
+  for (const [k, v] of Object.entries(extra)) {
+    const b = out[k]
+    out[k] = v && typeof v === 'object' && b && typeof b === 'object' ? merge(b as Tree, v as Tree) : v
+  }
+  return out
+}
+
 export const messages = {
-  'zh-CN': { ...zh, common: commonMessages['zh-CN'] },
-  en: { ...en, common: commonMessages.en },
+  'zh-CN': { ...merge(merge(zh, zhMore), sectionsZh), common: commonMessages['zh-CN'] },
+  en: { ...merge(merge(en, enMore), sectionsEn), common: commonMessages.en },
 }
