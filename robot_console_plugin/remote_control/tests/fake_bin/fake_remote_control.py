@@ -16,6 +16,12 @@ except OSError:
 
 ME = 'b' * 64
 PHONE = 'f' * 64
+PC = 'c' * 64
+names = {PHONE: 'HUAWEI ICL-AL20', PC: 'PETER'}
+devices = mode.get('devices', {
+    PHONE: {'listed': False, 'auto': False, 'asking': 'in'},
+    PC: {'listed': True, 'auto': False, 'asking': '-'},
+})
 args = sys.argv[1:]
 cmd = args[0] if args else ''
 
@@ -34,9 +40,12 @@ elif cmd == 'ctl' and args[1:2] == ['peek']:
         f'ok\tme\t{ME}\t1',
         'settings\tLEONHART\t\t1\t1\t0\t1\t1\tauto\t0',
         'relay\thttps://relay.example:7843/\thome\t',
-        f'dev\t{PHONE}\t1\t1\t-\tonline\t69.2\t2\t0\tHUAWEI ICL-AL20\tin',
-        f'dev\t{"c" * 64}\t1\t0\t-\toffline\t0.0\t0\t0\tPETER\t-',
     ]
+    for device_id, device in devices.items():
+        name = device.get('name') or names[device_id]
+        status, rtt = ('online', '69.2') if device_id == PHONE else ('offline', '0.0')
+        lines.append(f'dev\t{device_id}\t{int(device["listed"])}\t{int(device["auto"])}\t-\t{status}\t{rtt}'
+                     f'\t0\t0\t{name}\t{device["asking"]}')
     if mode.get('code'):
         lines.append(f'code\t0123456789abcdef\t60\t{mode["code"]}')
     print('\n'.join(lines))
@@ -47,6 +56,45 @@ elif cmd == 'ctl' and args[1:2] == ['code']:
     print('ok\t' + mode.get('code', 'rc1TESTCODE'))
 elif cmd == 'ctl' and args[1:2] == ['revoke']:
     print('ok\t')
+elif cmd == 'ctl' and args[1] in ('agree', 'refuse', 'remember', 'cancel-remember', 'rename', 'auto', 'remove'):
+    action, device_id = args[1:3]
+    if not mode.get('node', True) or mode.get('offline_on') == action:
+        print('remote-control: not running', file=sys.stderr)
+        sys.exit(1)
+    error = mode.get('ctl_err')
+    if isinstance(error, dict):
+        error = error.get(action)
+    device = devices.get(device_id)
+    if action == 'remember' and device is None:
+        error = error or 'The other device is no longer available'
+    if action == 'agree' and (device is None or device['asking'] != 'in'):
+        error = error or 'The request is no longer active'
+    if error:
+        print(f'err\t{error}')
+        sys.exit(0)
+    answer = ''
+    if device is None:
+        pass   # upstream remove/refuse/cancel/rename/auto are no-ops for an absent device
+    elif action == 'remember' and device['listed']:
+        answer = 'both'
+    elif action == 'agree' or (action == 'remember' and device['asking'] == 'in'):
+        device.update(listed=True, asking='-')
+        if action == 'remember':
+            answer = 'both'
+    elif action == 'remember':
+        device['asking'] = 'out'
+    elif action in ('refuse', 'cancel-remember'):
+        device['asking'] = '-'
+    elif action == 'rename':
+        device['name'] = args[3]
+    elif action == 'auto':
+        device['auto'] = args[3] == '1'
+    elif action == 'remove':
+        del devices[device_id]
+    mode['devices'] = devices
+    with open(os.path.join(d, 'mode.json'), 'w', encoding='utf-8') as f:
+        json.dump(mode, f)
+    print('ok\t' + answer)
 elif cmd == 'devices':
     print('HUAWEI ICL-AL20  offline      ' + PHONE)
     print('PETER            online       ' + 'c' * 64)

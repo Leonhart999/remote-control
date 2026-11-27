@@ -190,7 +190,7 @@ async def default_install_dir():
 
 async def running_exe():
     """Path (Windows form) of a running remote-control.exe, cached for a while; None when none runs."""
-    hit = _cached('process', 60)
+    hit = _cached('process', 30)
     if hit is not KeyError:
         return hit
     try:
@@ -201,7 +201,7 @@ async def running_exe():
         return None
     lines = [ln.strip() for ln in strip_noise(out).splitlines() if ln.strip()]
     value = lines[-1] if code == 0 and lines and lines[-1].lower().endswith('.exe') else None
-    _cache['process'] = (time.monotonic() - (0 if value else 45), value)   # retry a miss after 15 s
+    _cache['process'] = (time.monotonic() - (0 if value else 15), value)   # retry a miss after 15 s
     return value
 
 
@@ -331,6 +331,14 @@ def _strip_ok(text):
     return None
 
 
+def ctl_error(text):
+    """None for an ok reply, otherwise the node's bounded error detail."""
+    tag, _, detail = strip_noise(text).partition('\t')
+    if tag == 'ok' or tag.startswith('ok\n'):
+        return None
+    return short(detail) if tag == 'err' else 'unexpected ctl reply'
+
+
 def _bit(value):
     return value.strip() == '1'
 
@@ -344,7 +352,8 @@ def parse_peek(text, now=None):
     node = None
     settings = None
     relays, devices, codes = [], [], []
-    for line in body.splitlines():
+    # Snapshot records use LF (CRLF is normalized by strip_noise). U+2028 can occur inside a name.
+    for line in body.split('\n'):
         f = line.split('\t')
         kind = f[0]
         if kind == 'me' and len(f) >= 2 and ID_RE.match(f[1]):
