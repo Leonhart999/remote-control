@@ -1,9 +1,12 @@
 import SwiftUI
 
-/// Shortcut keys plus a draft box under the capsule. Text is typed into the draft (so Chinese
-/// input methods can finish composing) and sent on 发送 or Return; keys go out right away.
-/// Ctrl / Alt / Shift / Win are one-shot: tap one, then a key or a typed letter, and the chord
-/// is sent with the modifier released afterwards.
+/// Shortcut keys plus a draft box under the session toolbar. Text is typed into the draft (so
+/// Chinese input methods can finish composing) and sent on 发送 or Return; keys go out right
+/// away. Ctrl / Alt / Shift / Win are one-shot: tap one, then a key or a typed letter, and the
+/// chord is sent with the modifier released afterwards.
+///
+/// The panel is one Liquid Glass surface (material before iOS 26). Everything on it uses
+/// fills, never glass, so there is no glass on glass.
 struct KeyBar: View {
     @ObservedObject var model: AppModel
     let onClose: () -> Void
@@ -12,82 +15,154 @@ struct KeyBar: View {
     @State private var armed: [Int] = []
     @FocusState private var focused: Bool
 
-    private struct Key: Identifiable {
+    struct Key: Identifiable {
         let label: String
         let scan: Int
         var chord: Int? = nil
         var mod = false
+        /// SF Symbol drawn instead of `label` where the symbol is clearer.
+        var symbol: String? = nil
+        /// What VoiceOver reads when `label` alone is unclear (symbols, abbreviations).
+        var spoken: String? = nil
         var id: String { label }
     }
 
-    private let keys: [Key] = [
-        Key(label: "Esc", scan: Scan.esc),
-        Key(label: "Tab", scan: Scan.tab),
+    // Key clusters, left to right. Each cluster is its own literal so the type checker
+    // never sees one long chain.
+    private static let escapeKeys: [Key] = [
+        Key(label: "Esc", scan: Scan.esc, spoken: "Esc 键"),
+        Key(label: "Tab", scan: Scan.tab, symbol: "arrow.right.to.line", spoken: "Tab 键"),
+    ]
+
+    private static let modifierKeys: [Key] = [
         Key(label: "Ctrl", scan: Scan.ctrl, mod: true),
         Key(label: "Alt", scan: Scan.alt, mod: true),
-        Key(label: "Shift", scan: Scan.shift, mod: true),
-        Key(label: "Win", scan: Scan.win, mod: true),
-        Key(label: "←", scan: Scan.left),
-        Key(label: "↑", scan: Scan.up),
-        Key(label: "↓", scan: Scan.down),
-        Key(label: "→", scan: Scan.right),
+        Key(label: "Shift", scan: Scan.shift, mod: true, symbol: "shift", spoken: "Shift"),
+        Key(label: "Win", scan: Scan.win, mod: true, spoken: "Win 键"),
+    ]
+
+    private static let arrowKeys: [Key] = [
+        Key(label: "←", scan: Scan.left, symbol: "arrow.left", spoken: "左方向键"),
+        Key(label: "↑", scan: Scan.up, symbol: "arrow.up", spoken: "上方向键"),
+        Key(label: "↓", scan: Scan.down, symbol: "arrow.down", spoken: "下方向键"),
+        Key(label: "→", scan: Scan.right, symbol: "arrow.right", spoken: "右方向键"),
+    ]
+
+    private static let pageKeys: [Key] = [
         Key(label: "Home", scan: Scan.home),
         Key(label: "End", scan: Scan.end),
-        Key(label: "PgUp", scan: Scan.pgUp),
-        Key(label: "PgDn", scan: Scan.pgDn),
-        Key(label: "⌫", scan: Scan.backspace),
-        Key(label: "Del", scan: Scan.delete),
-        Key(label: "Enter", scan: Scan.enter),
+        Key(label: "PgUp", scan: Scan.pgUp, spoken: "向上翻页"),
+        Key(label: "PgDn", scan: Scan.pgDn, spoken: "向下翻页"),
+    ]
+
+    private static let editKeys: [Key] = [
+        Key(label: "⌫", scan: Scan.backspace, symbol: "delete.left", spoken: "退格"),
+        Key(label: "Del", scan: Scan.delete, spoken: "Delete 删除"),
+        Key(label: "Enter", scan: Scan.enter, symbol: "return", spoken: "回车"),
+    ]
+
+    private static let shortcutKeys: [Key] = [
         Key(label: "复制", scan: 0x2E, chord: Scan.ctrl),
         Key(label: "粘贴", scan: 0x2F, chord: Scan.ctrl),
         Key(label: "撤销", scan: 0x2C, chord: Scan.ctrl),
         Key(label: "全选", scan: 0x1E, chord: Scan.ctrl),
-    ] + (1...12).map { Key(label: "F\($0)", scan: Scan.f($0)) }
+    ]
+
+    private static let functionKeys: [Key] = (1...12).map { n in
+        Key(label: "F\(n)", scan: Scan.f(n))
+    }
+
+    private static let clusters: [[Key]] = [
+        escapeKeys, modifierKeys, arrowKeys, pageKeys, editKeys, shortcutKeys, functionKeys,
+    ]
+
+    /// Panel padding: panel radius minus inner radius, so the field and keys read concentric.
+    private static let panelPadding: CGFloat = Theme.Radius.panel - Theme.Radius.inner
+
+    /// Label height inside the bordered 发送 button; with the style's own insets the
+    /// button comes out about 44 pt tall, level with the draft field.
+    private static let sendLabelMinHeight: CGFloat = 30
+
+    /// Height of the hairline between key clusters, a little shorter than a key cap.
+    private static let separatorHeight: CGFloat = 24
 
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                TextField("输入文字，回车发送并换行", text: $draft)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .focused($focused)
-                    .submitLabel(.send)
-                    .onSubmit { sendDraft(withEnter: true) }
-                    .padding(.horizontal, 12)
-                    .frame(height: 36)
-                    .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                Button("发送") { sendDraft(withEnter: false) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(draft.isEmpty)
-                Button { onClose() } label: {
-                    Image(systemName: "xmark").frame(width: 30, height: 30)
-                }
-                .accessibilityLabel("收起键盘")
+        VStack(spacing: Theme.Spacing.s) {
+            draftRow
+            keyRow
+        }
+        .padding(Self.panelPadding)
+        .frame(maxWidth: Theme.Size.panelMaxWidth)
+        .floatingGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .environment(\.colorScheme, .dark)
+        .onAppear { focused = true }
+    }
+
+    private var draftRow: some View {
+        HStack(spacing: Theme.Spacing.s) {
+            TextField("输入文字，回车发送并换行", text: $draft)
+                .textFieldStyle(.plain)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .focused($focused)
+                .submitLabel(.send)
+                .onSubmit { sendDraft(withEnter: true) }
+                .padding(.horizontal, Theme.Spacing.m)
+                .frame(minHeight: Theme.Size.hit)
+                .background(
+                    Theme.Colors.onGlassFill,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
+                )
+
+            Button(action: sendTyped) {
+                Text("发送")
+                    .bold()
+                    .frame(minHeight: Self.sendLabelMinHeight)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(keys) { k in
-                        Button { tap(k) } label: {
-                            Text(k.label)
-                                .font(.system(size: 14, weight: .medium))
-                                .frame(minWidth: 40, minHeight: 34)
-                                .padding(.horizontal, 6)
-                                .background(
-                                    armed.contains(k.scan) && k.mod ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: Theme.Radius.inner))
+            .disabled(draft.isEmpty)
+
+            Button(action: onClose) {
+                Label("收起键盘", systemImage: "xmark")
+                    .labelStyle(.iconOnly)
+                    .font(Font.body.bold())
+                    .frame(width: Theme.Size.hit, height: Theme.Size.hit)
+                    .background(Theme.Colors.onGlassFill, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var keyRow: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: Theme.Spacing.s) {
+                ForEach(Self.clusters.indices, id: \.self) { index in
+                    if index > 0 {
+                        clusterSeparator
+                    }
+                    HStack(spacing: Theme.Spacing.xs) {
+                        ForEach(Self.clusters[index]) { key in
+                            KeyCap(key: key, armed: isArmed(key)) { tap(key) }
                         }
                     }
                 }
             }
         }
-        .foregroundStyle(.white)
-        .padding(10)
-        .frame(maxWidth: 760)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .environment(\.colorScheme, .dark)
-        .onAppear { focused = true }
+        .scrollIndicators(.hidden)
+    }
+
+    /// Hairline between key clusters.
+    private var clusterSeparator: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.22))
+            .frame(width: 1, height: Self.separatorHeight)
+            .accessibilityHidden(true)
+    }
+
+    private func isArmed(_ k: Key) -> Bool {
+        k.mod && armed.contains(k.scan)
     }
 
     private func tap(_ k: Key) {
@@ -103,6 +178,10 @@ struct KeyBar: View {
         if let c = k.chord, !mods.contains(c) { mods.insert(c, at: 0) }
         if mods.isEmpty { model.tapKey(k.scan) } else { model.chord(mods, k.scan) }
         armed = []
+    }
+
+    private func sendTyped() {
+        sendDraft(withEnter: false)
     }
 
     private func sendDraft(withEnter: Bool) {
@@ -133,100 +212,4 @@ struct KeyBar: View {
         if withEnter { model.tapKey(Scan.enter) }
         focused = true
     }
-}
-
-/// Bottom-right four-way wheel: a tap is one notch, holding scrolls at a steady speed.
-struct ScrollWheel: View {
-    let onStart: () -> Void
-    let onStep: (_ delta: Int, _ horizontal: Bool) -> Void
-
-    private enum Dir { case up, down, left, right }
-
-    @State private var dir: Dir?
-    @State private var repeater = WheelRepeater()
-
-    var body: some View {
-        GeometryReader { geo in
-            let size = min(geo.size.width, geo.size.height)
-            ZStack {
-                Circle().fill(Color.black.opacity(0.34))
-                Circle().stroke(Color.white.opacity(0.24), lineWidth: 1)
-                Circle().fill(Color.black.opacity(0.0)).frame(width: size * 0.45, height: size * 0.45)
-                    .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 1))
-                arrow("chevron.up", active: dir == .up).offset(y: -size * 0.36)
-                arrow("chevron.down", active: dir == .down).offset(y: size * 0.36)
-                arrow("chevron.left", active: dir == .left).offset(x: -size * 0.36)
-                arrow("chevron.right", active: dir == .right).offset(x: size * 0.36)
-            }
-            .opacity(dir == nil ? 0.62 : 0.95)
-            .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        let next = resolve(v.location, size: size)
-                        if next != dir { change(to: next) }
-                    }
-                    .onEnded { _ in change(to: nil) }
-            )
-        }
-        .accessibilityLabel("滚轮")
-    }
-
-    private func arrow(_ name: String, active: Bool) -> some View {
-        Image(systemName: name)
-            .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(active ? Color.accentColor : Color.white.opacity(0.85))
-    }
-
-    private func resolve(_ p: CGPoint, size: CGFloat) -> Dir? {
-        let dx = p.x - size / 2, dy = p.y - size / 2
-        let d = hypot(dx, dy)
-        let outer = size / 2
-        if d < outer * 0.45 * 0.6 || d > outer * 1.18 { return nil }
-        if abs(dy) >= abs(dx) { return dy < 0 ? .up : .down }
-        return dx < 0 ? .left : .right
-    }
-
-    private func change(to next: Dir?) {
-        repeater.stop()
-        let wasIdle = dir == nil
-        dir = next
-        guard let next else { return }
-        if wasIdle { onStart() }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let step = onStep
-        let (delta, horizontal): (Int, Bool)
-        switch next {
-        case .up: (delta, horizontal) = (120, false)
-        case .down: (delta, horizontal) = (-120, false)
-        case .left: (delta, horizontal) = (-120, true)
-        case .right: (delta, horizontal) = (120, true)
-        }
-        repeater.start { step(delta, horizontal) }
-    }
-}
-
-/// Fires once now, again after 230 ms, then every 75 ms until stopped (as on Android).
-final class WheelRepeater: NSObject {
-    private var timer: Timer?
-    private var step: () -> Void = {}
-
-    func start(_ step: @escaping () -> Void) {
-        stop()
-        self.step = step
-        step()
-        timer = Timer.scheduledTimer(timeInterval: 0.23, target: self, selector: #selector(first), userInfo: nil, repeats: false)
-    }
-
-    func stop() {
-        timer?.invalidate()
-        timer = nil
-    }
-
-    @objc private func first() {
-        step()
-        timer = Timer.scheduledTimer(timeInterval: 0.075, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
-    }
-
-    @objc private func tick() { step() }
 }

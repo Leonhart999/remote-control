@@ -76,3 +76,13 @@ Android 端向子网广播地址和 `255.255.255.255` 发 UDP 查询包（端口
 - 分支 `feat/ios` 只推到了 fork Leonhart999/remote-control，原仓库没有推送，也没有提 PR。
 - CI 通过，IPA 本地副本在 `D:\AI\scratch\rc-ios-ipa\remote-control.ipa`。
 - **还没有在真机上运行过。** 视频解码、局域网单播发现、手势手感都要在 iPad 上验证。
+
+## 2026-11-29 UI 美化：Liquid Glass（分支 `ios-glass-ui`，版本 0.2.0）
+
+参照 twostraws/SwiftUI-Agent-Skill（swiftui-pro）和 heyparsadev/liquid-glass-skill 重做了界面，功能和交互逻辑不变。
+
+- **部署目标仍是 iOS 16。** 所有玻璃 API 都收在 `UI/GlassCompat.swift` 里，用 `#available(iOS 26.0, *)` 隔开：iOS 26 及以上是 Liquid Glass，更早的系统沿用原来的 ultraThinMaterial 外观。设计常量放在 `UI/Theme.swift`，新增两个颜色资源 `Canvas`、`Surface`。
+- **设备列表**（内容层，不用玻璃）：从 List 改成自适应卡片网格（iPad 横屏多列，窄窗口单列）。卡片上有状态图标块、路径、延迟、「已记住」标签，以及原来的同意、拒绝、记住和菜单操作。添加连接码改用系统 `PasteButton`，不会再弹出粘贴授权提示。iOS 26 上导航栏下方加了一行副标题，显示在线台数和本机 ID。
+- **会话画面**（功能层，用玻璃）：顶部的断开、触控模式、恢复原大小、键盘、更多这几个按钮各自是一块玻璃，放在同一个 `GlassEffectContainer` 里，恢复原大小按钮出现时会从相邻按钮里长出来；键盘栏打开时，键盘按钮用强调色着色。键盘栏是一整块玻璃面板，按键按功能分组，用 SF Symbols 显示。滚轮是一个玻璃圆盘，按下的方向会高亮。连接状态卡和提示条也改成了玻璃。
+- **无障碍**：图标按钮都有中文标签；滚轮支持 VoiceOver 的调节和命名动作；提示条会朗读出来；开启「减弱动态效果」时只做淡入淡出；开启「按钮形状」时玻璃按钮会显示描边。
+- linter `check_glass.py --target 16.0` 报 0 个错误、0 个警告。剩下 3 条 info 都是 27.2 SDK 的改名提示，因为要兼容 iOS 16，所以没改。
