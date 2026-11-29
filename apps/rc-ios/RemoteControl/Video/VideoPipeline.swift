@@ -198,11 +198,25 @@ struct CursorGlyph {
     let image: CGImage
     let width: Int
     let height: Int
+    /// Size the host draws the cursor at, in host pixels (the bitmap is smaller on high-DPI monitors).
+    let displayWidth: Int
+    let displayHeight: Int
+    /// Hot spot in bitmap pixels.
     let hotX: Int
     let hotY: Int
 
-    /// `rgba` is premultiplied RGBA8888 from the engine; copied here.
-    static func make(width: Int, height: Int, hotX: Int, hotY: Int, rgba: UnsafePointer<UInt8>?, len: Int) -> CursorGlyph? {
+    /// `rgba` is premultiplied RGBA8888 from the engine; copied here. A display size of 0 means
+    /// the bitmap size.
+    static func make(
+        width: Int,
+        height: Int,
+        displayWidth: Int,
+        displayHeight: Int,
+        hotX: Int,
+        hotY: Int,
+        rgba: UnsafePointer<UInt8>?,
+        len: Int
+    ) -> CursorGlyph? {
         guard width > 0, height > 0, let rgba, len >= width * height * 4 else { return nil }
         let data = Data(bytes: rgba, count: width * height * 4) as CFData
         guard let provider = CGDataProvider(data: data),
@@ -223,6 +237,8 @@ struct CursorGlyph {
             image: image,
             width: width,
             height: height,
+            displayWidth: displayWidth > 0 ? displayWidth : width,
+            displayHeight: displayHeight > 0 ? displayHeight : height,
             hotX: min(max(hotX, 0), width - 1),
             hotY: min(max(hotY, 0), height - 1)
         )

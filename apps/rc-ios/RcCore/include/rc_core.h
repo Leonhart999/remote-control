@@ -28,9 +28,10 @@ typedef struct RcCallbacks {
     void (*on_stats)(void *ctx, int32_t fps, int32_t kbps, int32_t rtt_ms, const char *path_kind);
     void (*on_hint)(void *ctx, int32_t code, const char *message);
     void (*on_notice)(void *ctx, const char *message);
-    /// Premultiplied RGBA8888, width * height * 4 bytes.
-    void (*on_cursor_shape)(void *ctx, int32_t id, int32_t width, int32_t height, int32_t hot_x, int32_t hot_y,
-                            const uint8_t *rgba, size_t len);
+    /// Premultiplied RGBA8888, width * height * 4 bytes. disp_w x disp_h is the size the host draws the
+    /// cursor at (larger than the bitmap on high-DPI monitors); hot_x, hot_y are in bitmap pixels.
+    void (*on_cursor_shape)(void *ctx, int32_t id, int32_t width, int32_t height, int32_t disp_w, int32_t disp_h,
+                            int32_t hot_x, int32_t hot_y, const uint8_t *rgba, size_t len);
     void (*on_cursor_use)(void *ctx, int32_t id);
     void (*on_cursor_hidden)(void *ctx);
     void (*on_cursor_meta)(void *ctx, int32_t kind);
@@ -49,6 +50,19 @@ char *rc_init(const char *files_dir, const char *device_name, RcCallbacks callba
 void rc_set_broadcasts(const char *csv);
 void rc_set_device_name(const char *name);
 void rc_trigger_scan(void);
+/// Sets the primary self-hosted relay by one of its URLs; "" clears it (best relay per connection).
+void rc_set_primary_relay(const char *url);
+/// The default network changed; call debounced.
+void rc_network_changed(void);
+/// The app came to the foreground: redial now, resume the picture with a key frame.
+void rc_on_foreground(void);
+/// The app went to the background: the host pauses the picture; the session ends after 3 minutes.
+void rc_on_background(void);
+/// Read-only network check; blocks a few seconds, never call it on the main thread.
+/// net_info_json: {transport, has_vpn, has_internet, local_v4[], local_v6[], device_model,
+/// android_version (the OS version), app_version}. platform: "iOS" or "iPadOS".
+/// Returns JSON {ok, level, summary, elapsed_ms, checks:[{id, level, title, value, detail}], plain_text}.
+char *rc_diagnose_network(const char *net_info_json, const char *platform);
 /// Returns JSON {"ok":bool,"kind":str,"message":str,"device_id":str|null}.
 char *rc_paste_code(const char *text);
 /// Returns "" on success, otherwise the error text.

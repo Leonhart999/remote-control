@@ -1,7 +1,10 @@
+import Network
 import SwiftUI
 import UIKit
 
-enum AppLayer { case devices, session }
+/// Devices list, the hub (desktop preview and window cards) and the fullscreen desktop, as on
+/// Android (AppLayer in Models.kt).
+enum AppLayer { case devices, hub, fullscreen }
 
 enum TouchMode { case trackpad, direct }
 
@@ -34,6 +37,7 @@ final class AppModel: ObservableObject {
     @Published var layer: AppLayer = .devices
     @Published var localDeviceId = ""
     @Published var ownRelayCount = 0
+    @Published var ownRelays: [OwnRelay] = []
     @Published var devices: [DeviceItem] = []
     @Published var activeDevice: DeviceItem?
     @Published var phase: SessionPhase = .idle
@@ -43,6 +47,11 @@ final class AppModel: ObservableObject {
     @Published var stats = LiveStats()
     @Published var monitors: [MonitorInfo] = []
     @Published var currentMonitor = 0
+    @Published var windows: [RunningWindowItem] = []
+    @Published var appIcons: [String: UIImage] = [:]
+    @Published var windowThumbs: [UInt64: UIImage] = [:]
+    @Published var activeWindow: RunningWindowItem?
+    @Published var virtualDisplay = VirtualDisplayState()
     @Published var hintCode = 0
     @Published var hintMessage = ""
     @Published var toast: String?
@@ -58,19 +67,36 @@ final class AppModel: ObservableObject {
     @Published var customName = ""
     @Published var relayOnly = false
     @Published var showStatsHud = false
+    @Published var quality = QualityPrefs()
+    @Published var networkCheck: NetworkCheckPhase = .idle
+    /// Interface orientations the app allows right now (the ⟳ button locks one).
+    @Published private(set) var orientationLock: UIInterfaceOrientationMask = .all
 
     let modelName: String
     let bridge = RcBridge.shared
 
+    /// The touch mode chosen for the physical desktop, and the one for a virtual display (which
+    /// shows one window sized for this device, where direct touch fits better).
+    private var physicalTouchMode: TouchMode = .trackpad
+    private var virtualTouchMode: TouchMode = .direct
+    /// Size of the remote screen view in pixels; the host sizes a virtual display from it.
+    private var viewportPixels = CGSize(width: 2048, height: 1536)
     private var cursorGlyphs: [Int: CursorGlyph] = [:]
     private var cursorOrder: [Int] = []
     private var currentCursorId = 0
     private var started = false
     private var toastWork: DispatchWorkItem?
     private let io = DispatchQueue(label: "rc.io", qos: .userInitiated)
+    /// The network check blocks for seconds; it must never hold up input on `io`.
+    private let checkQueue = DispatchQueue(label: "rc.netcheck", qos: .userInitiated)
     private let defaults = UserDefaults.standard
+    private let networkMonitor = NetworkMonitor()
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundSince: Date?
 
     static let maxNameLength = 32
+    /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
+    static let backgroundLimit: TimeInterval = 180
 
     init() {
         modelName = UIDevice.current.model // "iPad" / "iPhone"
@@ -78,14 +104,27 @@ final class AppModel: ObservableObject {
         relayOnly = defaults.bool(forKey: "relay_only")
         showStatsHud = defaults.bool(forKey: "show_stats_hud")
         if let raw = defaults.string(forKey: "touch_mode") {
-            touchMode = raw == "direct" ? .direct : .trackpad
+            physicalTouchMode = raw == "direct" ? .direct : .trackpad
         }
+        touchMode = physicalTouchMode
+        quality = QualityPrefs(
+            resPreset: defaults.integer(forKey: "quality_res"),
+            fpsPreset: defaults.integer(forKey: "quality_fps"),
+            mbpsPreset: defaults.integer(forKey: "quality_mbps")
+        ).sanitized()
         bridge.model = self
         bridge.video.onFirstFrame = { [weak self] in self?.hasFirstFrame = true }
         bridge.video.onSizeChange = { [weak self] size in self?.streamSize = size }
+        networkMonitor.onChange = { [weak self] in self?.networkChanged() }
     }
 
     var deviceName: String { customName.isEmpty ? modelName : customName }
+
+    /// True while a session exists (dialing, waiting, live or paused).
+    var inSession: Bool { layer != .devices }
+
+    /// The default touch mode for new sessions on the physical desktop (Settings).
+    var defaultTouchMode: TouchMode { physicalTouchMode }
 
     // MARK: - Lifecycle
 
@@ -95,6 +134,7 @@ final class AppModel: ObservableObject {
             return
         }
         started = true
+        networkMonitor.start()
         let dir = Self.filesDir()
         let name = deviceName
         let lan = LanTargets.csv()
@@ -116,13 +156,64 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func networkChanged() {
+        // Empty too: the old Wi-Fi's addresses are no use on cellular.
+        let lan = LanTargets.csv()
+        io.async {
+            self.bridge.setLanTargets(lan)
+            self.bridge.networkChanged()
+        }
+    }
+
+    /// The app left the screen. The host pauses the picture at once. iOS has no foreground
+    /// service: the app gets about 30 s of background time to keep the connection, then it is
+    /// suspended. Within 3 minutes the engine redials on return; after that the session ends.
     func didEnterBackground() {
-        if layer == .session { io.async { self.bridge.releaseAll() } }
+        let live = inSession
+        io.async {
+            if live { self.bridge.releaseAll() }
+            self.bridge.onBackground()
+        }
+        guard live else { return }
+        backgroundSince = Date()
+        if backgroundTask == .invalid {
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "rc.session") { [weak self] in
+                self?.endBackgroundTask()
+            }
+        }
     }
 
     func didBecomeActive() {
-        refreshLan()
-        if layer == .session { bridge.video.recover() }
+        endBackgroundTask()
+        let away = backgroundSince.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundSince = nil
+        // The engine's timer may not have run while iOS had the app suspended.
+        if inSession && away > Self.backgroundLimit {
+            endSessionAfterBackground()
+        }
+        let lan = LanTargets.csv()
+        io.async {
+            if !lan.isEmpty { self.bridge.setLanTargets(lan) }
+            self.bridge.onForeground()
+        }
+        if inSession { bridge.video.recover() }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    private func endSessionAfterBackground() {
+        io.async { self.bridge.disconnect() }
+        layer = .hub
+        activeWindow = nil
+        virtualDisplay = VirtualDisplayState()
+        touchMode = physicalTouchMode
+        phase = .disconnected
+        sessionMessage = "在后台超过 3 分钟，已断开连接"
+        hasFirstFrame = false
     }
 
     private static func filesDir() -> String {
@@ -172,20 +263,62 @@ final class AppModel: ObservableObject {
     func forget(_ d: DeviceItem) { io.async { self.bridge.forget(d.id) } }
     func retry(_ d: DeviceItem) { io.async { self.bridge.retry(d.id) } }
 
+    /// "" clears the primary relay: every connection takes the best one.
+    func setPrimaryRelay(_ url: String) {
+        io.async { self.bridge.setPrimaryRelay(url) }
+    }
+
+    // MARK: - Network check
+
+    func runNetworkCheck() {
+        if case .running = networkCheck { return }
+        networkCheck = .running
+        let env = NetEnvCollector.collect(path: networkMonitor.lastPath, appVersion: Self.appVersion)
+        let platform = NetEnvCollector.platformName
+        checkQueue.async {
+            let json = (try? JSONEncoder().encode(env)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            let raw = self.bridge.diagnoseNetwork(netInfoJson: json, platform: platform)
+            let report = try? JSONDecoder().decode(NetworkCheckReport.self, from: Data(raw.utf8))
+            DispatchQueue.main.async {
+                if let report {
+                    self.networkCheck = .done(report)
+                } else {
+                    self.networkCheck = .failed("检测结果无法解析")
+                }
+            }
+        }
+    }
+
+    func copyNetworkReport() {
+        guard case .done(let report) = networkCheck, !report.plainText.isEmpty else { return }
+        UIPasteboard.general.string = report.plainText
+        showToast("已复制检测报告")
+    }
+
+    static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+    }
+
     // MARK: - Session
 
     func connect(_ device: DeviceItem) {
         bridge.video.reset()
-        layer = .session
+        layer = .hub
         activeDevice = device
         phase = .connecting
         sessionMessage = "正在连接 \(device.displayName)…"
         monitors = []
         currentMonitor = 0
+        windows = []
+        activeWindow = nil
+        virtualDisplay = VirtualDisplayState()
+        appIcons = [:]
+        windowThumbs = [:]
         stats = LiveStats()
         hintCode = 0
         hintMessage = ""
         hasFirstFrame = false
+        touchMode = physicalTouchMode
         cursorGlyphs = [:]
         cursorOrder = []
         cursor = nil
@@ -203,7 +336,8 @@ final class AppModel: ObservableObject {
                     self.sessionMessage = err
                 }
             } else {
-                self.sendQuality()
+                // Before the handshake goes out: the hub preview starts at its low preset.
+                DispatchQueue.main.async { self.syncHostQuality() }
             }
         }
     }
@@ -212,6 +346,7 @@ final class AppModel: ObservableObject {
         if let d = activeDevice { connect(d) }
     }
 
+    /// Ends the session and goes back to the devices list.
     func disconnect() {
         bridge.video.reset()
         io.async {
@@ -223,19 +358,89 @@ final class AppModel: ObservableObject {
         phase = .idle
         sessionMessage = ""
         monitors = []
+        windows = []
+        activeWindow = nil
+        virtualDisplay = VirtualDisplayState()
+        appIcons = [:]
+        windowThumbs = [:]
         hasFirstFrame = false
+        touchMode = physicalTouchMode
         cursor = nil
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
+    /// Hub -> fullscreen on the whole desktop.
+    func enterFullscreen() {
+        guard layer == .hub else { return }
+        if activeWindow != nil || virtualDisplay.active {
+            io.async { self.bridge.focusWindow(0, viewWidth: 0, viewHeight: 0) }
+        }
+        layer = .fullscreen
+        activeWindow = nil
+        touchMode = physicalTouchMode
+        syncHostQuality()
+    }
+
+    /// Fullscreen -> hub; a focused window or virtual display goes back to the normal desktop.
+    func returnToHub() {
+        guard layer == .fullscreen else { return }
+        let restore = activeWindow != nil || virtualDisplay.active
+        io.async {
+            self.bridge.releaseAll()
+            if restore { self.bridge.focusWindow(0, viewWidth: 0, viewHeight: 0) }
+        }
+        layer = .hub
+        activeWindow = nil
+        virtualDisplay = VirtualDisplayState()
+        touchMode = physicalTouchMode
+        syncHostQuality()
+    }
+
+    /// First tap brings the window to the front for the hub preview; tapping the selected card
+    /// again enters fullscreen.
+    func focusWindow(_ window: RunningWindowItem) {
+        let alreadyPreviewing = layer == .hub && activeWindow?.hwnd == window.hwnd
+        let vw = Int(viewportPixels.width)
+        let vh = Int(viewportPixels.height)
+        io.async { self.bridge.focusWindow(window.hwnd, viewWidth: vw, viewHeight: vh) }
+        if monitors.indices.contains(window.monitor) {
+            currentMonitor = window.monitor
+        }
+        activeWindow = window
+        touchMode = physicalTouchMode
+        if alreadyPreviewing && phase == .connected {
+            layer = .fullscreen
+        }
+        syncHostQuality()
+    }
+
     func selectMonitor(_ index: Int) {
         currentMonitor = index
+        activeWindow = nil
         io.async { self.bridge.selectMonitor(index) }
+    }
+
+    /// The remote screen view's size in pixels (not while the soft keyboard squeezes it).
+    func updateViewport(_ size: CGSize, scale: CGFloat) {
+        guard size.width > 0, size.height > 0 else { return }
+        viewportPixels = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
     }
 
     func setTouchMode(_ mode: TouchMode) {
         touchMode = mode
+        if virtualDisplay.active {
+            virtualTouchMode = mode
+        } else {
+            physicalTouchMode = mode
+            defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
+        }
+    }
+
+    /// Default for new sessions, from Settings.
+    func setDefaultTouchMode(_ mode: TouchMode) {
+        physicalTouchMode = mode
         defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
+        if !inSession || !virtualDisplay.active { touchMode = mode }
     }
 
     func setRelayOnly(_ on: Bool) {
@@ -250,10 +455,49 @@ final class AppModel: ObservableObject {
         defaults.set(on, forKey: "show_stats_hud")
     }
 
-    /// Same as Android's "auto" picture: native resolution up to 4K, 60 fps with automatic
-    /// frame rate, no bitrate cap; the host steps down on weak links.
-    private func sendQuality() {
-        bridge.setQuality(fitW: 3840, fitH: 2160, shortSide: 0, fps: 60, kbps: 0, autoFps: true)
+    func setQuality(_ next: QualityPrefs) {
+        let q = next.sanitized()
+        guard q != quality else { return }
+        quality = q
+        defaults.set(q.resPreset, forKey: "quality_res")
+        defaults.set(q.fpsPreset, forKey: "quality_fps")
+        defaults.set(q.mbpsPreset, forKey: "quality_mbps")
+        syncHostQuality()
+    }
+
+    /// The hub's small preview gets a fixed low preset, fullscreen the user's choice. Read on
+    /// the main queue and sent in order on `io`, so quick hub / fullscreen toggles end on the latest.
+    private func syncHostQuality() {
+        let req = layer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
+        io.async {
+            self.bridge.setQuality(
+                fitW: req.fitW,
+                fitH: req.fitH,
+                shortSide: req.shortSide,
+                fps: req.fps,
+                kbps: req.kbps,
+                autoFps: req.autoFps
+            )
+        }
+    }
+
+    /// ⟳: lock the other orientation; the system rotates right away.
+    func toggleOrientation(in scene: UIWindowScene?) {
+        let landscape = scene.map { $0.interfaceOrientation.isLandscape } ?? (UIScreen.main.bounds.width > UIScreen.main.bounds.height)
+        orientationLock = landscape ? .portrait : .landscape
+        OrientationLock.mask = orientationLock
+        guard let scene else { return }
+        scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientationLock)) { _ in }
+    }
+
+    /// Back to any orientation (leaving the session).
+    func unlockOrientation() {
+        guard orientationLock != .all else { return }
+        orientationLock = .all
+        OrientationLock.mask = .all
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        scene?.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 
     // MARK: - Input helpers (cheap, called from touch handling on the main thread)
@@ -263,6 +507,10 @@ final class AppModel: ObservableObject {
             self.bridge.key(scan, down: true)
             self.bridge.key(scan, down: false)
         }
+    }
+
+    func sendKey(_ scan: Int, down: Bool) {
+        io.async { self.bridge.key(scan, down: down) }
     }
 
     /// Presses `mods`, taps `scan`, then releases the mods in reverse order.
@@ -280,6 +528,10 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.text(s) }
     }
 
+    func releaseAllInput() {
+        io.async { self.bridge.releaseAll() }
+    }
+
     func showToast(_ message: String) {
         guard !message.isEmpty else { return }
         toast = message
@@ -295,6 +547,7 @@ final class AppModel: ObservableObject {
         guard let payload = try? JSONDecoder().decode(DevicesPayload.self, from: Data(json.utf8)) else { return }
         localDeviceId = payload.deviceId
         ownRelayCount = payload.ownRelayCount
+        ownRelays = payload.ownRelays
         devices = payload.devices
         if let cur = activeDevice, let fresh = payload.devices.first(where: { $0.id == cur.id }) {
             activeDevice = fresh
@@ -315,7 +568,7 @@ final class AppModel: ObservableObject {
         phase = p
         sessionMessage = message
         if p == .connected {
-            io.async { self.sendQuality() }
+            syncHostQuality()
         }
     }
 
@@ -331,6 +584,34 @@ final class AppModel: ObservableObject {
         guard let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
         monitors = list
         currentMonitor = min(max(current, 0), max(list.count - 1, 0))
+    }
+
+    func onWindows(_ json: String) {
+        guard let list = try? JSONDecoder().decode([RunningWindowItem].self, from: Data(json.utf8)) else { return }
+        let live = Set(list.map(\.hwnd))
+        windows = list
+        windowThumbs = windowThumbs.filter { live.contains($0.key) }
+        if let cur = activeWindow {
+            activeWindow = list.first { $0.hwnd == cur.hwnd }
+        }
+    }
+
+    func onAppIcon(_ appKey: String, image: UIImage) {
+        appIcons[appKey] = image
+    }
+
+    func onWindowThumb(_ hwnd: UInt64, image: UIImage) {
+        windowThumbs[hwnd] = image
+    }
+
+    func onVirtualDisplay(active: Bool, width: Int, height: Int, dpiPercent: Int) {
+        let wasActive = virtualDisplay.active
+        virtualDisplay = VirtualDisplayState(active: active, width: width, height: height, dpiPercent: dpiPercent)
+        if active && !wasActive {
+            touchMode = virtualTouchMode
+        } else if !active && wasActive {
+            touchMode = physicalTouchMode
+        }
     }
 
     func onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
@@ -371,5 +652,17 @@ final class AppModel: ObservableObject {
             self.relayOnly = relayOnly
             defaults.set(relayOnly, forKey: "relay_only")
         }
+    }
+}
+
+/// Orientations the app delegate reports; changed by the ⟳ button.
+enum OrientationLock {
+    static var mask: UIInterfaceOrientationMask = .all
+}
+
+/// Lets the ⟳ button lock an orientation.
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        OrientationLock.mask
     }
 }

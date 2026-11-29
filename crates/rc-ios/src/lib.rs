@@ -16,6 +16,7 @@ use std::{
 };
 
 use rc_android::{
+    doctor::{AndroidNetInfo, DoctorReport, Level},
     engine::{Engine, PasteResult},
     session::Callback,
 };
@@ -43,12 +44,16 @@ pub struct RcCallbacks {
     pub on_stats: extern "C" fn(ctx: *mut c_void, fps: i32, kbps: i32, rtt_ms: i32, path_kind: *const c_char),
     pub on_hint: extern "C" fn(ctx: *mut c_void, code: i32, message: *const c_char),
     pub on_notice: extern "C" fn(ctx: *mut c_void, message: *const c_char),
-    /// `rgba` is premultiplied RGBA8888, `width * height * 4` bytes.
+    /// `rgba` is premultiplied RGBA8888, `width * height * 4` bytes. `disp_w` x `disp_h` is the
+    /// size the cursor is drawn at on the host (larger than the bitmap on high-DPI monitors);
+    /// `hot_x`, `hot_y` are in bitmap pixels.
     pub on_cursor_shape: extern "C" fn(
         ctx: *mut c_void,
         id: i32,
         width: i32,
         height: i32,
+        disp_w: i32,
+        disp_h: i32,
         hot_x: i32,
         hot_y: i32,
         rgba: *const u8,
@@ -135,8 +140,29 @@ impl Callback for CCallback {
         (self.0.on_notice)(self.0.ctx, m.as_ptr());
     }
 
-    fn on_cursor_shape(&self, id: i32, width: i32, height: i32, hot_x: i32, hot_y: i32, rgba: &[u8]) {
-        (self.0.on_cursor_shape)(self.0.ctx, id, width, height, hot_x, hot_y, rgba.as_ptr(), rgba.len());
+    fn on_cursor_shape(
+        &self,
+        id: i32,
+        width: i32,
+        height: i32,
+        disp_w: i32,
+        disp_h: i32,
+        hot_x: i32,
+        hot_y: i32,
+        rgba: &[u8],
+    ) {
+        (self.0.on_cursor_shape)(
+            self.0.ctx,
+            id,
+            width,
+            height,
+            disp_w,
+            disp_h,
+            hot_x,
+            hot_y,
+            rgba.as_ptr(),
+            rgba.len(),
+        );
     }
 
     fn on_cursor_use(&self, id: i32) {
@@ -276,6 +302,87 @@ pub extern "C" fn rc_trigger_scan() {
     if let Some(eng) = get_engine() {
         eng.trigger_scan();
     }
+}
+
+/// Sets the primary self-hosted relay by one of its URLs (from `own_relays[].url` in the devices
+/// JSON); an empty string clears it, then every connection takes the best relay.
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_primary_relay(url: *const c_char) {
+    let url = unsafe { rstr(url) };
+    if let Some(eng) = get_engine() {
+        eng.set_primary_relay(url.trim());
+    }
+}
+
+/// The default network changed (Wi-Fi / cellular / VPN / new addresses). Call it debounced from
+/// an `NWPathMonitor` update.
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_network_changed() {
+    if let Some(eng) = get_engine() {
+        eng.network_changed();
+    }
+}
+
+/// The app came back to the foreground: redial now and resume the picture with a key frame.
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_on_foreground() {
+    if let Some(eng) = get_engine() {
+        eng.on_foreground();
+    }
+}
+
+/// The app went to the background: the host pauses the picture; after 3 minutes the engine
+/// ends the session.
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_on_background() {
+    if let Some(eng) = get_engine() {
+        eng.on_background();
+    }
+}
+
+/// The shared report is written for Android; name the platform the app really runs on.
+/// `platform` is "iOS" or "iPadOS".
+fn retitle_report(mut report: DoctorReport, platform: &str) -> DoctorReport {
+    report.plain_text = report
+        .plain_text
+        .replacen("Remote Control Android ", &format!("Remote Control {platform} "), 1)
+        .replacen(" · Android ", &format!(" · {platform} "), 1);
+    report
+}
+
+/// Read-only network check. Blocks for a few seconds: never call it on the main thread or on a
+/// queue that carries input. `net_info_json` uses the fields of `rc_android::doctor::AndroidNetInfo`
+/// (`android_version` carries the iOS version); `platform` is "iOS" or "iPadOS". Returns the
+/// report as JSON `{ok, level, summary, elapsed_ms, checks: [{id, level, title, value, detail}],
+/// plain_text}`; free it with [`rc_string_free`].
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_diagnose_network(net_info_json: *const c_char, platform: *const c_char) -> *mut c_char {
+    let raw = unsafe { rstr(net_info_json) };
+    let mut platform = unsafe { rstr(platform) };
+    if platform.is_empty() {
+        platform = "iOS".into();
+    }
+    let info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+    let report = match get_engine() {
+        Some(eng) => retitle_report(eng.diagnose_network(info), &platform),
+        None => DoctorReport {
+            ok: false,
+            level: Level::Error,
+            summary: "引擎尚未初始化".into(),
+            elapsed_ms: 0,
+            checks: Vec::new(),
+            plain_text: format!("Remote Control {platform} 网络检测失败：引擎尚未初始化\n"),
+        },
+    };
+    out(&serde_json::to_string(&report).unwrap_or_else(|_| {
+        r#"{"ok":false,"level":"error","summary":"序列化失败","elapsed_ms":0,"checks":[],"plain_text":""}"#.into()
+    }))
 }
 
 /// Adds a computer (`rc1…`) or a self-hosted relay (`rcr1…`). Returns JSON
@@ -496,3 +603,25 @@ id_call!(rc_agree_remember => agree_remember);
 id_call!(rc_refuse_remember => refuse_remember);
 id_call!(rc_cancel_remember => cancel_remember);
 id_call!(rc_retry_device => retry_device);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_names_the_real_platform() {
+        let report = DoctorReport {
+            ok: true,
+            level: Level::Ok,
+            summary: String::new(),
+            elapsed_ms: 1,
+            checks: Vec::new(),
+            plain_text: "Remote Control Android 网络检测报告 (v0.3.0)\n设备: iPad13,4 · Android 26.1\n正文提到 Android 不改\n".into(),
+        };
+        let text = retitle_report(report, "iPadOS").plain_text;
+        assert_eq!(
+            text,
+            "Remote Control iPadOS 网络检测报告 (v0.3.0)\n设备: iPad13,4 · iPadOS 26.1\n正文提到 Android 不改\n"
+        );
+    }
+}

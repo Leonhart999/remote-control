@@ -1,20 +1,31 @@
 import SwiftUI
 
-/// Full-screen remote desktop with the floating toolbar, key bar and scroll wheel.
+/// Full-screen remote desktop with the floating toolbar, key bar and the two wheels.
 struct SessionView: View {
     @ObservedObject var model: AppModel
     @StateObject private var screen = ScreenController()
+    @StateObject private var modifiers = KeyModifiers()
     @State private var keyBarOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            RemoteScreen(model: model, controller: screen) { toggleKeyBar() }
-                .ignoresSafeArea()
+            GeometryReader { geo in
+                RemoteScreen(
+                    model: model,
+                    controller: screen,
+                    onToggleKeyboard: { toggleKeyBar() },
+                    onReleaseModifiers: { modifiers.releaseArmed() }
+                )
+                .onAppear { model.updateViewport(geo.size, scale: displayScale) }
+                .onChange(of: geo.size) { size in model.updateViewport(size, scale: displayScale) }
+            }
+            .ignoresSafeArea()
 
-            // The animation is scoped to the overlay, so the wheel and toolbar are not faded.
+            // The animation is scoped to the overlay, so the wheels and toolbar are not faded.
             ZStack {
                 if !isStreaming {
                     ConnectingOverlay(model: model)
@@ -31,7 +42,7 @@ struct SessionView: View {
                             toggleKeyBar()
                         }
                         if keyBarOpen {
-                            KeyBar(model: model) { closeKeyBar() }
+                            KeyBar(model: model, modifiers: modifiers) { closeKeyBar() }
                                 .glassMaterializeTransition(fallback: keyBarFallbackTransition)
                         }
                     }
@@ -49,14 +60,7 @@ struct SessionView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
             if isStreaming {
-                ScrollWheel(
-                    onStart: { screen.prepareWheel() },
-                    onStep: { delta, horizontal in model.bridge.wheel(delta, horizontal: horizontal) }
-                )
-                .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
-                .padding(.trailing, Theme.Spacing.xl)
-                .padding(.bottom, Theme.Spacing.xl)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                wheels
             }
 
             SessionToast(message: model.toast, clearsWheel: isStreaming)
@@ -65,6 +69,32 @@ struct SessionView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .defersSystemGestures(on: .all)
+        .onAppear { modifiers.model = model }
+        .onDisappear { modifiers.releaseAll() }
+    }
+
+    /// Bottom left: pan wheel while zoomed. Bottom right: scroll wheel. Both stay up while typing.
+    private var wheels: some View {
+        HStack(alignment: .bottom) {
+            if screen.zoomed {
+                PanWheel(
+                    onPan: { nx, ny, dt in screen.panStep(nx: nx, ny: ny, dt: dt) },
+                    onEnd: { screen.panEnded() }
+                )
+                .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
+                .transition(.scale(scale: 0.84).combined(with: .opacity))
+            }
+            Spacer(minLength: 0)
+            ScrollWheel(
+                onStart: { screen.prepareWheel() },
+                onStep: { delta, horizontal in model.bridge.wheel(delta, horizontal: horizontal) }
+            )
+            .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
+        }
+        .padding(.horizontal, Theme.Spacing.xl)
+        .padding(.bottom, Theme.Spacing.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.quick, value: screen.zoomed)
     }
 
     /// True once the session is connected and the first video frame has arrived.
@@ -96,6 +126,7 @@ struct SessionView: View {
         withAnimation(keyBarAnimation) {
             keyBarOpen = false
         }
+        modifiers.releaseAll()
         screen.focusScreen()
     }
 }

@@ -1,7 +1,8 @@
 import SwiftUI
+import UIKit
 
-/// Controls floating at the top of the remote screen: disconnect, touch mode, zoom reset,
-/// keyboard and the overflow menu. Separate Liquid Glass controls on iOS 26 and later; one
+/// Controls floating at the top of the remote screen: back to the hub, touch mode, zoom reset,
+/// keyboard and the overflow menu (connection info, picture quality, relay route). Separate Liquid Glass controls on iOS 26 and later; one
 /// material capsule with thin dividers before. The caller places it in a `GlassGroup`.
 struct SessionToolbar: View {
     @ObservedObject var model: AppModel
@@ -31,10 +32,10 @@ struct SessionToolbar: View {
     /// bar is open. The zoom reset button morphs in and out of its neighbours.
     private var glassLayout: some View {
         HStack(spacing: Theme.Spacing.s) {
-            disconnectButton
+            backButton
                 .overlay { borderIfNeeded(Circle()) }
                 .floatingGlass(in: Circle(), interactive: true)
-                .glassID("disconnect", in: glassNamespace)
+                .glassID("back", in: glassNamespace)
 
             touchModeButton
                 .overlay { borderIfNeeded(Capsule()) }
@@ -64,7 +65,7 @@ struct SessionToolbar: View {
     /// Before iOS 26: the original single capsule with thin dividers and white symbols.
     private var capsuleLayout: some View {
         HStack(spacing: 2) {
-            disconnectButton
+            backButton
             divider
             touchModeButton
             if screen.zoomed {
@@ -84,9 +85,9 @@ struct SessionToolbar: View {
 
     // MARK: - Controls
 
-    private var disconnectButton: some View {
-        Button(action: disconnect) {
-            iconLabel("断开", systemImage: "chevron.left")
+    private var backButton: some View {
+        Button(action: model.returnToHub) {
+            iconLabel("返回导播台", systemImage: "chevron.left")
         }
         .buttonStyle(.plain)
     }
@@ -128,8 +129,17 @@ struct SessionToolbar: View {
 
     private var moreMenu: some View {
         Menu {
-            if !infoLine.isEmpty {
+            Section {
+                Text(headerTitle)
+                if let w = model.activeWindow, !w.title.isEmpty {
+                    Text(w.title)
+                }
                 Text(infoLine)
+            }
+            Section("画质") {
+                qualityPicker("分辨率", options: QualityPrefs.resOptions, value: resBinding)
+                qualityPicker("帧率", options: QualityPrefs.fpsOptions, value: fpsBinding)
+                qualityPicker("码率上限", options: QualityPrefs.mbpsOptions, value: mbpsBinding)
             }
             if model.monitors.count > 1 {
                 Section("显示器") {
@@ -146,8 +156,15 @@ struct SessionToolbar: View {
                     }
                 }
             }
-            Toggle("只走中转", isOn: relayOnlyBinding)
-            Toggle("显示帧率与延迟", isOn: statsHudBinding)
+            Section {
+                if showRouteOption {
+                    Toggle("只走中转", isOn: relayOnlyBinding)
+                }
+                Toggle("显示帧率与延迟", isOn: statsHudBinding)
+                Button(action: toggleOrientation) {
+                    Label("切换横竖屏", systemImage: "rotate.right")
+                }
+            }
             Button(role: .destructive, action: disconnect) {
                 Label("断开连接", systemImage: "xmark.circle")
             }
@@ -206,14 +223,60 @@ struct SessionToolbar: View {
         keyBarOpen ? Theme.Colors.onGlassActive : Color.clear
     }
 
+    /// "电脑名 · 主屏 1", or the focused window's app instead of the computer.
+    private var headerTitle: String {
+        let monitor = model.monitors.first(where: { $0.index == model.currentMonitor })?.title ?? "主屏 1"
+        if let w = model.activeWindow {
+            return "\(w.displayApp) · \(monitor)"
+        }
+        return "\(model.activeDevice?.displayName ?? "电脑") · \(monitor)"
+    }
+
+    /// "2560×1440 · 60 fps · 12 ms · 直连", as on Android.
     private var infoLine: String {
         let s = model.stats
-        var parts: [String] = []
-        if let name = model.activeDevice?.displayName { parts.append(name) }
-        if !s.pathLabel.isEmpty { parts.append(s.pathLabel) }
-        if s.rttMs > 0 { parts.append("\(s.rttMs) ms") }
-        if s.fps > 0 { parts.append("\(s.fps) fps") }
-        return parts.joined(separator: " · ")
+        var line = "\(Int(model.streamSize.width))×\(Int(model.streamSize.height))"
+        line += " · \(s.fps) fps · \(s.rttMs) ms"
+        if !s.pathLabel.isEmpty { line += " · \(s.pathLabel)" }
+        return line
+    }
+
+    /// The relay switch only matters when a self-hosted relay exists.
+    private var showRouteOption: Bool {
+        model.ownRelayCount > 0 || model.activeDevice?.hasSelfHostedRelay == true
+    }
+
+    private func qualityPicker(_ title: String, options: [QualityPrefs.Option], value: Binding<Int>) -> some View {
+        Picker(title, selection: value) {
+            ForEach(options) { option in
+                Text(option.label).tag(option.value)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var resBinding: Binding<Int> {
+        Binding(get: { model.quality.resPreset }, set: { v in
+            var q = model.quality
+            q.resPreset = v
+            model.setQuality(q)
+        })
+    }
+
+    private var fpsBinding: Binding<Int> {
+        Binding(get: { model.quality.fpsPreset }, set: { v in
+            var q = model.quality
+            q.fpsPreset = v
+            model.setQuality(q)
+        })
+    }
+
+    private var mbpsBinding: Binding<Int> {
+        Binding(get: { model.quality.mbpsPreset }, set: { v in
+            var q = model.quality
+            q.mbpsPreset = v
+            model.setQuality(q)
+        })
     }
 
     private var relayOnlyBinding: Binding<Bool> {
@@ -228,6 +291,11 @@ struct SessionToolbar: View {
 
     private func disconnect() {
         model.disconnect()
+    }
+
+    private func toggleOrientation() {
+        let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
+        model.toggleOrientation(in: scene)
     }
 
     private func toggleTouchMode() {

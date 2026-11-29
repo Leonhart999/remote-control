@@ -33,6 +33,9 @@ jobs:
           key: ios
           cache-on-failure: true
 
+      - name: Rust tests (C interface)
+        run: cargo test -p rc-ios
+
       - name: Build RcCore.xcframework (Rust engine)
         run: bash apps/rc-ios/scripts/build-core.sh
 

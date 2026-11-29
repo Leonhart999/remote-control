@@ -1,14 +1,14 @@
 import SwiftUI
 
 /// One key on the key bar. It sits on the glass panel, so it is a solid fill, never glass.
-/// An armed one-shot modifier gets the accent fill, bold text and the selected trait.
+/// An armed modifier gets the accent fill; a locked one a stronger accent and bold text.
 struct KeyCap: View {
     let key: KeyBar.Key
-    let armed: Bool
+    let state: ModifierState
     let action: () -> Void
 
     /// Key cap corner radius; reads concentric inside the panel's inner radius.
-    private static let radius: CGFloat = 10
+    static let radius: CGFloat = 10
 
     var body: some View {
         Button(action: action) {
@@ -16,13 +16,14 @@ struct KeyCap: View {
                 .font(capFont)
                 .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
                 .padding(.horizontal, Theme.Spacing.s)
-                .background(capFill, in: RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
+                .background(KeyCap.fill(state), in: RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(key.spoken ?? key.label)
-        .accessibilityHint(key.mod ? "单次修饰键：按下后再按一个键或输入字母，组合键发送后自动松开" : "")
-        .accessibilityAddTraits(armed ? AccessibilityTraits.isSelected : AccessibilityTraits())
+        .accessibilityHint(key.mod ? KeyCap.modifierHint : "")
+        .accessibilityValue(key.mod ? KeyCap.stateName(state) : "")
+        .accessibilityAddTraits(state != .off ? AccessibilityTraits.isSelected : AccessibilityTraits())
     }
 
     @ViewBuilder
@@ -35,10 +36,24 @@ struct KeyCap: View {
     }
 
     private var capFont: Font {
-        armed ? Font.subheadline.bold() : Font.subheadline.weight(.medium)
+        state != .off ? Font.subheadline.bold() : Font.subheadline.weight(.medium)
     }
 
-    private var capFill: Color {
-        armed ? Theme.Colors.onGlassActive : Theme.Colors.onGlassFill
+    static func fill(_ state: ModifierState) -> Color {
+        switch state {
+        case .off: return Theme.Colors.onGlassFill
+        case .armed: return Theme.Colors.onGlassActive
+        case .locked: return Color.accentColor.opacity(0.9)
+        }
+    }
+
+    static let modifierHint = "按一下按住到下一个键，快速按两下锁定，再按一下松开"
+
+    static func stateName(_ state: ModifierState) -> String {
+        switch state {
+        case .off: return "未按下"
+        case .armed: return "按住到下一个键"
+        case .locked: return "已锁定"
+        }
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import RcCore
+import UIKit
 
 /// Thin Swift wrapper over the Rust engine's C API. Callbacks arrive on engine threads; video
 /// frames go straight to the video pipeline, everything else hops to the main actor.
@@ -36,9 +37,20 @@ final class RcBridge {
             let s = RcBridge.str(json)
             RcBridge.main(ctx) { $0.onMonitors(s, current: Int(current)) }
         }
-        cb.on_windows = { _, _ in }
-        cb.on_app_icon = { _, _, _, _ in }
-        cb.on_window_thumb = { _, _, _, _ in }
+        cb.on_windows = { ctx, json in
+            let s = RcBridge.str(json)
+            RcBridge.main(ctx) { $0.onWindows(s) }
+        }
+        cb.on_app_icon = { ctx, key, png, len in
+            // Decode off the main queue; icons and thumbnails arrive in bursts.
+            guard let png, len > 0, let image = UIImage(data: Data(bytes: png, count: len)) else { return }
+            let k = RcBridge.str(key)
+            RcBridge.main(ctx) { $0.onAppIcon(k, image: image) }
+        }
+        cb.on_window_thumb = { ctx, hwnd, png, len in
+            guard let png, len > 0, let image = UIImage(data: Data(bytes: png, count: len)) else { return }
+            RcBridge.main(ctx) { $0.onWindowThumb(hwnd, image: image) }
+        }
         cb.on_stats = { ctx, fps, kbps, rtt, pathKind in
             let p = RcBridge.str(pathKind)
             RcBridge.main(ctx) { $0.onStats(fps: Int(fps), kbps: Int(kbps), rttMs: Int(rtt), pathKind: p) }
@@ -51,15 +63,28 @@ final class RcBridge {
             let m = RcBridge.str(message)
             RcBridge.main(ctx) { $0.showToast(m) }
         }
-        cb.on_cursor_shape = { ctx, id, w, h, hx, hy, rgba, len in
-            guard let glyph = CursorGlyph.make(width: Int(w), height: Int(h), hotX: Int(hx), hotY: Int(hy), rgba: rgba, len: len) else { return }
+        cb.on_cursor_shape = { ctx, id, w, h, dw, dh, hx, hy, rgba, len in
+            guard let glyph = CursorGlyph.make(
+                width: Int(w),
+                height: Int(h),
+                displayWidth: Int(dw),
+                displayHeight: Int(dh),
+                hotX: Int(hx),
+                hotY: Int(hy),
+                rgba: rgba,
+                len: len
+            ) else { return }
             RcBridge.main(ctx) { $0.onCursorShape(id: Int(id), glyph: glyph) }
         }
         cb.on_cursor_use = { ctx, id in RcBridge.main(ctx) { $0.onCursorUse(Int(id)) } }
         cb.on_cursor_hidden = { ctx in RcBridge.main(ctx) { $0.onCursorHidden() } }
         cb.on_cursor_meta = { ctx, kind in RcBridge.main(ctx) { $0.cursorMetaKind = Int(kind) } }
         cb.on_text_focus = { ctx, editable in RcBridge.main(ctx) { $0.remoteEditable = editable } }
-        cb.on_virtual_display = { _, _, _, _, _ in }
+        cb.on_virtual_display = { ctx, active, w, h, dpi in
+            RcBridge.main(ctx) {
+                $0.onVirtualDisplay(active: active, width: Int(w), height: Int(h), dpiPercent: Int(dpi))
+            }
+        }
         cb.on_route_changed = { ctx, relayOnly in RcBridge.main(ctx) { $0.onRouteChanged(relayOnly) } }
         cb.on_video_frame = { ctx, codec, key, w, h, _, data, len in
             guard let ctx, let data, len > 0 else { return }
@@ -73,6 +98,15 @@ final class RcBridge {
     func setLanTargets(_ csv: String) { rc_set_broadcasts(csv) }
     func setDeviceName(_ name: String) { rc_set_device_name(name) }
     func triggerScan() { rc_trigger_scan() }
+    func setPrimaryRelay(_ url: String) { rc_set_primary_relay(url) }
+    func networkChanged() { rc_network_changed() }
+    func onForeground() { rc_on_foreground() }
+    func onBackground() { rc_on_background() }
+
+    /// Blocks a few seconds; call it off the main queue and off the input queue.
+    func diagnoseNetwork(netInfoJson: String, platform: String) -> String {
+        RcBridge.take(rc_diagnose_network(netInfoJson, platform))
+    }
 
     func pasteCode(_ text: String) -> PasteResponse? {
         let json = RcBridge.take(rc_paste_code(text))
@@ -88,6 +122,17 @@ final class RcBridge {
     func setRelayOnly(_ on: Bool) { rc_set_relay_only(on) }
     func disconnect() { rc_disconnect() }
     func selectMonitor(_ index: Int) { rc_select_monitor(Int32(index)) }
+
+    /// `hwnd` 0 goes back to the whole desktop. The view size (pixels) lets the host size a
+    /// virtual display for the window.
+    func focusWindow(_ hwnd: UInt64, viewWidth: Int, viewHeight: Int) {
+        rc_focus_window(hwnd, Int32(viewWidth), Int32(viewHeight))
+    }
+
+    /// `phase` as the engine's touchpad message (0 begin … 5); deltas in tenths of a point.
+    func touchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int) {
+        rc_send_touchpad(Int32(phase), Int32(dx), Int32(dy), Int32(scaleMilli))
+    }
 
     func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
         rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), false, autoFps)
