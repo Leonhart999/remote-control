@@ -145,6 +145,8 @@ struct State {
     last_key_frame: Option<u32>,
     /// Last time a timed-out tail frame triggered an automatic keyframe.
     last_timeout_rekey: Option<Instant>,
+    /// Last time frames timed out, before the current check.
+    last_frame_timeout: Option<Instant>,
     /// Frame datagram bytes handed to the pacer so far, and the rate they
     /// went at lately (bits/s, over a few updates).
     wire_sent: u64,
@@ -237,6 +239,7 @@ impl VideoTx {
                 typical: 1.0,
                 last_key_frame: None,
                 last_timeout_rekey: None,
+                last_frame_timeout: None,
                 wire_sent: 0,
                 wire_seen: 0,
                 wire_bps: 0.0,
@@ -556,11 +559,23 @@ impl VideoTx {
             }
             // If the very last frame sent before the screen went still lost all
             // its shards, the viewer never saw a shard or a later frame number
-            // and cannot ask for a keyframe. Recover automatically once.
+            // and cannot ask for a keyframe. Recover automatically once, but
+            // only when that frame is the one lost lately: when frames before
+            // it failed too, the path itself is gone, and a key frame then
+            // waits in our queue at the old path's rate. On a LAN cut
+            // (netshape, 2026-11-29) that was 217 KB at 75 Mbps, which the
+            // new relay path took 2.5 s to send while the viewer's own
+            // requests were refused. The viewer asks for one as soon as
+            // frames reach it again.
+            let alone = timed_out == 1 && s.last_frame_timeout.is_none_or(|t| now.duration_since(t) >= timeout);
+            if timed_out > 0 {
+                s.last_frame_timeout = Some(now);
+            }
             if last_was_in_flight
                 && let Some(f) = last_sent
                 && !s.in_flight.contains_key(&f)
                 && !self.paused.load(Ordering::Relaxed)
+                && alone
                 && s.last_key_frame != Some(f)
                 && s.last_timeout_rekey.is_none_or(|t| now.duration_since(t) >= timeout)
             {

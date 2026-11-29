@@ -1,6 +1,9 @@
 package com.rc.android
 
+import android.Manifest
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.InputDevice
@@ -11,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
@@ -63,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.model.AppLayer
+import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
 import com.rc.android.ui.DevicesScreen
 import com.rc.android.ui.FloatingGlass
@@ -75,6 +80,8 @@ import com.rc.android.ui.liquidPress
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,6 +96,14 @@ class MainActivity : ComponentActivity() {
             ),
         )
         vm.ensureInitialized(this)
+        // The "正在控制 X" notification (its 断开 button) needs this on Android 13+.
+        vm.askNotificationPermission = {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
 
         setContent {
             val state by vm.ui.collectAsState()
@@ -129,7 +144,10 @@ class MainActivity : ComponentActivity() {
                     }
                     AppLayer.Hub -> {
                         val now = System.currentTimeMillis()
-                        if (now - lastHubBackMs <= 2_500L) {
+                        if (state.sessionPhase.backLeavesAtOnce()) {
+                            lastHubBackMs = 0L
+                            vm.disconnectAndReturnToDevices()
+                        } else if (now - lastHubBackMs <= 2_500L) {
                             lastHubBackMs = 0L
                             vm.disconnectAndReturnToDevices()
                         } else {
@@ -210,6 +228,11 @@ class MainActivity : ComponentActivity() {
                                         modelName = state.modelName,
                                         maxNameLen = RcViewModel.MAX_NAME_LEN,
                                         onSetName = { vm.setDeviceName(it) },
+                                        ownRelays = state.ownRelays,
+                                        onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
+                                        networkCheck = state.networkCheck,
+                                        onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
+                                        onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
                                         version = updater.currentVersion,
                                         update = updatePhase,
                                         onCheckUpdate = { updater.check() },
@@ -375,9 +398,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.triggerScan(this)
+        // Also scans the LAN; computers waiting out a redial backoff are tried now.
+        vm.onForeground(this)
         vm.updater(this).onResume()
         applySystemBars(vm.ui.value.layer, true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Left the screen or the screen went off (not a rotation): the computer
+        // pauses the picture, and after 3 minutes the session ends.
+        if (!isChangingConfigurations) vm.onBackground()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

@@ -17,6 +17,8 @@ data class CursorGlyph(
     val bitmap: ImageBitmap,
     val width: Int,
     val height: Int,
+    val displayWidth: Int,
+    val displayHeight: Int,
     val hotX: Int,
     val hotY: Int,
 )
@@ -30,6 +32,14 @@ enum class SessionPhase {
     Disconnected,
     Error,
 }
+
+/**
+ * Back on the Hub leaves at once (cancelling a dial or the wait for the
+ * computer's 允许) unless a live session would be cut off; that one asks for
+ * a second Back.
+ */
+fun SessionPhase.backLeavesAtOnce(): Boolean =
+    this != SessionPhase.Connected && this != SessionPhase.Paused
 
 data class DeviceItem(
     val id: String,
@@ -137,10 +147,45 @@ data class PasteFeedback(
     val message: String,
 )
 
+enum class NetworkCheckLevel {
+    Ok,
+    Info,
+    Warn,
+    Error,
+}
+
+data class NetworkCheckItem(
+    val id: String,
+    val level: NetworkCheckLevel,
+    val title: String,
+    val value: String,
+    val detail: String,
+)
+
+data class NetworkCheckReport(
+    val ok: Boolean,
+    val level: NetworkCheckLevel,
+    val summary: String,
+    val elapsedMs: Long,
+    val checks: List<NetworkCheckItem>,
+    val plainText: String,
+)
+
+sealed interface NetworkCheckPhase {
+    data object Idle : NetworkCheckPhase
+    data object Running : NetworkCheckPhase
+    data class Done(val report: NetworkCheckReport) : NetworkCheckPhase
+    data class Failed(val message: String) : NetworkCheckPhase
+}
+
+/** One self-hosted relay; `primary` marks the one set as 首选. */
+data class OwnRelay(val url: String, val host: String, val primary: Boolean)
+
 data class RcUiState(
     val layer: AppLayer = AppLayer.Devices,
     val localDeviceId: String = "",
     val ownRelayCount: Int = 0,
+    val ownRelays: List<OwnRelay> = emptyList(),
     val devices: List<DeviceItem> = emptyList(),
     val activeDevice: DeviceItem? = null,
     val sessionPhase: SessionPhase = SessionPhase.Idle,
@@ -172,4 +217,5 @@ data class RcUiState(
     /** Name computers see; empty [customName] means the phone model ([modelName]). */
     val customName: String = "",
     val modelName: String = "",
+    val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 )

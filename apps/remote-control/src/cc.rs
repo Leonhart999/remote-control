@@ -65,6 +65,17 @@ const MIN_RATE: u64 = 250_000;
 const OVER_ESTIMATE: f64 = 1.25;
 /// Longest minimum round trip the floor is sized for.
 const MAX_FLOOR_RTT: Duration = Duration::from_millis(200);
+/// Queueing delay below `max(min_rtt / 4, 25 ms)` indicates loss is random link
+/// drop (e.g. cross-border UDP) rather than a full bottleneck queue (hotspot).
+const QUEUE_DELAY_FLOOR: Duration = Duration::from_millis(25);
+/// Highest random loss rate compensated in the floor/pacing multiplier (~1.43x).
+const MAX_COMPENSATED_LOSS: f64 = 0.30;
+/// Above this loss rate, treat even flat-RTT loss as a policed bottleneck and back off.
+const MAX_RANDOM_LOSS: f64 = 0.35;
+/// Sliding byte window size before halving acked/lost counters.
+const LOSS_WINDOW_MAX_BYTES: u64 = 256 * 1024;
+/// Minimum observed bytes before applying loss compensation.
+const LOSS_WINDOW_MIN_BYTES: u64 = 16 * 1024;
 
 /// Bytes per second the video sender currently wants to send (0 before it
 /// starts). One process streams to one viewer at a time, so one value is enough.
@@ -97,7 +108,14 @@ pub struct Factory {
 
 impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(Floored { inner: self.inner.clone().build(now, current_mtu), min_rtt: None, best_bits: 0 })
+        Box::new(Floored {
+            inner: self.inner.clone().build(now, current_mtu),
+            min_rtt: None,
+            latest_rtt: None,
+            best_bits: 0,
+            acked_bytes: 0,
+            lost_bytes: 0,
+        })
     }
 }
 
@@ -105,13 +123,55 @@ impl ControllerFactory for Factory {
 struct Floored {
     inner: Box<dyn Controller>,
     min_rtt: Option<Duration>,
-    /// Highest bandwidth estimate (bits/s) seen, lowered at every loss.
+    latest_rtt: Option<Duration>,
+    /// Highest bandwidth estimate (bits/s) seen, lowered on real congestion.
     best_bits: u64,
+    /// Decayed window of acknowledged bytes for random-loss estimation.
+    acked_bytes: u64,
+    /// Decayed window of lost bytes for random-loss estimation.
+    lost_bytes: u64,
 }
 
 impl Floored {
     fn estimate(&self) -> u64 {
         self.inner.metrics().bandwidth_estimate.unwrap_or(0)
+    }
+
+    fn decay_loss_window(&mut self) {
+        while self.acked_bytes.saturating_add(self.lost_bytes) > LOSS_WINDOW_MAX_BYTES {
+            self.acked_bytes >>= 1;
+            self.lost_bytes >>= 1;
+        }
+    }
+
+    fn loss_rate(&self) -> f64 {
+        let total = self.acked_bytes.saturating_add(self.lost_bytes);
+        if total < LOSS_WINDOW_MIN_BYTES {
+            return 0.0;
+        }
+        self.lost_bytes as f64 / total as f64
+    }
+
+    /// True when RTT shows a standing queue (or before the first ACK).
+    fn is_congested(&self) -> bool {
+        let (Some(min), Some(latest)) = (self.min_rtt, self.latest_rtt) else {
+            return true;
+        };
+        let queue_delay = latest.saturating_sub(min);
+        let threshold = (min / 4).max(QUEUE_DELAY_FLOOR);
+        queue_delay > threshold
+    }
+
+    /// Wire-rate multiplier (`1 / (1 - loss)`) applied only during uncongested random loss.
+    fn random_loss_gain(&self) -> f64 {
+        if self.is_congested() {
+            return 1.0;
+        }
+        let loss = self.loss_rate();
+        if loss <= 0.0 || loss > MAX_RANDOM_LOSS {
+            return 1.0;
+        }
+        1.0 / (1.0 - loss.min(MAX_COMPENSATED_LOSS))
     }
 
     /// (window bytes, pacing bytes/s) the chosen video rate needs.
@@ -120,10 +180,12 @@ impl Floored {
         if pct == 0 {
             return (0, 0);
         }
+        let comp = self.random_loss_gain();
         let chosen = FLOOR.load(Ordering::Relaxed).max(MIN_RATE);
-        let pacing = (chosen as u128 * pct as u128 / 100) as u64;
-        let shown = (self.best_bits.max(self.estimate()) as f64 / 8.0 * OVER_ESTIMATE) as u64;
-        let rate = chosen.min(shown.max(MIN_RATE));
+        let target = if comp > 1.0 { (chosen as f64 * comp) as u64 } else { chosen };
+        let pacing = (target as u128 * pct as u128 / 100) as u64;
+        let shown = (self.best_bits.max(self.estimate()) as f64 / 8.0 * OVER_ESTIMATE * comp) as u64;
+        let rate = target.min(shown.max(MIN_RATE));
         let t = self.min_rtt.unwrap_or(FIRST_RTT).min(MAX_FLOOR_RTT) + SLACK;
         ((rate as f64 * t.as_secs_f64()) as u64, pacing)
     }
@@ -162,6 +224,9 @@ impl Controller for Floored {
 
     fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, pn: u64, app_limited: bool, rtt: &RttEstimator) {
         self.min_rtt = Some(rtt.min());
+        self.latest_rtt = Some(rtt.get());
+        self.acked_bytes = self.acked_bytes.saturating_add(bytes);
+        self.decay_loss_window();
         self.inner.on_ack(now, sent, bytes, pn, app_limited, rtt);
         self.best_bits = self.best_bits.max(self.estimate());
     }
@@ -180,7 +245,14 @@ impl Controller for Floored {
         largest_lost_pn: u64,
     ) {
         self.inner.on_congestion_event(now, sent, persistent, is_ecn, lost_bytes, largest_lost_pn);
-        self.best_bits = self.estimate().max(self.best_bits / 8 * 7);
+        self.lost_bytes = self.lost_bytes.saturating_add(lost_bytes);
+        self.decay_loss_window();
+        // Only lower best_bits on genuine congestion (queue buildup, ECN, persistent loss,
+        // or extreme loss rate suggesting a zero-buffer policer). Flat-RTT random loss keeps
+        // best_bits intact so cross-border UDP doesn't spiral down to MIN_RATE.
+        if persistent || is_ecn || self.is_congested() || self.loss_rate() > MAX_RANDOM_LOSS {
+            self.best_bits = self.estimate().max(self.best_bits / 8 * 7);
+        }
     }
 
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
@@ -218,7 +290,14 @@ impl Controller for Floored {
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Floored { inner: self.inner.clone_box(), min_rtt: self.min_rtt, best_bits: self.best_bits })
+        Box::new(Floored {
+            inner: self.inner.clone_box(),
+            min_rtt: self.min_rtt,
+            latest_rtt: self.latest_rtt,
+            best_bits: self.best_bits,
+            acked_bytes: self.acked_bytes,
+            lost_bytes: self.lost_bytes,
+        })
     }
 
     fn initial_window(&self) -> u64 {
@@ -294,7 +373,10 @@ mod tests {
         let wild = |window, bits, rtt_ms| Floored {
             inner: Box::new(Runaway { window, bits }),
             min_rtt: Some(Duration::from_millis(rtt_ms)),
+            latest_rtt: None,
             best_bits: 0,
+            acked_bytes: 0,
+            lost_bytes: 0,
         };
         clear_floor();
         // 44 MB at a 42 Mbps estimate and 10 ms: 5.25 MB/s for 90 ms.
@@ -324,6 +406,55 @@ mod tests {
         assert_eq!(c.window(), 22_500, "the minimum, 250 KB/s for 90 ms");
         // A minimum round trip measured inside a standing queue counts as 200 ms.
         assert_eq!(wild(5_000, 40_000_000, 920).window(), 875_000);
+
+        // Random loss with flat RTT (211 ms min, 220 ms latest, 17% loss):
+        // best_bits stays intact and floor gets 1/(1-0.17) ~= 1.205x boost.
+        set_floor(10e6, 20); // chosen = 1.5 MB/s
+        let mut cross_border = Floored {
+            inner: Box::new(Runaway { window: 5_000, bits: 12_000_000 }),
+            min_rtt: Some(Duration::from_millis(211)),
+            latest_rtt: Some(Duration::from_millis(220)),
+            best_bits: 20_000_000,
+            acked_bytes: 83_000,
+            lost_bytes: 17_000,
+        };
+        assert!(!cross_border.is_congested());
+        let boosted_win = cross_border.window();
+        let baseline_win = (1_500_000.0 * 0.28) as u64;
+        assert!(boosted_win > baseline_win + 60_000, "expected ~1.2x floor boost, got {boosted_win} vs {baseline_win}");
+        for _ in 0..10 {
+            cross_border.on_congestion_event(now, now, false, false, 1200, 1);
+        }
+        assert_eq!(cross_border.best_bits, 20_000_000, "flat-RTT random loss must not collapse best_bits");
+
+        // Hotspot bufferbloat (24 ms min, 100 ms latest): immediately congested,
+        // no loss boost, and losses lower best_bits.
+        let mut hotspot = Floored {
+            inner: Box::new(Runaway { window: 5_000, bits: 4_000_000 }),
+            min_rtt: Some(Duration::from_millis(24)),
+            latest_rtt: Some(Duration::from_millis(100)),
+            best_bits: 20_000_000,
+            acked_bytes: 83_000,
+            lost_bytes: 17_000,
+        };
+        assert!(hotspot.is_congested());
+        assert_eq!(hotspot.random_loss_gain(), 1.0);
+        hotspot.on_congestion_event(now, now, false, false, 1200, 1);
+        assert!(hotspot.best_bits < 20_000_000, "congested loss must reduce best_bits");
+
+        // Extreme loss (>35%) even with flat RTT (zero-buffer policer) must back off.
+        let mut policed = Floored {
+            inner: Box::new(Runaway { window: 5_000, bits: 4_000_000 }),
+            min_rtt: Some(Duration::from_millis(211)),
+            latest_rtt: Some(Duration::from_millis(215)),
+            best_bits: 20_000_000,
+            acked_bytes: 50_000,
+            lost_bytes: 50_000,
+        };
+        assert_eq!(policed.random_loss_gain(), 1.0);
+        policed.on_congestion_event(now, now, false, false, 1200, 1);
+        assert!(policed.best_bits < 20_000_000, "policed >35% loss must reduce best_bits");
+
         clear_floor();
     }
 }

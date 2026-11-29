@@ -2,8 +2,8 @@
 //! computers meet. It says whom to meet (a key of the sender's: its device
 //! key, or the key it meets new devices with), proves the sender asked (a
 //! random token the sender keeps in memory) and where to find it: the
-//! public relay it is connected to, or its self-hosted relay (all of that
-//! relay's addresses, so IPv4 and IPv6 both), and up to three addresses to
+//! public relay it is connected to, or its self-hosted relays (every one,
+//! the primary first: the receiver tries them all at once), and up to three addresses to
 //! try directly.
 //!
 //! Payload: version 2, key, 8-byte token, where to find it (0 nowhere,
@@ -21,13 +21,13 @@ use crate::{Error, text, wire::Reader};
 pub const PREFIX: &str = "rc1";
 const VERSION: u8 = 2;
 pub const MAX_ADDRS: usize = 3;
-/// A self-hosted relay reachable at an IPv4 and an IPv6 address has two.
-pub const MAX_RELAY_URLS: usize = 2;
+/// Every address of every self-hosted relay of the sender.
+pub const MAX_RELAY_URLS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Find {
     Nowhere,
-    /// The sender's own relay: its addresses (1 to [`MAX_RELAY_URLS`]).
+    /// The sender's own relays: all their addresses (1 to [`MAX_RELAY_URLS`]).
     Relay(Vec<RelayUrl>),
     /// The number of the public relay the sender is connected to.
     Public(u8),
@@ -177,7 +177,7 @@ mod tests {
         let mut c = sample(Find::Nowhere);
         c.addrs.push("10.0.0.1:1".parse().unwrap());
         assert_eq!(ConnCode::decode(&c.encode()).unwrap().addrs.len(), MAX_ADDRS);
-        let urls = (1..=3).map(|i| format!("https://203.0.113.{i}:7843").parse().unwrap()).collect();
+        let urls = (1..=10).map(|i| format!("https://203.0.113.{i}:7843").parse().unwrap()).collect();
         let c = sample(Find::Relay(urls));
         let Find::Relay(back) = ConnCode::decode(&c.encode()).unwrap().find else { panic!() };
         assert_eq!(back.len(), MAX_RELAY_URLS);

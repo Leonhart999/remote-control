@@ -19,7 +19,7 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE,
+        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE, THROTTLE_AWAY,
         HINT_UAC, Msg, Quality, read_msg,
     },
     reorder::{
@@ -47,7 +47,17 @@ pub trait Callback: Send + Sync + 'static {
     fn on_stats(&self, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str);
     fn on_hint(&self, code: i32, message: &str);
     fn on_notice(&self, message: &str);
-    fn on_cursor_shape(&self, id: i32, width: i32, height: i32, hot_x: i32, hot_y: i32, rgba: &[u8]);
+    fn on_cursor_shape(
+        &self,
+        id: i32,
+        width: i32,
+        height: i32,
+        disp_w: i32,
+        disp_h: i32,
+        hot_x: i32,
+        hot_y: i32,
+        rgba: &[u8],
+    );
     fn on_cursor_use(&self, id: i32);
     fn on_cursor_hidden(&self);
     fn on_cursor_meta(&self, kind: i32);
@@ -105,7 +115,13 @@ pub struct ActiveSession {
     view_state: Arc<Mutex<SessionViewState>>,
     cancel: Arc<AtomicBool>,
     conn: Arc<Mutex<Option<Connection>>>,
+    /// The session's own endpoint (只走中转 only; 自动 uses the lobby's).
     ep: Arc<Mutex<Option<Endpoint>>>,
+    /// Network changed: a redial waiting out its backoff tries at once.
+    net_change: Arc<tokio::sync::Notify>,
+    /// The app is in the background: the host pauses the picture
+    /// (`THROTTLE_AWAY`) and the pings slow down. Sent again after a redial.
+    away: Arc<AtomicBool>,
     start_instant: Instant,
     task: tokio::task::JoinHandle<()>,
 }
@@ -122,6 +138,7 @@ impl ActiveSession {
         fit_h: u16,
         fps: u8,
         relay_only: bool,
+        lobby: LobbyEndpoint,
         cb: Arc<dyn Callback>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
@@ -143,22 +160,30 @@ impl ActiveSession {
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let ep_slot: Arc<Mutex<Option<Endpoint>>> = Arc::new(Mutex::new(None));
+        let net_change = Arc::new(tokio::sync::Notify::new());
+        let away = Arc::new(AtomicBool::new(false));
         let start_instant = Instant::now();
 
         let task = tokio::spawn(run_session(
-            device_secret,
-            target,
-            addrs,
-            own_relays,
-            extra_relays,
+            Peer {
+                device_secret,
+                session_key: SecretKey::generate(),
+                target,
+                addrs,
+                own_relays,
+                extra_relays,
+                view_state: view_state.clone(),
+                lobby,
+                away: away.clone(),
+            },
             relay_only,
-            view_state.clone(),
             ctrl_tx.clone(),
             ctrl_rx,
             route_rx,
             cancel.clone(),
             conn_slot.clone(),
             ep_slot.clone(),
+            net_change.clone(),
             cb,
         ));
 
@@ -169,12 +194,27 @@ impl ActiveSession {
             cancel,
             conn: conn_slot,
             ep: ep_slot,
+            net_change,
+            away,
             start_instant,
             task,
         }
     }
 
+    /// The phone's network changed: a 只走中转 line's own endpoint re-checks
+    /// its paths at once (the engine does the lobby's), and a redial waiting
+    /// out its backoff tries now.
+    pub fn network_change(&self) {
+        if let Some(ep) = self.ep.lock().unwrap().clone() {
+            tokio::spawn(async move { ep.network_change().await });
+        }
+        self.net_change.notify_one();
+    }
+
     pub fn send(&self, msg: Msg) {
+        if let Msg::Throttle { fps } = &msg {
+            self.away.store(*fps == THROTTLE_AWAY, Ordering::Relaxed);
+        }
         {
             let mut st = self.view_state.lock().unwrap();
             match &msg {
@@ -252,122 +292,296 @@ fn hint_text(what: u8) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_with_route(
-    device_secret: &SecretKey,
+/// Whom this session dials and with what; the same for every 线路 and redial.
+struct Peer {
+    device_secret: SecretKey,
+    /// 只走中转's key, one for the whole session (as the device key is on
+    /// 自动), so the host can tell a redial from another device's session and
+    /// end the stale one.
+    session_key: SecretKey,
     target: EndpointId,
-    addrs: &[SocketAddr],
-    own_relays: &[RelayUrl],
-    extra_relays: &[RelayUrl],
-    relay_only: bool,
-    view_state: &Arc<Mutex<SessionViewState>>,
-) -> Result<(Endpoint, Connection, SendStream, RecvStream), String> {
-    let session_key = SecretKey::generate();
-    let proof = DeviceProof::issue(device_secret, session_key.public(), unix_now() + 86_400).encode();
-    let ep = net_util::create_session_endpoint(
-        session_key,
-        own_relays,
-        extra_relays,
-        relay_only,
-        &proof,
-    )
-    .await
-    .map_err(|e| format!("初始化线路失败: {e:#}"))?;
+    addrs: Vec<SocketAddr>,
+    own_relays: Vec<RelayUrl>,
+    extra_relays: Vec<RelayUrl>,
+    view_state: Arc<Mutex<SessionViewState>>,
+    lobby: LobbyEndpoint,
+    away: Arc<AtomicBool>,
+}
 
-    let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if relay_only {
-        (
-            Vec::new(),
-            net_util::self_hosted_relays(own_relays, extra_relays),
+/// The lobby's endpoint as it is now (it is rebuilt now and then).
+pub type LobbyEndpoint = Arc<dyn Fn() -> Option<Endpoint> + Send + Sync>;
+
+/// The endpoint for one 线路. 自动 runs on the lobby's endpoint (`shared`, the
+/// device key, no proof): its relays are up and its paths to the computer
+/// already punched, so a session starts and redials without a relay login or
+/// hole punching of its own. 只走中转 needs an endpoint without IP transports,
+/// so it gets its own, with the session key and a `proof` for the relays and
+/// the host (the lobby's key cannot be online twice).
+struct Line {
+    ep: Endpoint,
+    shared: bool,
+    proof: String,
+    relay_only: bool,
+}
+
+impl Line {
+    /// The endpoint this session owns (closes, re-checks on a network change).
+    fn own_ep(&self) -> Option<Endpoint> {
+        (!self.shared).then(|| self.ep.clone())
+    }
+
+    /// Closes the endpoint if it is the session's own; the lobby's stays.
+    async fn close(&self) {
+        if !self.shared {
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.ep.close()).await;
+        }
+    }
+
+    /// Before a redial: the lobby may have rebuilt its endpoint meanwhile.
+    fn refresh(&mut self, peer: &Peer) {
+        if self.shared
+            && let Some(ep) = (peer.lobby)()
+        {
+            self.ep = ep;
+        }
+    }
+}
+
+impl Peer {
+    async fn open(&self, relay_only: bool) -> Result<Line, String> {
+        if !relay_only && let Some(ep) = (self.lobby)() {
+            return Ok(Line { ep, shared: true, proof: String::new(), relay_only });
+        }
+        let proof = DeviceProof::issue(&self.device_secret, self.session_key.public(), unix_now() + 86_400).encode();
+        let ep = net_util::create_session_endpoint(
+            self.session_key.clone(),
+            &self.own_relays,
+            &self.extra_relays,
+            relay_only,
+            &proof,
         )
-    } else {
-        let mut r = Vec::new();
-        for u in own_relays.iter().chain(extra_relays.iter()) {
-            if !r.contains(u) {
-                r.push(u.clone());
+        .await
+        .map_err(|e| format!("初始化线路失败: {e:#}"))?;
+        Ok(Line { ep, shared: false, proof, relay_only })
+    }
+
+    /// A new 线路 and the host dialed over it. The endpoint is closed (not
+    /// just dropped) on failure: the next one has the same key.
+    async fn connect(&self, relay_only: bool) -> Result<(Line, Connection, SendStream, RecvStream), String> {
+        let line = self.open(relay_only).await?;
+        let limit = if relay_only {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(12)
+        };
+        match self.dial(&line, limit).await {
+            Ok((conn, send, recv)) => Ok((line, conn, send, recv)),
+            Err(e) => {
+                line.close().await;
+                Err(e)
             }
         }
-        (addrs.to_vec(), r)
-    };
-
-    let ea = net_util::endpoint_addr(target, &dial_addrs, &dial_relays);
-    let dial_timeout = if relay_only {
-        Duration::from_secs(10)
-    } else {
-        Duration::from_secs(12)
-    };
-
-    let conn = match tokio::time::timeout(dial_timeout, ep.connect(ea, ALPN)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
-            });
-            return Err(format!("连接失败: {e:#}"));
-        }
-        Err(_) => {
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
-            });
-            return Err(if relay_only {
-                "自建中转连接超时，请确认电脑与手机已接入同一中转".into()
-            } else {
-                "连接超时，请确认电脑在线或已加入同一自建中转".into()
-            });
-        }
-    };
-
-    let (mut send, recv) = match tokio::time::timeout(Duration::from_secs(5), conn.open_bi()).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            conn.close(0u32.into(), b"open_bi");
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
-            });
-            return Err(format!("打开控制通道失败: {e:#}"));
-        }
-        Err(_) => {
-            conn.close(0u32.into(), b"open_bi_timeout");
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
-            });
-            return Err("打开控制通道超时".into());
-        }
-    };
-
-    let vs = view_state.lock().unwrap().clone();
-    let target_fps = if vs.quality.fps == 0 { 60 } else { vs.quality.fps };
-    let hello = Msg::Hello {
-        max_kbps: 20_000,
-        fps: target_fps,
-        caps: CAN_HEVC,
-        proof,
-        quality: Some(vs.quality),
-    };
-    if let Err(e) = send.write_all(&hello.encode()).await {
-        conn.close(0u32.into(), b"hello");
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
-        });
-        return Err(format!("发送握手失败: {e:#}"));
-    }
-    let _ = send.write_all(&Msg::Audio(AudioCfg::default()).encode()).await;
-    if let Some(idx) = vs.monitor_index
-        && idx > 0
-    {
-        let _ = send.write_all(&Msg::SelectMonitor { index: idx }.encode()).await;
-    }
-    if let Some((hwnd, vw, vh)) = vs.focus_window {
-        let _ = send
-            .write_all(&Msg::FocusWindow { hwnd, vw, vh }.encode())
-            .await;
     }
 
-    Ok((ep, conn, send, recv))
+    /// Dials the host over `line` and sends the hello; `line` stays open on failure.
+    async fn dial(&self, line: &Line, limit: Duration) -> Result<(Connection, SendStream, RecvStream), String> {
+        let (own_relays, extra_relays) = (&self.own_relays, &self.extra_relays);
+        let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
+            (
+                Vec::new(),
+                net_util::self_hosted_relays(own_relays, extra_relays),
+            )
+        } else {
+            let mut r = Vec::new();
+            for u in own_relays.iter().chain(extra_relays.iter()) {
+                if !r.contains(u) {
+                    r.push(u.clone());
+                }
+            }
+            (self.addrs.clone(), r)
+        };
+
+        let ep = &line.ep;
+        net_util::wait_relay_if_needed(ep, !dial_addrs.is_empty(), !dial_relays.is_empty()).await;
+        let ea = net_util::endpoint_addr(self.target, &dial_addrs, &dial_relays);
+
+        // The lobby endpoint defaults to the relaxed lobby keepalive; a
+        // session always uses the session transport settings.
+        let opts = iroh::endpoint::ConnectOptions::new()
+            .with_transport_config(net_util::transport_config());
+        let dial = async {
+            ep.connect_with_opts(ea, ALPN, opts)
+                .await
+                .map_err(anyhow::Error::from)?
+                .await
+                .map_err(anyhow::Error::from)
+        };
+        let conn = match tokio::time::timeout(limit, dial).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return Err(format!("连接失败: {e:#}")),
+            Err(_) => {
+                return Err(if line.relay_only {
+                    "自建中转连接超时，请确认电脑与手机已接入同一中转".into()
+                } else {
+                    "连接超时，请确认电脑在线或已加入同一自建中转".into()
+                });
+            }
+        };
+
+        let (mut send, recv) = match tokio::time::timeout(Duration::from_secs(5), conn.open_bi()).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                conn.close(0u32.into(), b"open_bi");
+                return Err(format!("打开控制通道失败: {e:#}"));
+            }
+            Err(_) => {
+                conn.close(0u32.into(), b"open_bi_timeout");
+                return Err("打开控制通道超时".into());
+            }
+        };
+
+        let vs = self.view_state.lock().unwrap().clone();
+        let target_fps = if vs.quality.fps == 0 { 60 } else { vs.quality.fps };
+        let hello = Msg::Hello {
+            max_kbps: 20_000,
+            fps: target_fps,
+            caps: CAN_HEVC,
+            proof: line.proof.clone(),
+            quality: Some(vs.quality),
+        };
+        if let Err(e) = send.write_all(&hello.encode()).await {
+            conn.close(0u32.into(), b"hello");
+            return Err(format!("发送握手失败: {e:#}"));
+        }
+        let _ = send.write_all(&Msg::Audio(AudioCfg::default()).encode()).await;
+        if let Some(idx) = vs.monitor_index
+            && idx > 0
+        {
+            let _ = send.write_all(&Msg::SelectMonitor { index: idx }.encode()).await;
+        }
+        if let Some((hwnd, vw, vh)) = vs.focus_window {
+            let _ = send
+                .write_all(&Msg::FocusWindow { hwnd, vw, vh }.encode())
+                .await;
+        }
+        if self.away.load(Ordering::Relaxed) {
+            let _ = send.write_all(&Msg::Throttle { fps: THROTTLE_AWAY }.encode()).await;
+        }
+
+        Ok((conn, send, recv))
+    }
+}
+
+/// Why a running session is dialed again by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rejoin {
+    /// The host is moving the session to its background service (`CLOSE_HANDOFF`).
+    Handoff,
+    /// The host went silent or the connection broke without the host saying why.
+    Lost,
+}
+
+/// Whether a session whose control stream ended (`reason`: why its
+/// connection closed, if it did) is dialed again: not when the host closed it
+/// with a reason of its own (refused, busy, locked, 断开, stopped, shutting
+/// down...), nor when this side closed it.
+fn rejoin_for(reason: Option<&ConnectionError>) -> Option<Rejoin> {
+    match reason {
+        // The control stream ended with the connection still up.
+        None => Some(Rejoin::Lost),
+        Some(ConnectionError::ApplicationClosed(c)) if c.error_code.into_inner() == u64::from(CLOSE_HANDOFF) => {
+            Some(Rejoin::Handoff)
+        }
+        Some(
+            ConnectionError::TimedOut
+            | ConnectionError::Reset
+            | ConnectionError::ConnectionClosed(_)
+            | ConnectionError::TransportError(_),
+        ) => Some(Rejoin::Lost),
+        Some(_) => None,
+    }
+}
+
+/// The host answers pings every 250 ms; this long without a word once the
+/// picture runs, it is gone (as `HOST_SILENT` on Windows).
+const HOST_SILENT: Duration = Duration::from_secs(6);
+/// How long a redialed host has to send its first `Info`, unless it asks its user.
+const REJOIN_INFO_WAIT: Duration = Duration::from_secs(10);
+/// How long a session is dialed again before it gives up.
+const REJOIN_FOR: Duration = Duration::from_secs(45);
+/// How long a redial on 只走中转 tries the relay before it goes 自动; never
+/// with a primary relay set: 只走中转 then tests that relay ([`testing_relay`]).
+const RELAY_TRY: Duration = Duration::from_secs(10);
+
+/// 只走中转 with a primary relay: a test of that relay, which stays on it.
+fn testing_relay() -> bool {
+    !rc_proto::select::primary().is_empty()
+}
+const REDIAL_LIMIT: Duration = Duration::from_secs(5);
+
+/// Wait before redial `tries` (1-based) after the connection was lost: 0.5, 1, 2, 2... s.
+fn rejoin_backoff(tries: u32) -> Duration {
+    Duration::from_millis(500u64 << tries.saturating_sub(1).min(2))
+}
+
+/// Dials the host again until `deadline`: over the same 线路 first, then
+/// 自动 once 只走中转 has failed for `RELAY_TRY`. A network change (`wake`)
+/// ends a backoff early. An empty error: cancelled.
+#[allow(clippy::too_many_arguments)]
+async fn rejoin(
+    peer: &Peer,
+    line: &mut Line,
+    why: Rejoin,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    ep_slot: &Mutex<Option<Endpoint>>,
+    wake: &tokio::sync::Notify,
+    cb: &Arc<dyn Callback>,
+) -> Result<(Connection, SendStream, RecvStream), String> {
+    let started = Instant::now();
+    let mut tries = 0u32;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(String::new());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("重连超时，连接已断开".into());
+        }
+        if line.relay_only && !testing_relay() && started.elapsed() >= RELAY_TRY {
+            tracing::info!("rejoin: relay only failed for {} s, going auto", RELAY_TRY.as_secs());
+            line.close().await;
+            *line = peer.open(false).await?;
+            *ep_slot.lock().unwrap() = line.own_ep();
+            cb.on_route_changed(false);
+            cb.on_notice("中转连不上，已改回自动线路");
+        }
+        let wait = match why {
+            Rejoin::Lost => rejoin_backoff(tries),
+            Rejoin::Handoff => Duration::from_secs(1),
+        };
+        if tries > 0 || why == Rejoin::Handoff {
+            tokio::select! {
+                _ = tokio::time::sleep(wait.min(deadline.saturating_duration_since(now))) => {}
+                _ = wake.notified() => tracing::info!("rejoin: network changed, trying now"),
+            }
+        }
+        tries += 1;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(String::new());
+        }
+        line.refresh(peer);
+        match peer.dial(line, REDIAL_LIMIT).await {
+            Ok(parts) => return Ok(parts),
+            Err(e) => tracing::info!("rejoin try {tries}: {e}"),
+        }
+    }
 }
 
 struct ConnTasks {
     out_tx: mpsc::UnboundedSender<Msg>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
+    ping_epoch: Instant,
     writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
     pinger: tokio::task::JoinHandle<()>,
@@ -390,6 +604,7 @@ fn spawn_conn_tasks(
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     host_resends: &Arc<AtomicBool>,
     frame_tx: &std::sync::mpsc::SyncSender<Delivered>,
+    away: &Arc<AtomicBool>,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
@@ -412,15 +627,35 @@ fn spawn_conn_tasks(
 
     let ping_tx = out_tx.clone();
     let ping_conn = conn.clone();
+    let ping_epoch = Instant::now();
+    let ping_away = away.clone();
     let pinger = tokio::spawn(async move {
-        let started = Instant::now();
+        let _ = ping_tx.send(Msg::Ping { t_us: 0 });
+        for _ in 0..8u8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if ping_conn.close_reason().is_some() {
+                return;
+            }
+            let t_us = ping_epoch.elapsed().as_micros() as u64;
+            if ping_tx.send(Msg::Ping { t_us }).is_err() {
+                return;
+            }
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.tick().await;
+        let mut n = 0u32;
         loop {
             tick.tick().await;
             if ping_conn.close_reason().is_some() {
                 break;
             }
-            let t_us = started.elapsed().as_micros() as u64;
+            // In the background one ping a second keeps the silence check
+            // (`HOST_SILENT`) happy; the picture is paused anyway.
+            n = n.wrapping_add(1);
+            if ping_away.load(Ordering::Relaxed) && n % 4 != 0 {
+                continue;
+            }
+            let t_us = ping_epoch.elapsed().as_micros() as u64;
             if ping_tx.send(Msg::Ping { t_us }).is_err() {
                 break;
             }
@@ -437,6 +672,7 @@ fn spawn_conn_tasks(
     ConnTasks {
         out_tx,
         inbound_rx,
+        ping_epoch,
         writer,
         reader,
         pinger,
@@ -446,59 +682,35 @@ fn spawn_conn_tasks(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
-    device_secret: SecretKey,
-    target: EndpointId,
-    addrs: Vec<SocketAddr>,
-    own_relays: Vec<RelayUrl>,
-    extra_relays: Vec<RelayUrl>,
+    peer: Peer,
     initial_relay_only: bool,
-    view_state: Arc<Mutex<SessionViewState>>,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
     mut route_rx: mpsc::UnboundedReceiver<bool>,
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
+    net_change: Arc<tokio::sync::Notify>,
     cb: Arc<dyn Callback>,
 ) {
     cb.on_session_state("connecting", "正在连接电脑…");
 
-    let can_relay_only = net_util::has_self_hosted_relay(&own_relays, &extra_relays);
-    let mut cur_relay_only = initial_relay_only && can_relay_only;
+    let can_relay_only = net_util::has_self_hosted_relay(&peer.own_relays, &peer.extra_relays);
+    let cur_relay_only = initial_relay_only && can_relay_only;
     if initial_relay_only && !can_relay_only {
         cb.on_route_changed(false);
     }
 
-    let first = connect_with_route(
-        &device_secret,
-        target,
-        &addrs,
-        &own_relays,
-        &extra_relays,
-        cur_relay_only,
-        &view_state,
-    )
-    .await;
+    let first = peer.connect(cur_relay_only).await;
 
-    let (mut ep, mut conn, send, recv) = match first {
+    let (mut line, mut conn, send, recv) = match first {
         Ok(parts) => parts,
-        Err(_err) if cur_relay_only => {
+        Err(_err) if cur_relay_only && !testing_relay() => {
             // Just like Windows viewer (`RELAY_TRY`): if saved relay-only fails at initial connect,
             // fall back automatically to Auto route so the user is never locked out.
-            cur_relay_only = false;
             cb.on_route_changed(false);
             cb.on_notice("中转连接失败，已自动切回自动线路");
-            match connect_with_route(
-                &device_secret,
-                target,
-                &addrs,
-                &own_relays,
-                &extra_relays,
-                false,
-                &view_state,
-            )
-            .await
-            {
+            match peer.connect(false).await {
                 Ok(parts) => parts,
                 Err(err2) => {
                     if !cancel.load(Ordering::Relaxed) {
@@ -518,11 +730,11 @@ async fn run_session(
 
     if cancel.load(Ordering::Relaxed) {
         conn.close(0u32.into(), b"cancelled");
-        let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
+        line.close().await;
         return;
     }
     *conn_slot.lock().unwrap() = Some(conn.clone());
-    *ep_slot.lock().unwrap() = Some(ep.clone());
+    *ep_slot.lock().unwrap() = line.own_ep();
 
     let host_resends = Arc::new(AtomicBool::new(false));
 
@@ -550,33 +762,68 @@ async fn run_session(
         })
         .ok();
 
-    let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl_tx, &host_resends, &frame_tx);
+    let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
     let mut connected_notified = false;
+    let mut fast_rtt = net_util::FastRtt::default();
+    let mut last_fps: i32 = 0;
+    let mut last_kbps: i32 = 0;
+    let mut last_path_kind: String = net_util::selected_path(&conn).0.as_str().to_string();
+    let mut last_emitted_rtt: i32 = 0;
+    // The silence check (as on Windows): when the host last sent anything,
+    // whether this connection got its picture going (`Info`), whether the
+    // host is asking its user, and since when the session has been redialing.
+    let mut last_heard = Instant::now();
+    let mut live = false;
+    let mut consent = false;
+    let mut rejoin_since: Option<Instant> = None;
+    let mut watch = tokio::time::interval(Duration::from_millis(250));
 
     loop {
         enum LoopEvent {
             Inbound(Option<Msg>),
             Outbound(Option<Msg>),
             SwitchRoute(Option<bool>),
+            Watch,
         }
 
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
+            _ = watch.tick() => LoopEvent::Watch,
         };
+        if let LoopEvent::Inbound(Some(_)) = &ev {
+            last_heard = Instant::now();
+        }
 
+        let mut lost: Option<Rejoin> = None;
         match ev {
             LoopEvent::Outbound(Some(msg)) => {
                 let _ = tasks.out_tx.send(msg);
             }
             LoopEvent::Outbound(None) => break,
             LoopEvent::SwitchRoute(None) => break,
+            LoopEvent::Watch => {
+                let limit = if live {
+                    Some(HOST_SILENT)
+                } else if rejoin_since.is_some() && !consent {
+                    Some(REJOIN_INFO_WAIT)
+                } else {
+                    None
+                };
+                if let Some(limit) = limit
+                    && last_heard.elapsed() >= limit
+                {
+                    tracing::info!("nothing from the host for {:.1} s: redialing", last_heard.elapsed().as_secs_f64());
+                    conn.close(0u32.into(), b"host silent");
+                    lost = Some(Rejoin::Lost);
+                }
+            }
             LoopEvent::SwitchRoute(Some(mut want)) => {
                 while let Ok(v) = route_rx.try_recv() {
                     want = v;
                 }
-                if want == cur_relay_only {
+                if want == line.relay_only {
                     continue;
                 }
                 if want && !can_relay_only {
@@ -592,87 +839,76 @@ async fn run_session(
 
                 tasks.abort_all();
                 conn.close(0u32.into(), b"route");
-                let old_ep = ep;
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), old_ep.close()).await;
-                });
+                // Closed first: a 只走中转 line's next endpoint has the same key.
+                line.close().await;
 
-                match connect_with_route(
-                    &device_secret,
-                    target,
-                    &addrs,
-                    &own_relays,
-                    &extra_relays,
-                    want,
-                    &view_state,
-                )
-                .await
-                {
-                    Ok((new_ep, new_conn, new_send, new_recv)) => {
-                        if cancel.load(Ordering::Relaxed) {
-                            new_conn.close(0u32.into(), b"cancelled");
-                            let _ = tokio::time::timeout(Duration::from_secs(1), new_ep.close()).await;
-                            return;
-                        }
-                        ep = new_ep;
-                        conn = new_conn;
-                        cur_relay_only = want;
-                        *conn_slot.lock().unwrap() = Some(conn.clone());
-                        *ep_slot.lock().unwrap() = Some(ep.clone());
-                        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_tx);
+                let parts = match peer.connect(want).await {
+                    Ok(parts) => {
                         cb.on_route_changed(want);
                         cb.on_notice(if want {
                             "已切到只走中转"
                         } else {
                             "已切到自动线路"
                         });
+                        Ok(parts)
                     }
                     Err(_) => {
                         let fallback = !want;
                         cb.on_route_changed(fallback);
                         cb.on_notice("切换线路失败，正在恢复原线路…");
-                        match connect_with_route(
-                            &device_secret,
-                            target,
-                            &addrs,
-                            &own_relays,
-                            &extra_relays,
-                            fallback,
-                            &view_state,
-                        )
-                        .await
-                        {
-                            Ok((new_ep, new_conn, new_send, new_recv)) => {
-                                ep = new_ep;
-                                conn = new_conn;
-                                cur_relay_only = fallback;
-                                *conn_slot.lock().unwrap() = Some(conn.clone());
-                                *ep_slot.lock().unwrap() = Some(ep.clone());
-                                tasks = spawn_conn_tasks(
-                                    &conn,
-                                    new_send,
-                                    new_recv,
-                                    &ctrl_tx,
-                                    &host_resends,
-                                    &frame_tx,
-                                );
-                            }
-                            Err(err2) => {
-                                if !cancel.load(Ordering::Relaxed) {
-                                    cb.on_session_state("disconnected", &err2);
-                                }
-                                return;
-                            }
+                        peer.connect(fallback).await
+                    }
+                };
+                match parts {
+                    Ok((new_line, new_conn, new_send, new_recv)) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            new_conn.close(0u32.into(), b"cancelled");
+                            new_line.close().await;
+                            return;
                         }
+                        line = new_line;
+                        conn = new_conn;
+                        *conn_slot.lock().unwrap() = Some(conn.clone());
+                        *ep_slot.lock().unwrap() = line.own_ep();
+                        fast_rtt.reset();
+                        last_emitted_rtt = 0;
+                        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+                        last_heard = Instant::now();
+                        live = false;
+                        consent = false;
+                    }
+                    Err(err2) => {
+                        if !cancel.load(Ordering::Relaxed) {
+                            cb.on_session_state("disconnected", &err2);
+                        }
+                        return;
                     }
                 }
             }
             LoopEvent::Inbound(None) => {
-                tasks.abort_all();
-                break;
+                if conn.close_reason().is_none() {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
+                }
+                let reason = conn.close_reason();
+                // The lobby rebuilt its endpoint (a relay was added) under a
+                // 自动 line: redial on the new one.
+                let rebuilt = line.shared && line.ep.is_closed();
+                lost = if cancel.load(Ordering::Relaxed) {
+                    None
+                } else {
+                    rejoin_for(reason.as_ref()).or(rebuilt.then_some(Rejoin::Lost))
+                };
+                if lost.is_none() {
+                    tasks.abort_all();
+                    break;
+                }
+                if reason.is_none() {
+                    conn.close(0u32.into(), b"stream ended");
+                }
             }
             LoopEvent::Inbound(Some(msg)) => match msg {
                 Msg::Waiting => {
+                    consent = true;
                     cb.on_session_state("waiting_consent", "等待对方在电脑上点击「允许」…");
                 }
                 Msg::Paused { on } => {
@@ -688,7 +924,7 @@ async fn run_session(
                     encoder,
                     streaming,
                 } => {
-                    let vs = view_state.lock().unwrap().clone();
+                    let vs = peer.view_state.lock().unwrap().clone();
                     let fallback_fps = if vs.quality.fps == 0 { 60 } else { vs.quality.fps };
                     let (s_fps, s_kbps, s_resends) = match streaming {
                         Some(s) => (s.fps as i32, s.max_kbps as i32, s.resends),
@@ -696,6 +932,11 @@ async fn run_session(
                     };
                     host_resends.store(s_resends, Ordering::Relaxed);
                     cb.on_stream_info(width as i32, height as i32, &encoder, s_fps, s_kbps);
+                    live = true;
+                    consent = false;
+                    if rejoin_since.take().is_some() {
+                        cb.on_notice("已重连");
+                    }
                     if !connected_notified {
                         connected_notified = true;
                         cb.on_session_state("connected", "");
@@ -752,22 +993,30 @@ async fn run_session(
                 }
                 Msg::Stats(s) => {
                     let (kind, rtt_ms) = net_util::selected_path(&conn);
-                    let rtt = if s.path_rtt_us > 0 {
+                    let host_rtt = if s.path_rtt_us > 0 {
                         (s.path_rtt_us / 1000) as i32
                     } else {
                         rtt_ms.round() as i32
                     };
-                    cb.on_stats(s.fps as i32, s.kbps as i32, rtt, kind.as_str());
+                    let rtt = fast_rtt.get_i32().unwrap_or(host_rtt);
+                    last_fps = s.fps as i32;
+                    last_kbps = s.kbps as i32;
+                    last_path_kind = kind.as_str().to_string();
+                    last_emitted_rtt = rtt;
+                    cb.on_stats(last_fps, last_kbps, rtt, &last_path_kind);
                 }
                 Msg::Hint { what } => {
                     cb.on_hint(what as i32, hint_text(what));
                 }
                 Msg::CursorShape { id, image } => {
                     if let Some(rgba) = cursor_to_rgba(&image) {
+                        let (dw, dh) = image.display_size();
                         cb.on_cursor_shape(
                             id as i32,
                             image.width as i32,
                             image.height as i32,
+                            dw as i32,
+                            dh as i32,
                             image.hot_x as i32,
                             image.hot_y as i32,
                             &rgba,
@@ -797,8 +1046,63 @@ async fn run_session(
                 Msg::Ping { t_us } => {
                     let _ = tasks.out_tx.send(Msg::Pong { t_us });
                 }
+                Msg::Pong { t_us } => {
+                    let now_us = tasks.ping_epoch.elapsed().as_micros() as u64;
+                    let sample_ms = now_us.saturating_sub(t_us) as f64 / 1000.0;
+                    let rtt = fast_rtt.push(sample_ms).round() as i32;
+                    if last_emitted_rtt == 0 || (rtt - last_emitted_rtt).abs() >= 3 {
+                        let (kind, _) = net_util::selected_path(&conn);
+                        if kind != net_util::PathKind::None {
+                            last_path_kind = kind.as_str().to_string();
+                        }
+                        last_emitted_rtt = rtt;
+                        cb.on_stats(last_fps, last_kbps, rtt, &last_path_kind);
+                    }
+                }
                 _ => {}
             },
+        }
+
+        let Some(why) = lost else { continue };
+        tasks.abort_all();
+        let since = *rejoin_since.get_or_insert_with(Instant::now);
+        cb.on_session_state(
+            "connecting",
+            match why {
+                Rejoin::Handoff => "对方正在切换后台服务，重连中…",
+                Rejoin::Lost => "连接中断，重连中…",
+            },
+        );
+        let rejoined = rejoin(&peer, &mut line, why, since + REJOIN_FOR, &cancel, &ep_slot, &net_change, &cb).await;
+        match rejoined {
+            Ok((new_conn, new_send, new_recv)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    new_conn.close(0u32.into(), b"cancelled");
+                    line.close().await;
+                    return;
+                }
+                // Taps and keys from while it was down are stale; the view
+                // settings went along in the hello.
+                while ctrl_rx.try_recv().is_ok() {}
+                conn = new_conn;
+                *conn_slot.lock().unwrap() = Some(conn.clone());
+                *ep_slot.lock().unwrap() = line.own_ep();
+                fast_rtt.reset();
+                last_emitted_rtt = 0;
+                tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+                last_heard = Instant::now();
+                live = false;
+                consent = false;
+                // `Info` on the new connection says "connected" again.
+                connected_notified = false;
+            }
+            Err(e) => {
+                if !cancel.load(Ordering::Relaxed) {
+                    cb.on_session_state("disconnected", &e);
+                }
+                line.close().await;
+                return;
+            }
         }
     }
 
@@ -809,7 +1113,7 @@ async fn run_session(
         };
         cb.on_session_state("disconnected", &reason);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
+    line.close().await;
 }
 
 fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
@@ -1041,6 +1345,94 @@ fn send_probe_result(
 mod tests {
     use super::*;
 
+    fn app_close(code: u32) -> ConnectionError {
+        ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: code.into(),
+            reason: Default::default(),
+        })
+    }
+
+    async fn local_ep() -> Endpoint {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// 自动 runs on the lobby's endpoint (never closed by the session, swapped
+    /// for the lobby's new one before a redial); 只走中转 gets one of its own.
+    #[tokio::test]
+    async fn auto_lines_share_the_lobby_endpoint() {
+        let lobby_slot = Arc::new(Mutex::new(Some(local_ep().await)));
+        let slot = lobby_slot.clone();
+        let lobby: LobbyEndpoint = Arc::new(move || slot.lock().unwrap().clone());
+        let quality = Quality { fit_w: 0, fit_h: 0, short: 0, fps: 60, kbps: 0, yuv444: false, auto_fps: true };
+        let peer = Peer {
+            device_secret: SecretKey::generate(),
+            session_key: SecretKey::generate(),
+            target: SecretKey::generate().public(),
+            addrs: Vec::new(),
+            own_relays: Vec::new(),
+            extra_relays: Vec::new(),
+            view_state: Arc::new(Mutex::new(SessionViewState { quality, monitor_index: None, focus_window: None })),
+            lobby,
+            away: Arc::new(AtomicBool::new(false)),
+        };
+        let first = lobby_slot.lock().unwrap().clone().unwrap();
+
+        let mut line = peer.open(false).await.unwrap();
+        assert!(line.shared && line.proof.is_empty() && line.own_ep().is_none());
+        assert_eq!(line.ep.id(), first.id());
+        line.close().await;
+        assert!(!first.is_closed());
+
+        let rebuilt = local_ep().await;
+        *lobby_slot.lock().unwrap() = Some(rebuilt.clone());
+        first.close().await;
+        line.refresh(&peer);
+        assert_eq!(line.ep.id(), rebuilt.id());
+
+        let own = peer.open(true).await.unwrap();
+        assert!(!own.shared && !own.proof.is_empty() && own.own_ep().is_some());
+        assert_eq!(own.ep.id(), peer.session_key.public());
+        own.close().await;
+        assert!(own.ep.is_closed() && !rebuilt.is_closed());
+        rebuilt.close().await;
+    }
+
+    #[test]
+    fn rejoins_on_loss_and_handoff_but_not_on_the_hosts_reasons() {
+        assert_eq!(rejoin_for(Some(&ConnectionError::TimedOut)), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for(Some(&ConnectionError::Reset)), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for(None), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for(Some(&ConnectionError::LocallyClosed)), None);
+        assert_eq!(rejoin_for(Some(&app_close(CLOSE_HANDOFF))), Some(Rejoin::Handoff));
+        for code in [
+            CLOSE_DENIED,
+            CLOSE_NOT_MET,
+            CLOSE_BUSY,
+            CLOSE_LOCKED,
+            CLOSE_DISCONNECTED,
+            CLOSE_STOPPED,
+            CLOSE_SHUTDOWN,
+            CLOSE_NO_ANSWER,
+            CLOSE_NO_DIRECT,
+            0,
+        ] {
+            assert_eq!(rejoin_for(Some(&app_close(code))), None, "code {code}");
+        }
+    }
+
+    #[test]
+    fn rejoin_backoff_is_short_and_bounded() {
+        let ms: Vec<u128> = (1..=6).map(|t| rejoin_backoff(t).as_millis()).collect();
+        assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
+        assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
+        assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
+        assert!(HOST_SILENT < REJOIN_FOR && RELAY_TRY < REJOIN_FOR);
+    }
+
     /// 16 px wide image (one 2-byte mask row each) with the AND bits of `and_row` on every row.
     fn color_img(and_row: u16, pixels: &[[u8; 4]]) -> CursorImage {
         let h = 1u16;
@@ -1048,7 +1440,7 @@ mod tests {
         for x in 0..16 {
             color.extend_from_slice(pixels.get(x).unwrap_or(&[0, 0, 0, 0]));
         }
-        CursorImage { width: 16, height: h, hot_x: 0, hot_y: 0, color, mask: and_row.to_be_bytes().to_vec() }
+        CursorImage { width: 16, height: h, hot_x: 0, hot_y: 0, disp_w: 16, disp_h: h, color, mask: and_row.to_be_bytes().to_vec() }
     }
 
     fn px(out: &[u8], x: usize) -> [u8; 4] {
@@ -1083,7 +1475,7 @@ mod tests {
         let xor_row: u16 = 0b0101_0000_0000_0000;
         let mut mask = and_row.to_be_bytes().to_vec();
         mask.extend_from_slice(&xor_row.to_be_bytes());
-        let img = CursorImage { width: 16, height: 1, hot_x: 0, hot_y: 0, color: vec![], mask };
+        let img = CursorImage { width: 16, height: 1, hot_x: 0, hot_y: 0, disp_w: 16, disp_h: 1, color: vec![], mask };
         let out = cursor_to_rgba(&img).unwrap();
         assert_eq!(px(&out, 0), [0, 0, 0, 255]);
         assert_eq!(px(&out, 1), [255, 255, 255, 255]);

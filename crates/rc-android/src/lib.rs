@@ -1,5 +1,6 @@
 //! JNI entrypoints for the Android controller app (`com.rc.android.nativebridge.RcNative`).
 
+pub mod doctor;
 pub mod engine;
 mod net_util;
 pub mod session;
@@ -190,17 +191,29 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_cursor_shape(&self, id: i32, width: i32, height: i32, hot_x: i32, hot_y: i32, rgba: &[u8]) {
+    fn on_cursor_shape(
+        &self,
+        id: i32,
+        width: i32,
+        height: i32,
+        disp_w: i32,
+        disp_h: i32,
+        hot_x: i32,
+        hot_y: i32,
+        rgba: &[u8],
+    ) {
         self.with_env(|env, obj| {
             if let Ok(arr) = env.byte_array_from_slice(rgba) {
                 let _ = env.call_method(
                     obj,
                     "onCursorShape",
-                    "(IIIII[B)V",
+                    "(IIIIIII[B)V",
                     &[
                         JValue::Int(id),
                         JValue::Int(width),
                         JValue::Int(height),
+                        JValue::Int(disp_w),
+                        JValue::Int(disp_h),
                         JValue::Int(hot_x),
                         JValue::Int(hot_y),
                         JValue::Object(&arr),
@@ -307,19 +320,52 @@ fn to_jstring(env: &mut JNIEnv<'_>, s: &str) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Lets iroh read the system DNS servers (`LinkProperties.getDnsServers()`)
+/// through the application context. Without it iroh has only its fallback
+/// public resolvers, which some networks block or intercept: then no relay
+/// host name resolves and the phone is on no relay at all. Once per process;
+/// the context stays valid until the process exits (a leaked global ref).
+fn install_dns_context(env: &mut JNIEnv<'_>, vm: &JavaVM, app_context: &JObject<'_>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    #[cfg(target_os = "android")]
+    ONCE.call_once(|| {
+        let Ok(ctx) = env.new_global_ref(app_context) else {
+            log::warn!("no global ref for the application context: system DNS unavailable");
+            return;
+        };
+        let raw_ctx = ctx.as_obj().as_raw().cast::<std::ffi::c_void>();
+        std::mem::forget(ctx);
+        // SAFETY: the VM lives as long as the process, and the context is a
+        // global ref that is never deleted.
+        unsafe { iroh::dns::install_android_jni_context(vm.get_java_vm_pointer().cast(), raw_ctx) };
+    });
+    #[cfg(not(target_os = "android"))]
+    let _ = (&ONCE, env, vm, app_context);
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
+    app_context: JObject<'_>,
     files_dir: JString<'_>,
     device_name: JString<'_>,
     callback: JObject<'_>,
 ) -> jstring {
     #[cfg(target_os = "android")]
     {
+        // iroh's per-packet spans (poll_send, handle_message, tx) come
+        // through at info and flood logcat: iroh keeps warnings only. The
+        // app's own info lines (dials, refusals, closes) are rare.
+        let (level, filter) = if cfg!(debug_assertions) {
+            (log::LevelFilter::Info, "info,iroh=warn,iroh_relay=warn,noq_proto=warn,noq=warn")
+        } else {
+            (log::LevelFilter::Info, "warn,rc_android=info")
+        };
         android_logger::init_once(
             android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Info)
+                .with_max_level(level)
+                .with_filter(android_logger::FilterBuilder::new().parse(filter).build())
                 .with_tag("rc-android"),
         );
     }
@@ -329,6 +375,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
     let Ok(vm) = env.get_java_vm() else {
         return to_jstring(&mut env, "failed to acquire JavaVM");
     };
+    install_dns_context(&mut env, &vm, &app_context);
     let Ok(global_cb) = env.new_global_ref(callback) else {
         return to_jstring(&mut env, "failed to create global ref");
     };
@@ -390,6 +437,51 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeTriggerSc
 ) {
     if let Some(eng) = get_engine() {
         eng.trigger_scan();
+    }
+}
+
+/// Sets the primary relay by one of its URLs; an empty string clears it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrimaryRelay(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    url: JString<'_>,
+) {
+    let url = jstr(&mut env, url);
+    if let Some(eng) = get_engine() {
+        eng.set_primary_relay(url.trim());
+    }
+}
+
+/// The default network changed (from a debounced `ConnectivityManager` callback).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeNetworkChanged(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+) {
+    if let Some(eng) = get_engine() {
+        eng.network_changed();
+    }
+}
+
+/// The app came to the foreground: redial now, skipping any backoff.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeOnForeground(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+) {
+    if let Some(eng) = get_engine() {
+        eng.on_foreground();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeOnBackground(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+) {
+    if let Some(eng) = get_engine() {
+        eng.on_background();
     }
 }
 
@@ -766,4 +858,28 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRetryDevi
     if let Some(eng) = get_engine() {
         eng.retry_device(&id);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDiagnoseNetwork(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    net_info_json: JString<'_>,
+) -> jstring {
+    let raw = jstr(&mut env, net_info_json);
+    let info: doctor::AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+    let report = match get_engine() {
+        Some(eng) => eng.diagnose_network(info),
+        None => doctor::DoctorReport {
+            ok: false,
+            level: doctor::Level::Error,
+            summary: "引擎尚未初始化".into(),
+            elapsed_ms: 0,
+            checks: Vec::new(),
+            plain_text: "Remote Control Android 网络检测失败：引擎尚未初始化\n".into(),
+        },
+    };
+    let json = serde_json::to_string(&report)
+        .unwrap_or_else(|_| r#"{"ok":false,"level":"error","summary":"序列化失败","elapsed_ms":0,"checks":[],"plain_text":""}"#.into());
+    to_jstring(&mut env, &json)
 }

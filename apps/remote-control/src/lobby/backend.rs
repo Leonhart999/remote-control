@@ -49,8 +49,11 @@ pub struct Snap {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Relay {
     pub url: String,
-    /// "home" (in use), "ok", "fail" or "wait".
+    /// "home" (the primary, answering), "pdown" (the primary, not answering),
+    /// "on" / "down" (another relay answering or not), "fail" (guest list) or "wait".
     pub state: String,
+    /// With "pdown": the relay carrying the data meanwhile.
+    pub via: String,
 }
 
 /// How a message to the user feels.
@@ -131,7 +134,7 @@ fn parse_snap(text: &str) -> (Snap, bool) {
                 }
                 s.host_only = on(9);
             }
-            "relay" => s.relays.push(Relay { url: g(1), state: g(2) }),
+            "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3) }),
             "hosting" => s.hosting = Some(g(2)),
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),

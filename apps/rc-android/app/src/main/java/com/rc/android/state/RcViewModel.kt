@@ -1,10 +1,14 @@
 package com.rc.android.state
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -12,11 +16,17 @@ import android.util.Log
 import android.view.Surface
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.rc.android.model.AppLayer
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MonitorInfo
+import com.rc.android.model.NetworkCheckItem
+import com.rc.android.model.NetworkCheckLevel
+import com.rc.android.model.NetworkCheckPhase
+import com.rc.android.model.NetworkCheckReport
+import com.rc.android.model.OwnRelay
 import com.rc.android.model.PasteFeedback
 import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
@@ -29,13 +39,19 @@ import com.rc.android.nativebridge.NativeCallback
 import com.rc.android.nativebridge.RcNative
 import com.rc.android.update.AppUpdater
 import com.rc.android.video.VideoDecoder
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
@@ -46,6 +62,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "rc-ui-io").apply { isDaemon = true }
+    }
+    /** Foreground/background reach the engine in the order they happened. */
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rc-lifecycle").apply { isDaemon = true }
     }
 
     @Volatile
@@ -106,7 +126,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val deviceName = customName.ifEmpty { modelName }
         val broadcasts = collectBroadcastAddresses(appCtx)
         ioExecutor.execute {
-            val err = RcNative.nativeInit(appCtx.filesDir.absolutePath, deviceName, this)
+            val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
             if (err.isNotEmpty()) {
                 Log.e(TAG, "nativeInit failed: $err")
                 _ui.update { it.copy(initError = err) }
@@ -117,6 +137,121 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
             RcNative.nativeTriggerScan()
         }
+        watchNetwork(appCtx)
+        watchSessionService(appCtx)
+    }
+
+    /** Set by the activity: asks for the notification permission (Android 13+) once a session starts. */
+    var askNotificationPermission: (() -> Unit)? = null
+
+    /** The foreground service runs exactly while a control session exists (see [SessionService]). */
+    private fun watchSessionService(appCtx: Context) {
+        SessionService.onDisconnect = { mainHandler.post { disconnectAndReturnToDevices() } }
+        viewModelScope.launch {
+            ui.map { st ->
+                val live = st.sessionPhase == SessionPhase.Connecting ||
+                    st.sessionPhase == SessionPhase.WaitingConsent ||
+                    st.sessionPhase == SessionPhase.Connected ||
+                    st.sessionPhase == SessionPhase.Paused
+                st.activeDevice?.name?.takeIf { live }
+            }.distinctUntilChanged().collectLatest { name ->
+                if (name != null) {
+                    askNotificationPermission?.invoke()
+                    SessionService.start(appCtx, name)
+                } else {
+                    // Keep the network a moment longer: in the background Android blocks it
+                    // as soon as the service stops, and the session's close would be lost
+                    // (the computer then waits for a timeout and keeps the permission).
+                    delay(SERVICE_STOP_DELAY_MS)
+                    SessionService.stop(appCtx)
+                }
+            }
+        }
+    }
+
+    /** The phone tells the native engine itself when the network changes (netwatch on Android can't). */
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetworkKey: String? = null
+    private val networkSettled = Runnable { onNetworkSettled() }
+
+    private fun watchNetwork(appCtx: Context) {
+        if (networkCallback != null) return
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        lastNetworkKey = networkKey(appCtx)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = networkMaybeChanged()
+            override fun onLost(network: Network) = networkMaybeChanged()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                networkMaybeChanged()
+            override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) =
+                networkMaybeChanged()
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb, mainHandler)
+            networkCallback = cb
+        } catch (e: Throwable) {
+            Log.w(TAG, "registerDefaultNetworkCallback failed: ${e.message}")
+        }
+    }
+
+    /** Callbacks come in bursts during a switch; act once it has settled. */
+    private fun networkMaybeChanged() {
+        mainHandler.removeCallbacks(networkSettled)
+        mainHandler.postDelayed(networkSettled, NETWORK_SETTLE_MS)
+    }
+
+    private fun onNetworkSettled() {
+        val ctx = appContext ?: return
+        val key = networkKey(ctx)
+        // Capability callbacks also fire for signal strength and the like: skip those.
+        if (key == lastNetworkKey) return
+        lastNetworkKey = key
+        val broadcasts = collectBroadcastAddresses(ctx)
+        ioExecutor.execute {
+            // Empty too: the old Wi-Fi's broadcast address is no use on mobile data.
+            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
+            RcNative.nativeNetworkChanged()
+        }
+    }
+
+    /** What the engine cares about: which network, how it is reached, and its addresses. */
+    private fun networkKey(context: Context): String {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return ""
+            val net = cm.activeNetwork ?: return "none"
+            val caps = cm.getNetworkCapabilities(net)
+            val props = cm.getLinkProperties(net)
+            val transports = listOf(
+                NetworkCapabilities.TRANSPORT_WIFI,
+                NetworkCapabilities.TRANSPORT_CELLULAR,
+                NetworkCapabilities.TRANSPORT_ETHERNET,
+                NetworkCapabilities.TRANSPORT_VPN,
+            ).filter { caps?.hasTransport(it) == true }
+            val addrs = props?.linkAddresses.orEmpty()
+                .mapNotNull { it.address?.hostAddress }
+                .sorted()
+            "$net|$transports|${props?.interfaceName}|$addrs"
+        } catch (e: Throwable) {
+            Log.w(TAG, "networkKey error: ${e.message}")
+            ""
+        }
+    }
+
+    /** The app came back to the foreground: computers waiting out a redial backoff are tried now. */
+    fun onForeground(context: Context) {
+        val broadcasts = collectBroadcastAddresses(context.applicationContext)
+        lifecycleExecutor.execute {
+            if (broadcasts.isNotEmpty()) {
+                RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
+            }
+            RcNative.nativeOnForeground()
+        }
+    }
+
+    /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
+    fun onBackground() {
+        lifecycleExecutor.execute { RcNative.nativeOnBackground() }
     }
 
     fun refreshBroadcasts(context: Context) {
@@ -198,6 +333,39 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun retryDevice(idHex: String) {
         ioExecutor.execute { RcNative.nativeRetryDevice(idHex) }
+    }
+
+    /** `url` = "" clears the primary relay. */
+    fun setPrimaryRelay(url: String) {
+        ioExecutor.execute { RcNative.nativeSetPrimaryRelay(url) }
+    }
+
+    fun runNetworkCheck(context: Context, appVersion: String) {
+        if (_ui.value.networkCheck is NetworkCheckPhase.Running) return
+        val appCtx = context.applicationContext
+        _ui.update { it.copy(networkCheck = NetworkCheckPhase.Running) }
+        ioExecutor.execute {
+            try {
+                val envJson = collectNetworkEnvJson(appCtx, appVersion)
+                val raw = RcNative.nativeDiagnoseNetwork(envJson)
+                val report = parseNetworkCheckReport(raw)
+                _ui.update { it.copy(networkCheck = NetworkCheckPhase.Done(report)) }
+            } catch (e: Throwable) {
+                Log.w(TAG, "runNetworkCheck failed", e)
+                _ui.update {
+                    it.copy(networkCheck = NetworkCheckPhase.Failed(e.message ?: "未知错误"))
+                }
+            }
+        }
+    }
+
+    fun copyNetworkReport(context: Context) {
+        val done = _ui.value.networkCheck as? NetworkCheckPhase.Done ?: return
+        val text = done.report.plainText
+        if (text.isBlank()) return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("network-report", text))
+        showToast("已复制网络检测报告")
     }
 
     fun setTouchMode(mode: TouchMode) {
@@ -582,6 +750,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         val parsed = runCatching { JSONObject(devicesJson) }.getOrNull() ?: return
         val localId = parsed.optString("device_id", "")
         val ownRelayCount = parsed.optInt("own_relay_count", 0)
+        val relayArr = parsed.optJSONArray("own_relays") ?: JSONArray()
+        val ownRelays = (0 until relayArr.length()).mapNotNull { i ->
+            relayArr.optJSONObject(i)?.let { OwnRelay(it.optString("url"), it.optString("host"), it.optBoolean("primary")) }
+        }
         val arr = parsed.optJSONArray("devices") ?: JSONArray()
         val list = ArrayList<DeviceItem>(arr.length())
         for (i in 0 until arr.length()) {
@@ -607,6 +779,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             st.copy(
                 localDeviceId = localId,
                 ownRelayCount = ownRelayCount,
+                ownRelays = ownRelays,
                 devices = list,
                 activeDevice = updatedActive,
             )
@@ -763,11 +936,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         id: Int,
         width: Int,
         height: Int,
+        dispWidth: Int,
+        dispHeight: Int,
         hotX: Int,
         hotY: Int,
         rgba: ByteArray,
     ) {
         if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return
+        val effectiveDispW = if (dispWidth > 0) dispWidth else width
+        val effectiveDispH = if (dispHeight > 0) dispHeight else height
         val glyph = runCatching {
             val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
@@ -775,6 +952,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                 bitmap = bmp.asImageBitmap(),
                 width = width,
                 height = height,
+                displayWidth = effectiveDispW,
+                displayHeight = effectiveDispH,
                 hotX = hotX.coerceIn(0, width - 1),
                 hotY = hotY.coerceIn(0, height - 1),
             )
@@ -872,8 +1051,15 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onCleared() {
         super.onCleared()
+        mainHandler.removeCallbacks(networkSettled)
+        networkCallback?.let { cb ->
+            val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         decoder.destroy()
         ioExecutor.shutdown()
+        lifecycleExecutor.shutdown()
     }
 
     private fun buildDeviceName(): String {
@@ -885,6 +1071,120 @@ class RcViewModel : ViewModel(), NativeCallback {
             model.isNotEmpty() -> model
             else -> "Android 手机"
         }
+    }
+
+    private fun collectNetworkEnvJson(context: Context, appVersion: String): String {
+        var transport = "none"
+        var hasVpn = false
+        var hasInternet = false
+        val localV4 = LinkedHashSet<String>()
+        val localV6 = LinkedHashSet<String>()
+
+        fun transportOf(caps: NetworkCapabilities): String = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+
+        fun collectAddrs(props: LinkProperties?) {
+            props?.linkAddresses?.forEach { la ->
+                val addr = la.address
+                when (addr) {
+                    is Inet4Address -> {
+                        if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            addr.hostAddress?.let { localV4.add(it) }
+                        }
+                    }
+                    is Inet6Address -> {
+                        if (!addr.isLoopbackAddress &&
+                            !addr.isLinkLocalAddress &&
+                            !addr.isSiteLocalAddress &&
+                            !addr.isMulticastAddress
+                        ) {
+                            val b0 = addr.address.firstOrNull()?.toInt()?.and(0xFF) ?: 0
+                            val isUla = (b0 and 0xFE) == 0xFC
+                            if (!isUla) {
+                                addr.hostAddress?.substringBefore('%')?.let { localV6.add(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetwork
+            val activeCaps = if (active != null) cm.getNetworkCapabilities(active) else null
+            if (activeCaps != null) {
+                hasInternet = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                hasVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                transport = transportOf(activeCaps)
+                collectAddrs(cm?.getLinkProperties(active))
+            }
+            @Suppress("DEPRECATION")
+            val all = runCatching { cm?.allNetworks }.getOrNull().orEmpty()
+            for (net in all) {
+                val caps = cm?.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    hasVpn = true
+                    continue
+                }
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    if (transport == "none" || transport == "other") {
+                        val t = transportOf(caps)
+                        if (t != "other") transport = t
+                    }
+                    collectAddrs(cm?.getLinkProperties(net))
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "collectNetworkEnvJson error: ${e.message}")
+        }
+
+        return JSONObject().apply {
+            put("transport", transport)
+            put("has_vpn", hasVpn)
+            put("has_internet", hasInternet)
+            put("local_v4", JSONArray(localV4.toList()))
+            put("local_v6", JSONArray(localV6.toList()))
+            put("device_model", buildDeviceName())
+            put("android_version", Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString())
+            put("app_version", appVersion)
+        }.toString()
+    }
+
+    private fun parseNetworkCheckReport(raw: String): NetworkCheckReport {
+        val obj = JSONObject(raw)
+        fun parseLevel(s: String): NetworkCheckLevel = when (s) {
+            "ok" -> NetworkCheckLevel.Ok
+            "info" -> NetworkCheckLevel.Info
+            "warn" -> NetworkCheckLevel.Warn
+            else -> NetworkCheckLevel.Error
+        }
+        val arr = obj.optJSONArray("checks") ?: JSONArray()
+        val checks = ArrayList<NetworkCheckItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            checks.add(
+                NetworkCheckItem(
+                    id = item.optString("id"),
+                    level = parseLevel(item.optString("level")),
+                    title = item.optString("title"),
+                    value = item.optString("value"),
+                    detail = item.optString("detail"),
+                ),
+            )
+        }
+        return NetworkCheckReport(
+            ok = obj.optBoolean("ok", false),
+            level = parseLevel(obj.optString("level")),
+            summary = obj.optString("summary", "检测完成"),
+            elapsedMs = obj.optLong("elapsed_ms", 0L),
+            checks = checks,
+            plainText = obj.optString("plain_text", ""),
+        )
     }
 
     private fun collectBroadcastAddresses(context: Context): List<String> {
@@ -916,6 +1216,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         private const val TAG = "RcViewModel"
         private const val SETTINGS_PREFS = "rc_settings"
         const val MAX_NAME_LEN = 32
+        private const val NETWORK_SETTLE_MS = 1000L
+        private const val SERVICE_STOP_DELAY_MS = 1000L
 
         // Hub live preview: about the size the TV frame shows it at, kept cheap on the
         // phone's WiFi and battery. Fullscreen switches back to the user's choice.

@@ -1286,8 +1286,7 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
         Status::Unreachable => (tr("无法连接", "Unable to connect").into(), AMBER_TEXT, false),
         Status::Refused(r) => (meet::refusal_text(r).into(), AMBER_TEXT, false),
     };
-    let prefix = if d.phone { tr("移动端 · ", "Mobile · ") } else { "" };
-    (format!("{prefix}{s}{via}"), color, busy)
+    (format!("{s}{via}"), color, busy)
 }
 
 fn tone_look(t: Tone) -> (char, Color32) {
@@ -1707,10 +1706,11 @@ impl App {
             for relay in &relays {
                 let row_rect = Rect::from_min_size(pos2(card.left(), ry), vec2(card.width(), 22.0));
                 let (color, state) = match relay.state.as_str() {
-                    "home" => (GREEN, tr("已连接", "Connected")),
-                    "temp" => (GREEN, tr("临时接管", "Fallback")),
+                    "home" => (GREEN, tr("首选 · 已连接", "Primary · Connected")),
+                    "on" => (GREEN, tr("已连接", "Connected")),
+                    "pdown" => (AMBER, tr("首选不可用", "Primary down")),
+                    "down" => (AMBER, tr("未连接", "Not connected")),
                     "fail" => (AMBER, tr("连接失败", "Unreachable")),
-                    "idle" => (GONE, tr("备用", "Standby")),
                     _ => (GONE, "…"),
                 };
                 let p = ui.painter();
@@ -3109,8 +3109,8 @@ impl App {
             ui,
             tr("自建中转", "Private Relays"),
             Some(tr(
-                "按顺序优先使用，直连受阻时自动接管",
-                "Tried in order; takes over automatically when direct P2P fails",
+                "直连受阻时走中转；未设首选时每次连接自动选最快的",
+                "Used when direct P2P fails; without a primary, each connection takes the fastest",
             )),
             |ui| {
                 if urls.is_empty() {
@@ -3137,12 +3137,19 @@ impl App {
         let relay_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Relays);
         let relay_resp = group_highlighted(ui, relay_hi, |ui| {
             for (i, r) in relays.iter().enumerate() {
-                let (state, color) = match r.state.as_str() {
-                    "home" => (tr("已连接（首选）", "Connected (Primary)"), GREEN),
-                    "temp" => (tr("临时接管（首选不可用）", "Fallback (Primary unavailable)"), GREEN),
-                    "fail" => (tr("连接失败", "Connection failed"), AMBER),
-                    "idle" => (tr("备用 · 首选不可用时接管", "Standby · takes over if primary fails"), GONE),
-                    _ => (tr("正在连接…", "Connecting…"), GONE),
+                let primary = matches!(r.state.as_str(), "home" | "pdown");
+                let via = host_of(&r.via);
+                let (state, color): (String, _) = match r.state.as_str() {
+                    "home" => (tr("首选 · 已连接", "Primary · Connected").into(), GREEN),
+                    "on" => (tr("已连接", "Connected").into(), GREEN),
+                    "pdown" if !r.via.is_empty() => (
+                        if is_en() { format!("Primary unavailable, using {via} for now") } else { format!("首选不可用，临时走 {via}") },
+                        AMBER,
+                    ),
+                    "pdown" => (tr("首选不可用", "Primary unavailable").into(), AMBER),
+                    "down" => (tr("未连接", "Not connected").into(), AMBER),
+                    "fail" => (tr("连接失败", "Connection failed").into(), AMBER),
+                    _ => (tr("正在连接…", "Connecting…").into(), GONE),
                 };
                 let desc_suffix = match probe_results.get(&r.url).copied() {
                     Some(ProbeState::Probing) | None => Some((tr(" · 测速中…", " · Testing…").to_string(), DIM)),
@@ -3160,44 +3167,45 @@ impl App {
                     }
                 };
                 let host = host_of(&r.url);
-                let (mut remove, mut pick) = (false, false);
+                let (mut remove, mut pick, mut unpick) = (false, false, false);
                 let line = Item {
                     title_font: FontId::monospace(13.0),
-                    desc: Some((state, if color == AMBER { AMBER_TEXT } else { DIM })),
+                    desc: Some((&state, if color == AMBER { AMBER_TEXT } else { DIM })),
                     desc_suffix,
                     ..Item::new(Lead::Dot(color), &host).first(i == 0)
                 };
                 line.show(ui, |ui| {
                     let rem_acc = if is_en() { format!("Remove {host}") } else { format!("移除 {host}") };
                     remove = icon_button(ui, ic::DEL, 32.0, 16.0, &rem_acc, true).clicked();
-                    if i != 0 {
+                    if primary {
+                        let acc = if is_en() { format!("Clear {host} as primary") } else { format!("取消首选 {host}") };
+                        unpick = Btn::new(tr("取消首选", "Clear Primary"))
+                            .look(Look::Ghost)
+                            .name(acc)
+                            .show(ui)
+                            .on_hover_text(tr("不设首选：每次连接自动选最快的中转", "No primary: each connection takes the fastest relay"))
+                            .clicked();
+                    } else {
                         let pick_acc = if is_en() { format!("Set {host} as primary") } else { format!("设为首选 {host}") };
                         pick = Btn::new(tr("设为首选", "Set as Primary"))
                             .look(Look::Ghost)
                             .name(pick_acc)
                             .show(ui)
-                            .on_hover_text(tr("将此中转服务器设为首选", "Use this relay first"))
+                            .on_hover_text(tr(
+                                "走中转时固定走它；它不可用时自动换到别的中转",
+                                "Relayed traffic goes through it; another relay takes over while it is down",
+                            ))
                             .clicked();
                     }
                 });
                 if pick {
                     self.b.act(&format!("relay-use\t{}", r.url));
-                    let msg = if is_en() {
-                        let note = if snap.codes.is_empty() || r.state == "temp" {
-                            ""
-                        } else {
-                            "; unused connection codes are now void"
-                        };
-                        format!("Set {host} as primary{note}")
-                    } else {
-                        let note = if snap.codes.is_empty() || r.state == "temp" {
-                            ""
-                        } else {
-                            "，未使用的连接码已失效"
-                        };
-                        format!("已将 {host} 设为首选{note}")
-                    };
+                    let msg = if is_en() { format!("Set {host} as primary") } else { format!("已将 {host} 设为首选") };
                     self.toast(Tone::Ok, msg);
+                }
+                if unpick {
+                    self.b.act("relay-no-primary");
+                    self.toast(Tone::Ok, tr("已取消首选：每次连接自动选最快的中转", "Primary cleared: each connection takes the fastest relay"));
                 }
                 if remove {
                     let msg = if is_en() { format!("Removed relay {host}") } else { format!("已移除中转 {host}") };
@@ -3387,5 +3395,32 @@ mod tests {
         assert_eq!(short_host("https://relay-a.example.com:7843/,https://203.0.113.7:7843/"), "relay-a");
         assert_eq!(short_host("https://203.0.113.7:7843/"), "203.0.113.7");
         assert_eq!(short_host("https://[2001:db8::7]:7843/"), "2001:db8::7");
+    }
+
+    #[test]
+    fn sub_line_matches_between_phone_and_desktop() {
+        let id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+        let make = |phone: bool, status: Status| Dev {
+            id,
+            listed: true,
+            auto: true,
+            met: "-".into(),
+            status,
+            on_lan: false,
+            name: "Device".into(),
+            ask: Ask::None,
+            phone,
+        };
+        for status in [
+            Status::Online { rtt_ms: 12.0, path: PathKind::Direct },
+            Status::Offline,
+            Status::Checking,
+            Status::Unreachable,
+        ] {
+            let desktop = sub_line(&make(false, status), None);
+            let phone = sub_line(&make(true, status), None);
+            assert_eq!(phone, desktop);
+            assert!(!phone.0.contains("移动端") && !phone.0.contains("Mobile"));
+        }
     }
 }
