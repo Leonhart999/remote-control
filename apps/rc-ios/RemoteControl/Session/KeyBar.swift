@@ -297,7 +297,12 @@ struct KeyBar: View {
             return
         }
         if let c = k.chord {
-            model.chord([c], k.scan)
+            if modifiers.latch.shortcutNeedsModifier(c) {
+                model.chord([c], k.scan)
+            } else {
+                // Ctrl is already down on the computer: a chord would lift it under the latch.
+                model.tapKey(k.scan)
+            }
             modifiers.releaseArmed()
         } else {
             tapKey(k.scan)

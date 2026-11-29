@@ -69,8 +69,14 @@ struct SessionView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .defersSystemGestures(on: .all)
-        .onAppear { modifiers.model = model }
-        .onDisappear { modifiers.releaseAll() }
+        .onAppear {
+            modifiers.model = model
+            model.onReleasedAll = { [weak m = modifiers] in m?.forget() }
+        }
+        .onDisappear {
+            modifiers.releaseAll()
+            model.onReleasedAll = {}
+        }
     }
 
     /// Bottom left: pan wheel while zoomed. Bottom right: scroll wheel. Both stay up while typing.

@@ -70,6 +70,8 @@ private struct PcKeyCap: View {
 
     @State private var pressed = false
     @State private var repeater: KeyRepeater?
+    /// Resets to false when the gesture ends or is cancelled; `onEnded` is skipped on cancel.
+    @GestureState private var touching = false
 
     var body: some View {
         Text(key.label(shifted: shifted))
@@ -83,6 +85,7 @@ private struct PcKeyCap: View {
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, state, _ in state = true }
                     .onChanged { _ in
                         guard !pressed else { return }
                         pressed = true
@@ -94,22 +97,24 @@ private struct PcKeyCap: View {
                             repeater = r
                         }
                     }
-                    .onEnded { _ in
-                        pressed = false
-                        repeater?.stop()
-                        repeater = nil
-                    }
+                    .onEnded { _ in release() }
             )
-            .onDisappear {
-                repeater?.stop()
-                repeater = nil
+            .onChange(of: touching) { down in
+                if !down { release() }
             }
+            .onDisappear { release() }
             .accessibilityElement()
             .accessibilityLabel(key.label(shifted: shifted))
             .accessibilityValue(key.modifier ? KeyCap.stateName(state) : "")
             .accessibilityHint(key.modifier ? KeyCap.modifierHint : "")
             .accessibilityAddTraits(state != .off ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { onPress() }
+    }
+
+    private func release() {
+        pressed = false
+        repeater?.stop()
+        repeater = nil
     }
 
     private var fill: Color {

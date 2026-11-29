@@ -81,6 +81,17 @@ final class ParityLogicTests: XCTestCase {
         XCTAssertFalse(latch.anyActive)
     }
 
+    func testShortcutKeepsHeldModifier() {
+        var latch = ModifierLatch()
+        XCTAssertTrue(latch.shortcutNeedsModifier(Scan.ctrl))
+        _ = latch.toggle(Scan.ctrl, nowMs: 0)
+        _ = latch.toggle(Scan.ctrl, nowMs: 100)
+        XCTAssertEqual(latch.state(Scan.ctrl), .locked)
+        XCTAssertFalse(latch.shortcutNeedsModifier(Scan.ctrl), "a locked Ctrl must not be pressed and lifted again")
+        XCTAssertTrue(latch.releaseArmed().isEmpty)
+        XCTAssertEqual(latch.state(Scan.ctrl), .locked)
+    }
+
     // MARK: QualityPrefs
 
     func testQualityAutoAsksNativeUpTo4K() {

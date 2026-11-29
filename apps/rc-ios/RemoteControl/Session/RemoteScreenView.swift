@@ -114,6 +114,10 @@ final class RemoteScreenView: UIView {
         cursorLayer.shadowOffset = .zero
         layer.addSublayer(cursorLayer)
 
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appWillLeave), name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(onHover(_:)))
         addGestureRecognizer(hover)
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(onScroll(_:)))
@@ -125,7 +129,16 @@ final class RemoteScreenView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    /// Going to the background: a held-back tap must not click later, nothing stays pressed.
+    @objc private func appWillLeave() {
+        cancelGesture()
+        trackpad.cancelPendingTap()
+        pendingTapTimer?.invalidate()
+        pendingTapTimer = nil
+    }
+
     deinit {
+        NotificationCenter.default.removeObserver(self)
         longPressTimer?.invalidate()
         pendingTapTimer?.invalidate()
         edgeTimer?.invalidate()
@@ -387,6 +400,9 @@ final class RemoteScreenView: UIView {
         guard !added.isEmpty else { return }
         if route == .none {
             beginGesture()
+            // Fingers that land together arrive in one call: the state machine must see them
+            // all, or a two-finger tap reads as a one-finger tap.
+            if active.count > 1 { update(changed: added) }
         } else {
             update(changed: added)
         }
@@ -708,6 +724,9 @@ final class RemoteScreenView: UIView {
 
     override var canBecomeFirstResponder: Bool { true }
 
+    /// Ctrl, Shift, Alt, Win on either side.
+    private static let modifierScans: Set<Int> = [0x1D, 0xE01D, 0x2A, 0x36, 0x38, 0xE038, 0xE05B, 0xE05C]
+
     private static func scan(_ p: UIPress) -> Int {
         guard let k = p.key else { return 0 }
         return Scan.forHIDUsage(k.keyCode.rawValue)
@@ -749,14 +768,18 @@ final class RemoteScreenView: UIView {
 
     private func keysUp(_ presses: Set<UIPress>, event: UIPressesEvent?, cancelled: Bool) {
         var unhandled = Set<UIPress>()
+        var keyUp = false
         for p in presses {
             let s = Self.scan(p)
             if s != 0 {
                 bridge.key(s, down: false)
+                if !Self.modifierScans.contains(s) { keyUp = true }
             } else {
                 unhandled.insert(p)
             }
         }
+        // A hardware key is "the next key" for armed key bar modifiers too.
+        if keyUp && !cancelled { releaseModifiersHandler() }
         if unhandled.isEmpty { return }
         if cancelled { super.pressesCancelled(unhandled, with: event) } else { super.pressesEnded(unhandled, with: event) }
     }
@@ -839,7 +862,11 @@ extension RemoteScreenView: DirectCallbacks {
 
     func onDragMoved(pos: CGPoint) { dragPos = pos }
 
-    func onDragEnded() { stopEdgeTimer() }
+    func onDragEnded() {
+        stopEdgeTimer()
+        // A drag interrupted by a second finger ends without the usual release.
+        releaseModifiersHandler()
+    }
 
     func onHoldBuzz() { mediumHaptic.impactOccurred() }
 

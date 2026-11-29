@@ -8,22 +8,35 @@ engine in `crates/rc-android` (LAN discovery, `rc/meet/1` handshake, QUIC sessio
 is SwiftUI + UIKit, video is decoded by VideoToolbox through `AVSampleBufferDisplayLayer`.
 To the host the app looks like the Android controller, so existing PCs need no update.
 
-## What works in this first version
+## What works (0.3.0, on the v0.5.5 engine)
 
 - Computer list: LAN computers show up by themselves; `rc1…` connection codes and `rcr1…`
   relay codes can be pasted; remember / agree / refuse / forget, retry.
-- Full-screen desktop with H.264 / HEVC hardware decode, monitor picker, connection info,
-  relay-only switch, fps / latency badge.
-- Touch input in trackpad and direct mode with the same gestures as Android (see
-  `RemoteControl/Session/RemoteScreenView.swift`), local pinch zoom, the bottom-right wheel.
-- Key bar with draft box (works with Chinese input methods), shortcut keys, one-shot
-  Ctrl / Alt / Shift / Win.
+- Hub after connecting: live desktop preview, cards for the PC's running windows with
+  thumbnails and app icons, a dock that floats one app's windows to the top, monitor switch.
+  Tap a card to bring the window to the front, tap it again for fullscreen.
+- Fullscreen desktop with H.264 / HEVC hardware decode, connection info, picture presets
+  (resolution / frame rate / bitrate cap), monitor picker, relay-only switch, fps / latency
+  badge, rotation lock.
+- Touch input with the Android v0.5.5 gesture state machines (`Logic/TouchGestureLogic.swift`):
+  laptop-style trackpad (double click, tap-and-drag, long press = right click, two-finger
+  scroll) and direct touch (tap, immediate drag, two-finger scroll). When the host reports a
+  virtual display, direct mode passes up to 10 fingers through as Windows touch, as on Android
+  (neither app has a control that starts one). Pinch zoom, the bottom-left pan wheel while
+  zoomed, the bottom-right scroll wheel.
+- Key bar with draft box (works with Chinese input methods), shortcut keys, the full PC
+  keyboard, sticky Ctrl / Alt / Shift / Win (double tap locks). The system keyboard only comes
+  up on request.
+- Settings: device name, primary self-hosted relay, read-only network check with a copyable
+  report.
+- In the background the host pauses the picture. iOS gives an app about 30 s before it is
+  suspended; coming back within 3 minutes resumes the session, after that it ends.
 - iPad extras: hardware keyboard keys go straight to the PC, the Magic Keyboard trackpad or a
   mouse drives the PC pointer (clicks, right click, two-finger scroll), Apple Pencil is sent as a
   pen with pressure.
 
-Not yet ported: the hub (live preview + window cards), virtual display, quality presets,
-audio, the full PC keyboard panel. iOS does not allow in-app updates.
+The Android app does not play the PC's sound either, so iOS has no audio yet. iOS does not
+allow in-app updates.
 
 ## LAN discovery on iOS
 

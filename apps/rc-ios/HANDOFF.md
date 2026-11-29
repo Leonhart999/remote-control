@@ -4,14 +4,14 @@
 
 ## 一句话现状
 
-iOS / iPadOS 控制端第一版的代码已经写完，CI 能编译、能跑单元测试，也能产出未签名的 IPA，**但还没在真机上跑过**。代码在 fork 的 `feat/ios` 分支，还没合进原仓库。
+0.3.0 在上游 v0.5.5 的引擎上，把 Android 端的功能都移植过来了：导播台（桌面预览、窗口卡片、Dock）、窗口聚焦、虚拟显示器状态（和 Android 一样只跟随电脑端，两端都没有开启它的按钮）、画质档位、完整电脑键盘、首选中转、网络检测，以及 v0.5.5 新的手势状态机。CI 能编译、跑 Rust 和 Swift 单元测试并产出未签名 IPA。**0.2.0 和 0.3.0 都还没在 iPad 上测过**（0.1.0 测过）。Android 本身不播放电脑的声音，所以 iOS 也没有声音。
 
 | 项目 | 位置 |
 |---|---|
-| 分支 | `feat/ios`（基于 upstream/main `94c68bd`），只推到了 `Leonhart999/remote-control` |
+| 分支 | `ios-v0.5.5`（`feat/ios` 合并上游 `ddb5538` 后继续开发），只推到了 `Leonhart999/remote-control` |
+| 上游 PR | PR #2（`feat/ios` → upstream main）仍开着；`ios-v0.5.5` 快进进 `feat/ios` 后 PR 会一起更新 |
 | 本地工作目录 | `D:\AI\github\remote-control-ios`（`D:\AI\github\remote-control` 的 git worktree） |
-| 最近一次通过的 CI | run 46158194847，提交 `d607dbf` |
-| IPA | 每次 CI 都会上传名为 `remote-control-ios-unsigned` 的 artifact；本地副本在 `D:\AI\scratch\rc-ios-ipa\remote-control.ipa` |
+| IPA | 每次 CI 都会上传名为 `remote-control-ios-unsigned` 的 artifact |
 
 > `D:\AI\github\remote-control` 主目录里有和 iOS 无关的 Android 二维码改动，还没提交，不要动。
 
@@ -23,16 +23,17 @@ apps/rc-ios/RcCore/include/       rc_core.h + module.modulemap（Swift 里 impor
 apps/rc-ios/project.yml           XcodeGen 工程描述（工程文件不进 git）
 apps/rc-ios/scripts/build-core.sh Rust 编出 build/RcCore.xcframework（真机和模拟器两个目标）
 apps/rc-ios/RemoteControl/
-  App/        入口；前后台切换时释放按键、恢复视频
-  Core/       RcBridge（C 回调先转主线程，视频帧不经主线程）、LanTargets
-  State/      AppModel：会话状态和偏好设置
-  Video/      VideoPipeline：Annex B → AVSampleBufferDisplayLayer
-  Session/    RemoteScreenView（全部输入处理）、SessionView、KeyBar（含滚轮）
-  Devices/    设备列表、添加连接码、设置
-  Logic/      纯逻辑，单元测试也编译这一层
+  App/        入口；三层界面（设备列表 / 导播台 / 全屏）；只在 .background 暂停画面
+  Core/       RcBridge（C 回调先转主线程，视频帧不经主线程）、LanTargets、NetworkMonitor（网络切换、检测用的本机信息）
+  State/      AppModel：会话、导播台、画质、前后台、方向锁
+  Video/      VideoPipeline：Annex B → AVSampleBufferDisplayLayer（导播台预览和全屏共用一个层，谁显示谁接过去）
+  Hub/        导播台：HubView、窗口卡片和 Dock、预览
+  Session/    RemoteScreenView（全部输入）、SessionView、工具栏、KeyBar、电脑键盘、粘滞修饰键、两个轮盘
+  Devices/    设备列表、添加连接码、设置（首选中转、网络检测）
+  Logic/      纯逻辑，单元测试也编译这一层：手势状态机、导播台布局、修饰键、键盘布局、画质、JSON 模型
 apps/rc-ios/RemoteControlTests/   单元测试，不需要宿主 App，也不需要 Rust 库
 vendor/netdev/                    补丁版 netdev（见 PATCHES.md）
-.github/workflows/ios.yml         iOS 的 CI
+.github/workflows/ios.yml         iOS 的 CI（先跑 cargo test -p rc-ios）
 ```
 
 **改接口时要同步改三处**：`crates/rc-ios/src/lib.rs`、`rc_core.h`、`RcBridge.swift`。Rust 和 C 之间的结构体是按字段顺序对上的（`#[repr(C)]`），编译器不会检查两边是否一致，三处的字段顺序必须完全相同。
@@ -51,21 +52,10 @@ open RemoteControl.xcodeproj                   # 在 Signing 里选你的 Team�
 
 ## 下一步该做什么
 
-按优先级排：
-
-1. **真机验证**（最重要，目前完全没测过）：
-   - 同一 Wi‑Fi 下，电脑能不能自动出现在列表里。首次启动必须允许「本地网络」权限。
-   - 用 `rc1…` 连接码能不能连上。电脑端会弹窗要求同意。
-   - 画面能不能出来：H.264 和 HEVC 都要试，切换显示器后看画面比例对不对。
-   - 触控板和直触两种模式的手势，iPad 外接键盘、触控板、Apple Pencil。
-   - 切到后台再回来，画面能不能恢复。目前的做法是清空解码器缓冲，再向电脑要一个关键帧。
-2. 根据真机测试结果修 bug。
-3. 整理成 PR 提给原仓库，PR 描述里要说明：
-   - libc 被锁到了 `=0.2.189`，整个工作区都受影响，包括 Windows 端和 Android 端（原来是 0.2.191）。
-   - 新增了 `vendor/netdev`。
-   - `crates/rc-android` 里有两个模块改成了 `pub`。
-   - 是否要把 iOS 加进 `release.yml` 和 `publish-release.mjs`，生成的 `latest.json` 要不要带上 iOS 版本。这需要和仓库作者商量。
-4. 补功能，可以照着 Android 的实现逐个移植：导播台和窗口卡片（`HubScreen.kt`，回调 `on_windows`、`on_app_icon`、`on_window_thumb` 现在是空实现）、虚拟显示器（`on_virtual_display`）、画质档位（目前固定为「自动」）、完整的电脑键盘面板、声音。
+1. **iPad 真机验证 0.3.0**：导播台（预览、窗口卡片、Dock、点两次进全屏）、新手势（双击、点按后拖动、长按右键、双指滚动）、电脑键盘和修饰键锁定、画质档位、首选中转、网络检测、切到后台 30 秒内和 3 分钟后回来、横竖屏锁定、虚拟显示器下的多指触控。
+2. 根据真机结果修 bug。
+3. 把 `ios-v0.5.5` 快进进 `feat/ios`，更新上游 PR #2；PR 描述里说明 libc 锁定、`vendor/netdev`、`rc-android` 里 `engine`/`session`/`doctor` 三个模块改成 `pub`。
+4. 声音：Android 端也没有（`session.rs` 发 `AudioCfg::default()` 并丢掉音频包）。要做的话得先在共享引擎里加音频回调，再用 AudioToolbox 解 Opus。
 
 ## 需要知道的坑
 
@@ -76,4 +66,6 @@ open RemoteControl.xcodeproj                   # 在 Signing 里选你的 Team�
 - **Windows 上的换行符**：这台机器上写出的文件可能是 CRLF，而仓库要求 LF。提交前用 `git show :文件 | grep -c $'\r'` 检查一下。
 - **Swift 类型检查超时**：一长串数组 `+` 拼接会让编译器超时，要拆成多行。
 - iOS 不允许 App 内自更新，所以 Android 的 `AppUpdater` 没有移植。
+- **后台**：iOS 没有前台服务，进后台约 30 秒后会被挂起。引擎的 3 分钟计时在挂起期间可能不走，所以 `AppModel.didBecomeActive` 自己按实际时间判断，超过 3 分钟就断开。
+- **共享引擎的文案写的是“手机”**：iPad 上由 `AppModel.forThisDevice` 换成“设备”；检测报告标题由 `rc_diagnose_network` 改成 iOS / iPadOS。
 - 提交和 PR 都只署用户本人，不要加 Claude 共同作者行。

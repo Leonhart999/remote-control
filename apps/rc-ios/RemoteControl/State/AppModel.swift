@@ -170,10 +170,10 @@ final class AppModel: ObservableObject {
     /// suspended. Within 3 minutes the engine redials on return; after that the session ends.
     func didEnterBackground() {
         let live = inSession
-        io.async {
-            if live { self.bridge.releaseAll() }
-            self.bridge.onBackground()
-        }
+        // Release everything before the background notice, in input order.
+        if live { bridge.releaseAll() }
+        onReleasedAll()
+        io.async { self.bridge.onBackground() }
         guard live else { return }
         backgroundSince = Date()
         if backgroundTask == .invalid {
@@ -385,9 +385,10 @@ final class AppModel: ObservableObject {
     func returnToHub() {
         guard layer == .fullscreen else { return }
         let restore = activeWindow != nil || virtualDisplay.active
-        io.async {
-            self.bridge.releaseAll()
-            if restore { self.bridge.focusWindow(0, viewWidth: 0, viewHeight: 0) }
+        bridge.releaseAll()
+        onReleasedAll()
+        if restore {
+            io.async { self.bridge.focusWindow(0, viewWidth: 0, viewHeight: 0) }
         }
         layer = .hub
         activeWindow = nil
@@ -500,37 +501,42 @@ final class AppModel: ObservableObject {
         scene?.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 
-    // MARK: - Input helpers (cheap, called from touch handling on the main thread)
+    // MARK: - Input helpers
+    //
+    // Input goes to the engine right here on the main queue (each call only queues a message),
+    // the same as the screen view's mouse and touch input. Keys and clicks therefore reach the
+    // computer in the order they were made: a modifier release cannot land after the next click.
 
     func tapKey(_ scan: Int) {
-        io.async {
-            self.bridge.key(scan, down: true)
-            self.bridge.key(scan, down: false)
-        }
+        bridge.key(scan, down: true)
+        bridge.key(scan, down: false)
     }
 
     func sendKey(_ scan: Int, down: Bool) {
-        io.async { self.bridge.key(scan, down: down) }
+        bridge.key(scan, down: down)
     }
 
     /// Presses `mods`, taps `scan`, then releases the mods in reverse order.
     func chord(_ mods: [Int], _ scan: Int) {
-        io.async {
-            for m in mods { self.bridge.key(m, down: true) }
-            self.bridge.key(scan, down: true)
-            self.bridge.key(scan, down: false)
-            for m in mods.reversed() { self.bridge.key(m, down: false) }
-        }
+        for m in mods { bridge.key(m, down: true) }
+        bridge.key(scan, down: true)
+        bridge.key(scan, down: false)
+        for m in mods.reversed() { bridge.key(m, down: false) }
     }
 
     func sendText(_ s: String) {
         guard !s.isEmpty else { return }
-        io.async { self.bridge.text(s) }
+        bridge.text(s)
     }
 
     func releaseAllInput() {
-        io.async { self.bridge.releaseAll() }
+        bridge.releaseAll()
+        onReleasedAll()
     }
+
+    /// Main queue: everything was released on the computer (background, leaving fullscreen);
+    /// the key bar forgets its held modifiers so it shows what the computer has.
+    var onReleasedAll: () -> Void = {}
 
     func showToast(_ message: String) {
         guard !message.isEmpty else { return }

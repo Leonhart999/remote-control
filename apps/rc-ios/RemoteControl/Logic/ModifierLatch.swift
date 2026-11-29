@@ -34,6 +34,10 @@ struct ModifierLatch {
         states.filter { $0.value != .off }.map(\.key).sorted()
     }
 
+    /// A shortcut such as 复制 (Ctrl+C) presses its own modifier only when that modifier is not
+    /// already held; otherwise the shortcut's release would lift a held Ctrl under the latch.
+    func shortcutNeedsModifier(_ scan: Int) -> Bool { state(scan) == .off }
+
     mutating func toggle(_ scan: Int, nowMs: Int64) -> [KeyEvent] {
         let prev = state(scan)
         let prevTap = lastTapMs[scan] ?? 0

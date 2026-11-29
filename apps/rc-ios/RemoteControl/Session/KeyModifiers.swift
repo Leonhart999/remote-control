@@ -27,6 +27,12 @@ final class KeyModifiers: ObservableObject {
         send(latch.releaseAll())
     }
 
+    /// The computer already released everything (`rc_release_all`): just clear the state.
+    func forget() {
+        guard latch.anyActive else { return }
+        latch = ModifierLatch()
+    }
+
     private func send(_ events: [ModifierLatch.KeyEvent]) {
         for e in events { model?.sendKey(e.scan, down: e.down) }
     }
