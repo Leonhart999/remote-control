@@ -52,12 +52,12 @@ struct PanWheel: View {
         }
         .onDisappear { driver.stop() }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("移动画面")
-        .accessibilityHint("放大后拖动摇杆平移画面")
-        .accessibilityAction(named: "向上移动") { nudge(0, -1) }
-        .accessibilityAction(named: "向下移动") { nudge(0, 1) }
-        .accessibilityAction(named: "向左移动") { nudge(-1, 0) }
-        .accessibilityAction(named: "向右移动") { nudge(1, 0) }
+        .accessibilityLabel("移动轮盘")
+        .accessibilityHint("拖动平移放大后的画面；使用旁白时可在操作菜单中选择方向")
+        .accessibilityAction(named: "视野上移") { nudge(0, -1) }
+        .accessibilityAction(named: "视野下移") { nudge(0, 1) }
+        .accessibilityAction(named: "视野左移") { nudge(-1, 0) }
+        .accessibilityAction(named: "视野右移") { nudge(1, 0) }
     }
 
     private func release() {

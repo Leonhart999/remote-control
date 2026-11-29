@@ -90,6 +90,7 @@ struct SessionToolbar: View {
             iconLabel("返回导播台", systemImage: "chevron.left")
         }
         .buttonStyle(.plain)
+        .accessibilityHint("保持连接，回到桌面预览和窗口列表")
     }
 
     private var touchModeButton: some View {
@@ -117,6 +118,7 @@ struct SessionToolbar: View {
             iconLabel("恢复原大小", systemImage: "arrow.down.right.and.arrow.up.left")
         }
         .buttonStyle(.plain)
+        .accessibilityHint("把放大的画面还原为 1 倍")
     }
 
     private var keyboardButton: some View {
@@ -125,14 +127,16 @@ struct SessionToolbar: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(keyBarOpen ? .isSelected : [])
+        .accessibilityHint(keyBarOpen ? "收起键盘栏" : "打开快捷键、文字输入和电脑键盘")
     }
 
     private var moreMenu: some View {
         Menu {
             Section {
                 Text(headerTitle)
-                if let w = model.activeWindow, !w.title.isEmpty {
-                    Text(w.title)
+                if let w = model.activeWindow {
+                    let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
+                    if !sub.isEmpty { Text(sub) }
                 }
                 Text(infoLine)
             }
@@ -148,11 +152,12 @@ struct SessionToolbar: View {
                             model.selectMonitor(monitor.index)
                         } label: {
                             if monitor.index == model.currentMonitor {
-                                Label("\(monitor.title) · \(monitor.shortRes)", systemImage: "checkmark")
+                                Label(monitorName(monitor), systemImage: "checkmark")
                             } else {
-                                Text("\(monitor.title) · \(monitor.shortRes)")
+                                Text(monitorName(monitor))
                             }
                         }
+                        .accessibilityAddTraits(monitor.index == model.currentMonitor ? .isSelected : [])
                     }
                 }
             }
@@ -171,6 +176,7 @@ struct SessionToolbar: View {
         } label: {
             iconLabel("更多选项", systemImage: "ellipsis")
         }
+        .accessibilityHint("连接信息、画质、显示器、只走中转和断开连接")
     }
 
     /// An icon-only label in a 44 pt circle that keeps its text for VoiceOver.
@@ -244,6 +250,10 @@ struct SessionToolbar: View {
     /// The relay switch only matters when a self-hosted relay exists.
     private var showRouteOption: Bool {
         model.ownRelayCount > 0 || model.activeDevice?.hasSelfHostedRelay == true
+    }
+
+    private func monitorName(_ m: MonitorInfo) -> String {
+        m.shortRes.isEmpty ? m.title : "\(m.title) · \(m.shortRes)"
     }
 
     private func qualityPicker(_ title: String, options: [QualityPrefs.Option], value: Binding<Int>) -> some View {

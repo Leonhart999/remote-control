@@ -69,7 +69,7 @@ struct ScrollWheel: View {
         .onDisappear { repeater.stop() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("滚轮")
-        .accessibilityHint("按住方向键滚动；使用读屏时上下轻扫，或在操作菜单中选择方向")
+        .accessibilityHint("按住方向键滚动；使用旁白时上下轻扫，或在操作菜单中选择方向")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: stepOnce(120, horizontal: false)   // swipe up = scroll up

@@ -45,7 +45,7 @@ struct WindowCard: View {
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel(accessibilityName)
         .accessibilityValue(window.minimized ? "已最小化" : "")
-        .accessibilityHint(selected ? "再点一次全屏进入" : "切到前台并在上方预览")
+        .accessibilityHint(selected ? "再轻点一次全屏进入" : "切到前台，在桌面预览里查看")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -160,7 +160,7 @@ struct HubDock: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            tile(label: "全部", selected: pinned == nil, action: onSelectAll) {
+            tile(label: "全部窗口", selected: pinned == nil, action: onSelectAll) {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .fill(LinearGradient(colors: [Color(white: 0.27), Color(white: 0.17)], startPoint: .top, endPoint: .bottom))
                     .frame(width: tileSize, height: tileSize)
@@ -182,6 +182,7 @@ struct HubDock: View {
                             AppIconTile(appKey: app.appKey, icon: icons[app.appKey], size: tileSize, radius: radius)
                         }
                         .accessibilityValue(app.count > 1 ? "\(app.count) 个窗口" : "")
+                        .accessibilityHint(pinned == app.appKey ? "再轻点一次恢复原来的顺序" : "把这个应用的窗口排到最前")
                     }
                 }
             }

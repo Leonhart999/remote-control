@@ -79,6 +79,7 @@ private struct PcKeyCap: View {
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(alignment: .bottom) { KeyCap.lockMark(state) }
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -106,7 +107,8 @@ private struct PcKeyCap: View {
             .accessibilityElement()
             .accessibilityLabel(key.label(shifted: shifted))
             .accessibilityValue(key.modifier ? KeyCap.stateName(state) : "")
-            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(key.modifier ? KeyCap.modifierHint : "")
+            .accessibilityAddTraits(state != .off ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { onPress() }
     }
 

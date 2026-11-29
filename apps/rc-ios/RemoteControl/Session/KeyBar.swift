@@ -37,9 +37,9 @@ struct KeyBar: View {
         Key(label: "Tab", scan: Scan.tab, symbol: "arrow.right.to.line", spoken: "Tab 键"),
     ]
     private static let modifierKeys: [Key] = [
-        Key(label: "Ctrl", scan: Scan.ctrl, mod: true),
-        Key(label: "Alt", scan: Scan.alt, mod: true),
-        Key(label: "Shift", scan: Scan.shift, mod: true, symbol: "shift", spoken: "Shift"),
+        Key(label: "Ctrl", scan: Scan.ctrl, mod: true, spoken: "Ctrl 键"),
+        Key(label: "Alt", scan: Scan.alt, mod: true, spoken: "Alt 键"),
+        Key(label: "Shift", scan: Scan.shift, mod: true, symbol: "shift", spoken: "Shift 键"),
         Key(label: "Win", scan: Scan.win, mod: true, spoken: "Win 键"),
     ]
     private static let arrowKeys: [Key] = [
@@ -107,11 +107,13 @@ struct KeyBar: View {
     }
 
     private var draftField: some View {
-        TextField("输入文字，回车发送", text: $draft)
+        TextField("输入文字发送到电脑", text: $draft)
             .textFieldStyle(.plain)
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
             .focused($focused)
+            .accessibilityLabel("文字输入框")
+            .accessibilityHint("输入后点发送；按住修饰键时输入的字符直接作为组合键发出")
             .submitLabel(.send)
             .onSubmit { submitFromKeyboard() }
             .onChange(of: draft) { text in
@@ -143,9 +145,10 @@ struct KeyBar: View {
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: Theme.Radius.inner))
             .disabled(draft.isEmpty)
+            .accessibilityHint("只发文字，不按回车")
 
             Button(action: sendWithEnter) {
-                Label("发送并回车", systemImage: "return")
+                Label(draft.isEmpty ? "发送回车" : "发送并回车", systemImage: "return")
                     .labelStyle(.iconOnly)
                     .font(Font.body.bold())
                     .frame(width: Theme.Size.hit, height: Theme.Size.hit)
@@ -156,26 +159,22 @@ struct KeyBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint("草稿为空时直接发送回车键")
+            .accessibilityHint(draft.isEmpty ? "直接向电脑发送回车键" : "发送输入框里的文字，再按回车")
         }
     }
 
     private var toggleButtons: some View {
         HStack(spacing: Theme.Spacing.s) {
             toggleButton(
-                "手机键盘",
+                "系统键盘",
                 systemImage: focused ? "keyboard.chevron.compact.down" : "keyboard",
                 on: focused && !pcKeyboardOpen,
+                hint: focused ? "收起系统键盘" : "弹出系统键盘打字",
                 action: togglePhoneKeyboard
             )
-            toggleButton(
-                "电脑键盘",
-                systemImage: pcKeyboardOpen ? "chevron.up" : "chevron.down",
-                on: pcKeyboardOpen,
-                action: togglePcKeyboard
-            )
+            pcKeyboardButton
             Button(action: close) {
-                Label("收起键盘", systemImage: "xmark")
+                Label("关闭键盘栏", systemImage: "xmark")
                     .labelStyle(.iconOnly)
                     .font(Font.body.bold())
                     .frame(width: Theme.Size.hit, height: Theme.Size.hit)
@@ -183,10 +182,46 @@ struct KeyBar: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint("收起整个键盘栏，松开按住的修饰键")
         }
     }
 
-    private func toggleButton(_ title: String, systemImage: String, on: Bool, action: @escaping () -> Void) -> some View {
+    /// Named, not just an arrow, so the full keyboard is easy to find; the name drops in narrow windows.
+    private var pcKeyboardButton: some View {
+        Button(action: togglePcKeyboard) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    Text("电脑键盘")
+                    Image(systemName: pcKeyboardOpen ? "chevron.up" : "chevron.down")
+                }
+                .padding(.horizontal, Theme.Spacing.m)
+                Text("PC")
+                    .padding(.horizontal, Theme.Spacing.s)
+            }
+            .font(Font.subheadline.weight(.semibold))
+            .foregroundStyle(pcKeyboardOpen ? Color.accentColor : Color.primary)
+            .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+            .background(
+                pcKeyboardOpen ? Color.accentColor.opacity(0.25) : Theme.Colors.onGlassFill,
+                in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityLabel("电脑键盘")
+        .accessibilityValue(pcKeyboardOpen ? "已展开" : "已收起")
+        .accessibilityHint(pcKeyboardOpen ? "收起电脑键盘，回到输入框" : "展开完整电脑键盘，含字母、F 键和修饰键")
+        .accessibilityAddTraits(pcKeyboardOpen ? .isSelected : [])
+    }
+
+    private func toggleButton(
+        _ title: String,
+        systemImage: String,
+        on: Bool,
+        hint: String,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
                 .labelStyle(.iconOnly)
@@ -200,6 +235,8 @@ struct KeyBar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityValue(on ? "已弹出" : "已收起")
+        .accessibilityHint(hint)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 

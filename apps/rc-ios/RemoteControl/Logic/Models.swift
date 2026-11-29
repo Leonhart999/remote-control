@@ -209,10 +209,10 @@ struct QualityPrefs: Equatable {
     ]
     static let fpsOptions: [Option] = [
         Option(value: 0, label: "自动"),
-        Option(value: 30, label: "30"),
-        Option(value: 60, label: "60"),
-        Option(value: 120, label: "120"),
-        Option(value: 144, label: "144"),
+        Option(value: 30, label: "30 fps"),
+        Option(value: 60, label: "60 fps"),
+        Option(value: 120, label: "120 fps"),
+        Option(value: 144, label: "144 fps"),
     ]
     static let mbpsOptions: [Option] = [
         Option(value: 0, label: "自动"),

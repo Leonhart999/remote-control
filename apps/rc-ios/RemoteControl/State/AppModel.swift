@@ -212,7 +212,7 @@ final class AppModel: ObservableObject {
         virtualDisplay = VirtualDisplayState()
         touchMode = physicalTouchMode
         phase = .disconnected
-        sessionMessage = "在后台超过 3 分钟，已断开连接"
+        sessionMessage = "切到后台超过 3 分钟，已自动断开连接"
         hasFirstFrame = false
     }
 
@@ -239,7 +239,8 @@ final class AppModel: ObservableObject {
             let res = self.bridge.pasteCode(text)
             DispatchQueue.main.async {
                 self.pasteBusy = false
-                self.pasteFeedback = Feedback(ok: res?.ok ?? false, message: res?.message ?? "解析失败")
+                let text = res?.message ?? "连接码解析失败，请检查后重试"
+                self.pasteFeedback = Feedback(ok: res?.ok ?? false, message: Self.forThisDevice(text))
             }
         }
     }
@@ -283,7 +284,7 @@ final class AppModel: ObservableObject {
                 if let report {
                     self.networkCheck = .done(report)
                 } else {
-                    self.networkCheck = .failed("检测结果无法解析")
+                    self.networkCheck = .failed("检测结果解析失败，请重试")
                 }
             }
         }
@@ -292,7 +293,6 @@ final class AppModel: ObservableObject {
     func copyNetworkReport() {
         guard case .done(let report) = networkCheck, !report.plainText.isEmpty else { return }
         UIPasteboard.general.string = report.plainText
-        showToast("已复制检测报告")
     }
 
     static var appVersion: String {
@@ -534,7 +534,7 @@ final class AppModel: ObservableObject {
 
     func showToast(_ message: String) {
         guard !message.isEmpty else { return }
-        toast = message
+        toast = Self.forThisDevice(message)
         toastWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.toast = nil }
         toastWork = work
@@ -566,7 +566,7 @@ final class AppModel: ObservableObject {
         default: p = .idle
         }
         phase = p
-        sessionMessage = message
+        sessionMessage = Self.forThisDevice(message)
         if p == .connected {
             syncHostQuality()
         }
@@ -620,7 +620,13 @@ final class AppModel: ObservableObject {
 
     func onHint(code: Int, message: String) {
         hintCode = code
-        hintMessage = message
+        hintMessage = Self.forThisDevice(message)
+    }
+
+    /// The shared engine says 手机 (it was written for Android phones); on an iPad say 设备.
+    static func forThisDevice(_ text: String) -> String {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return text }
+        return text.replacingOccurrences(of: "这台手机", with: "这台设备").replacingOccurrences(of: "手机", with: "设备")
     }
 
     func onCursorShape(id: Int, glyph: CursorGlyph) {

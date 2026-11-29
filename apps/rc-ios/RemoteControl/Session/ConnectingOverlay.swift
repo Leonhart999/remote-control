@@ -124,7 +124,7 @@ struct ConnectingOverlay: View {
 
     private var title: String {
         switch model.phase {
-        case .waitingConsent: return "等待电脑端同意…"
+        case .waitingConsent: return "等待电脑允许…"
         case .connected: return "正在接收画面…"
         case .paused: return "画面已暂停"
         case .disconnected: return "连接已断开"

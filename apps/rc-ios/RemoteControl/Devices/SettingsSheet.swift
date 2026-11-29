@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Device name, connection preferences, primary relay, network check and app info.
 struct SettingsSheet: View {
@@ -24,16 +25,20 @@ struct SettingsSheet: View {
                             .multilineTextAlignment(.trailing)
                             .onSubmit(save)
                             .submitLabel(.done)
+                            .accessibilityLabel("设备名称")
+                            .accessibilityHint("留空时使用 \(model.modelName)")
                     } label: {
                         Label("设备名称", systemImage: "ipad.and.iphone")
                     }
                 } footer: {
-                    Text(saved ? "✓ 已保存" : "电脑上看到的这台设备的名称，留空则使用设备型号")
+                    Text(saved ? "已保存设备名称" : "电脑上看到的这台设备的名称，留空则使用设备型号")
                 }
 
-                Section("连接") {
-                    Toggle(isOn: relayOnlyBinding) {
-                        Label("只走中转", systemImage: "arrow.triangle.branch")
+                Section {
+                    if model.ownRelayCount > 0 {
+                        Toggle(isOn: relayOnlyBinding) {
+                            Label("只走中转", systemImage: "arrow.triangle.branch")
+                        }
                     }
                     Picker(selection: touchModeBinding) {
                         Text("触控板").tag(TouchMode.trackpad)
@@ -41,6 +46,10 @@ struct SettingsSheet: View {
                     } label: {
                         Label("默认触控模式", systemImage: "hand.point.up.left")
                     }
+                } header: {
+                    Text("连接")
+                } footer: {
+                    Text(connectionFooter)
                 }
 
                 if !model.ownRelays.isEmpty {
@@ -77,6 +86,11 @@ struct SettingsSheet: View {
         }
     }
 
+    private var connectionFooter: String {
+        let touch = "触控板：像笔记本触控板一样移动光标；直触：点哪按哪。"
+        return model.ownRelayCount > 0 ? "只走中转：跳过直连，只经自建中转连接。" + touch : touch
+    }
+
     /// One row per self-hosted relay plus 不设首选; the checked row is the current choice.
     private var primaryRelaySection: some View {
         let none = !model.ownRelays.contains { $0.primary }
@@ -92,7 +106,7 @@ struct SettingsSheet: View {
         } header: {
             Text("首选中转")
         } footer: {
-            Text(none ? "每次连接自动选最快的自建中转，变慢时中途换" : "走中转时固定走首选；它不可用时自动换到别的中转，恢复后再换回")
+            Text(none ? "走中转时自动选最快的自建中转，线路变慢时中途切换" : "走中转时固定走首选；它不可用时自动换到别的中转，恢复稳定后再换回。和「只走中转」一起用可锁定这台中转测试")
         }
     }
 
@@ -136,6 +150,7 @@ struct SettingsSheet: View {
 /// Read-only network check (IPv6, NAT, relays), with a copyable report.
 struct NetworkCheckSection: View {
     @ObservedObject var model: AppModel
+    @State private var copied = false
 
     var body: some View {
         Section {
@@ -173,12 +188,14 @@ struct NetworkCheckSection: View {
                 .buttonStyle(.bordered)
         case .running:
             ProgressView()
+                .accessibilityHidden(true)
         case .done:
             HStack(spacing: Theme.Spacing.s) {
-                Button("复制报告", action: model.copyNetworkReport)
+                Button(copied ? "已复制" : "复制报告", action: copyReport)
                     .buttonStyle(.bordered)
                 Button("重测", action: model.runNetworkCheck)
                     .buttonStyle(.bordered)
+                    .accessibilityLabel("重新检测")
             }
         case .failed:
             Button("重试", action: model.runNetworkCheck)
@@ -189,12 +206,20 @@ struct NetworkCheckSection: View {
     private var statusLine: String {
         switch model.networkCheck {
         case .idle: return "检测当前网络、IPv6、NAT 与中转连通性"
-        case .running: return "正在检测，约 3~5 秒…"
+        case .running: return "正在检测，约 3–5 秒…"
         case .done(let report):
             let sec = String(format: "%.1f", Double(report.elapsedMs) / 1000)
-            return "\(report.summary) · \(sec)s"
+            return "\(report.summary) · \(sec) 秒"
         case .failed(let message): return "检测失败：\(message)"
         }
+    }
+
+    /// The app toast lives on the session screen, so the copy confirms here instead.
+    private func copyReport() {
+        model.copyNetworkReport()
+        copied = true
+        UIAccessibility.post(notification: .announcement, argument: "已复制检测报告")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
     }
 
     private var statusColor: Color {

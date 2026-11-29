@@ -155,6 +155,7 @@ struct HubTopBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint("断开连接，回到电脑列表")
 
             HStack(spacing: 6) {
                 if model.phase == .connected {
@@ -163,7 +164,7 @@ struct HubTopBar: View {
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                 }
-                Text(model.activeDevice?.displayName ?? "Windows")
+                Text(model.activeDevice?.displayName ?? "电脑")
                     .font(.headline)
                     .lineLimit(1)
                 let status = HubTopBar.status(model)
@@ -191,6 +192,7 @@ struct HubTopBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint("转到另一方向并锁定，断开后恢复自动旋转")
         }
         .padding(.horizontal, compact ? 8 : 10)
         .frame(minHeight: compact ? 42 : 48)
@@ -254,9 +256,10 @@ struct HubDesktopTile: View {
                 .contentShape(Rectangle())
                 .onTapGesture { if isLive { model.enterFullscreen() } }
                 .accessibilityElement()
-                .accessibilityLabel("电脑桌面")
-                .accessibilityHint(isLive ? "进入全屏控制整个桌面" : "")
+                .accessibilityLabel("电脑桌面预览")
+                .accessibilityHint("进入全屏控制整个桌面")
                 .accessibilityAddTraits(.isButton)
+                .accessibilityHidden(!isLive)
                 .accessibilityAction { if isLive { model.enterFullscreen() } }
             if showOverlay {
                 overlay
@@ -278,6 +281,8 @@ struct HubDesktopTile: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                // Same action as the preview itself, which VoiceOver already offers.
+                .accessibilityHidden(true)
             }
         }
         .animation(Theme.Motion.fade, value: showOverlay)
@@ -315,13 +320,13 @@ struct HubDesktopTile: View {
                             .foregroundStyle(.white.opacity(0.7))
                     }
                 case .paused:
-                    Text(model.sessionMessage)
+                    Text(model.sessionMessage.isEmpty ? "等待直连恢复…" : model.sessionMessage)
                         .font(.footnote)
                         .foregroundStyle(.orange)
                 case .disconnected, .error:
                     Text(model.sessionMessage.isEmpty ? "连接已断开" : model.sessionMessage)
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(model.phase == .error ? Color.red : Color.white.opacity(0.9))
                     Button(action: model.reconnect) {
                         Label("重新连接", systemImage: "arrow.clockwise")
                     }
