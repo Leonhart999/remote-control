@@ -92,6 +92,15 @@ final class ParityLogicTests: XCTestCase {
         XCTAssertEqual(latch.state(Scan.ctrl), .locked)
     }
 
+    func testOnlyNewlyTypedCharactersBecomeKeys() {
+        // "a" sat in the draft, Ctrl was armed, then "x" was typed: only Ctrl+X goes out.
+        XCTAssertEqual(ModifierLatch.appended(old: "a", new: "ax"), "x")
+        XCTAssertEqual(ModifierLatch.appended(old: "", new: "c"), "c")
+        XCTAssertNil(ModifierLatch.appended(old: "ab", new: "a"), "a deletion sends nothing")
+        XCTAssertNil(ModifierLatch.appended(old: "ab", new: "xab"), "an edit before the end sends nothing")
+        XCTAssertNil(ModifierLatch.appended(old: "ab", new: "ab"))
+    }
+
     // MARK: QualityPrefs
 
     func testQualityAutoAsksNativeUpTo4K() {

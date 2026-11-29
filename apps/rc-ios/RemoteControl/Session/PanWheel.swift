@@ -10,6 +10,8 @@ struct PanWheel: View {
 
     @State private var knob = CGSize.zero
     @State private var driver = PanDriver()
+    /// Resets when the drag ends or the system cancels it.
+    @GestureState private var dragging = false
     @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
 
     /// Knob diameter as a fraction of the wheel.
@@ -37,6 +39,7 @@ struct PanWheel: View {
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($dragging) { _, state, _ in state = true }
                     .onChanged { v in
                         let dx = v.location.x - size / 2
                         let dy = v.location.y - size / 2
@@ -47,8 +50,13 @@ struct PanWheel: View {
                         let ny = travel > 0 ? knob.height / travel : 0
                         driver.update(nx: nx, ny: ny, step: onPan)
                     }
-                    .onEnded { _ in release() }
+                    .onEnded { _ in
+                        if knob != .zero { release() }
+                    }
             )
+        }
+        .onChange(of: dragging) { active in
+            if !active && knob != .zero { release() }
         }
         .onDisappear { driver.stop() }
         .accessibilityElement(children: .ignore)

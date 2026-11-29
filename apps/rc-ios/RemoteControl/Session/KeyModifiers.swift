@@ -6,12 +6,15 @@ import SwiftUI
 final class KeyModifiers: ObservableObject {
     @Published private(set) var latch = ModifierLatch()
     weak var model: AppModel?
+    /// Runs before a modifier goes down or up: sends a held-back trackpad tap first.
+    var beforeChange: () -> Void = {}
 
     func state(_ scan: Int) -> ModifierState { latch.state(scan) }
     var anyActive: Bool { latch.anyActive }
     var shiftActive: Bool { latch.shiftActive }
 
     func toggle(_ scan: Int) {
+        beforeChange()
         let events = latch.toggle(scan, nowMs: Int64(CACurrentMediaTime() * 1000))
         send(events)
     }

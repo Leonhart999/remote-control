@@ -405,6 +405,7 @@ final class AppModel: ObservableObject {
         let vh = Int(viewportPixels.height)
         io.async { self.bridge.focusWindow(window.hwnd, viewWidth: vw, viewHeight: vh) }
         if monitors.indices.contains(window.monitor) {
+            if window.monitor != currentMonitor { awaitNewPicture() }
             currentMonitor = window.monitor
         }
         activeWindow = window
@@ -416,6 +417,7 @@ final class AppModel: ObservableObject {
     }
 
     func selectMonitor(_ index: Int) {
+        if index != currentMonitor { awaitNewPicture() }
         currentMonitor = index
         activeWindow = nil
         io.async { self.bridge.selectMonitor(index) }
@@ -538,6 +540,17 @@ final class AppModel: ObservableObject {
     /// the key bar forgets its held modifiers so it shows what the computer has.
     var onReleasedAll: () -> Void = {}
 
+    /// Main queue: the stream is switching to another monitor; gestures in progress end.
+    var onPictureChange: () -> Void = {}
+
+    /// Until the new monitor's first frame shows, the old picture is not what input lands on:
+    /// clear it and wait (the connecting overlay covers the screen meanwhile).
+    private func awaitNewPicture() {
+        onPictureChange()
+        bridge.video.reset()
+        hasFirstFrame = false
+    }
+
     func showToast(_ message: String) {
         guard !message.isEmpty else { return }
         toast = Self.forThisDevice(message)
@@ -570,6 +583,10 @@ final class AppModel: ObservableObject {
         case "disconnected": p = .disconnected
         case "error": p = .error
         default: p = .idle
+        }
+        if p != .connected && phase == .connected {
+            // The host lets go of every held key when the connection drops; a redial starts clean.
+            onReleasedAll()
         }
         phase = p
         sessionMessage = Self.forThisDevice(message)

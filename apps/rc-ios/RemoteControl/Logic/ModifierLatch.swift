@@ -38,6 +38,13 @@ struct ModifierLatch {
     /// already held; otherwise the shortcut's release would lift a held Ctrl under the latch.
     func shortcutNeedsModifier(_ scan: Int) -> Bool { state(scan) == .off }
 
+    /// What was just typed into the draft: the new text minus the old one when the old text is
+    /// its prefix, else nil (an edit in the middle, a deletion, a paste that replaced text).
+    static func appended(old: String, new: String) -> String? {
+        guard new.count > old.count, new.hasPrefix(old) else { return nil }
+        return String(new.dropFirst(old.count))
+    }
+
     mutating func toggle(_ scan: Int, nowMs: Int64) -> [KeyEvent] {
         let prev = state(scan)
         let prevTap = lastTapMs[scan] ?? 0

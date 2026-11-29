@@ -14,6 +14,8 @@ struct KeyBar: View {
     let onClose: () -> Void
 
     @State private var draft = ""
+    /// The draft as it was before the last edit, to tell what was just typed.
+    @State private var draftBefore = ""
     @State private var pcKeyboardOpen = false
     @FocusState private var focused: Bool
 
@@ -117,11 +119,14 @@ struct KeyBar: View {
             .submitLabel(.send)
             .onSubmit { submitFromKeyboard() }
             .onChange(of: draft) { text in
-                // With a modifier held, typed characters are keys: Ctrl + "c" is the real Ctrl+C.
-                if modifiers.anyActive && !text.isEmpty {
-                    draft = ""
-                    sendAsKeys(text)
+                // With a modifier held, the characters just typed are keys: Ctrl + "c" is the
+                // real Ctrl+C. Text already in the draft is never sent that way.
+                if modifiers.anyActive, let typed = ModifierLatch.appended(old: draftBefore, new: text) {
+                    draft = draftBefore
+                    sendAsKeys(typed)
+                    return
                 }
+                draftBefore = text
             }
             .padding(.horizontal, Theme.Spacing.m)
             .frame(minHeight: Theme.Size.hit)
@@ -294,6 +299,7 @@ struct KeyBar: View {
         }
         if k.scan == Scan.backspace && !draft.isEmpty {
             draft.removeLast()
+            draftBefore = draft
             return
         }
         if let c = k.chord {
@@ -349,6 +355,7 @@ struct KeyBar: View {
     private func sendDraft(withEnter: Bool) {
         let text = draft
         draft = ""
+        draftBefore = ""
         // Newlines and tabs go as real Enter / Tab keys, everything else as text.
         var run = ""
         for ch in text {

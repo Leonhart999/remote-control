@@ -15,6 +15,10 @@ final class ScreenController: ObservableObject {
     func panStep(nx: CGFloat, ny: CGFloat, dt: CGFloat) { view?.panByWheel(nx: nx, ny: ny, dt: dt) }
     /// Pan wheel let go.
     func panEnded() { view?.panWheelEnded() }
+    /// Sends a trackpad tap that is still waiting for a possible double tap.
+    func flushPendingTap() { view?.flushPendingTap() }
+    /// The picture is about to change (another monitor): drop any gesture in progress.
+    func cancelInput() { view?.cancelInput() }
     /// Gives the hardware keyboard back to the remote screen.
     func focusScreen() { _ = view?.becomeFirstResponder() }
 }
@@ -43,6 +47,8 @@ final class RemoteScreenView: UIView {
     var toggleKeyboardHandler: () -> Void = {}
     /// After a gesture's click went out: armed key bar modifiers come up.
     var releaseModifiersHandler: () -> Void = {}
+    /// True for a modifier scan code the key bar holds down on the computer.
+    var latchedModifier: (Int) -> Bool = { _ in false }
     weak var controller: ScreenController?
 
     private let bridge = RcBridge.shared
@@ -72,6 +78,8 @@ final class RemoteScreenView: UIView {
     private var pendingTapTimer: Timer?
     private var edgeTimer: Timer?
     private var dragPos = CGPoint.zero
+    /// A mouse button went down during the current gesture.
+    private var pressedInGesture = false
     private lazy var trackpad = TrackpadGestureController(
         touchSlop: touchSlop,
         dragMicroSlopPx: dragMicroSlop,
@@ -493,6 +501,21 @@ final class RemoteScreenView: UIView {
         longPressTimer = nil
         stopEdgeTimer()
         route = .none
+        // A press that ended any way (also a drag turned into a pinch) was the click armed
+        // modifiers were waiting for.
+        if pressedInGesture {
+            pressedInGesture = false
+            releaseModifiersHandler()
+        }
+    }
+
+    func flushPendingTap() {
+        trackpad.flushPendingTap()
+    }
+
+    func cancelInput() {
+        cancelGesture()
+        trackpad.cancelPendingTap()
     }
 
     private func cancelGesture() {
@@ -750,7 +773,7 @@ final class RemoteScreenView: UIView {
         for p in presses {
             let s = Self.scan(p)
             if s != 0 {
-                bridge.key(s, down: true)
+                if !latchedModifier(s) { bridge.key(s, down: true) }
             } else {
                 unhandled.insert(p)
             }
@@ -772,7 +795,7 @@ final class RemoteScreenView: UIView {
         for p in presses {
             let s = Self.scan(p)
             if s != 0 {
-                bridge.key(s, down: false)
+                if !latchedModifier(s) { bridge.key(s, down: false) }
                 if !Self.modifierScans.contains(s) { keyUp = true }
             } else {
                 unhandled.insert(p)
@@ -799,6 +822,7 @@ extension RemoteScreenView: TrackpadCallbacks {
 
     func sendMouseButton(button: Int, down: Bool) {
         bridge.mouseButton(button, down: down)
+        if down && route != .none { pressedInGesture = true }
     }
 
     func applyTrackpadDelta(dx: CGFloat, dy: CGFloat, dtMs: CGFloat, forceSend: Bool) {
@@ -879,6 +903,7 @@ struct RemoteScreen: UIViewRepresentable {
     let controller: ScreenController
     let onToggleKeyboard: () -> Void
     let onReleaseModifiers: () -> Void
+    let latchedModifier: (Int) -> Bool
 
     func makeUIView(context: Context) -> RemoteScreenView {
         let v = RemoteScreenView(videoLayer: RcBridge.shared.video.displayLayer)
@@ -890,6 +915,7 @@ struct RemoteScreen: UIViewRepresentable {
     func updateUIView(_ v: RemoteScreenView, context: Context) {
         v.toggleKeyboardHandler = onToggleKeyboard
         v.releaseModifiersHandler = onReleaseModifiers
+        v.latchedModifier = latchedModifier
         v.streamSize = model.streamSize
         if let m = model.monitors.first(where: { $0.index == model.currentMonitor }) {
             v.monitorSize = CGSize(width: m.width, height: m.height)

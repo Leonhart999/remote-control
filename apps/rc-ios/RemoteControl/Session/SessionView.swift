@@ -18,7 +18,8 @@ struct SessionView: View {
                     model: model,
                     controller: screen,
                     onToggleKeyboard: { toggleKeyBar() },
-                    onReleaseModifiers: { modifiers.releaseArmed() }
+                    onReleaseModifiers: { modifiers.releaseArmed() },
+                    latchedModifier: { scan in modifiers.state(scan) != .off }
                 )
                 .onAppear { model.updateViewport(geo.size, scale: displayScale) }
                 .onChange(of: geo.size) { size in model.updateViewport(size, scale: displayScale) }
@@ -72,10 +73,13 @@ struct SessionView: View {
         .onAppear {
             modifiers.model = model
             model.onReleasedAll = { [weak m = modifiers] in m?.forget() }
+            model.onPictureChange = { [weak s = screen] in s?.cancelInput() }
+            modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
         }
         .onDisappear {
             modifiers.releaseAll()
             model.onReleasedAll = {}
+            model.onPictureChange = {}
         }
     }
 
