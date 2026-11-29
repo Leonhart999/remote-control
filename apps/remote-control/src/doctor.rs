@@ -777,17 +777,36 @@ async fn probe_router_url(gateway: Option<Ipv4Addr>) -> Option<String> {
     }
 }
 
-async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
+fn build_https_probe_client(pinned: Option<(&str, SocketAddr)>) -> Result<reqwest::Client, String> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
         .map_err(|e| format!("{e}"))?;
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| format!("{e:#}"))?;
+        .timeout(Duration::from_secs(4));
+    if let Some((host, addr)) = pinned {
+        builder = builder.resolve(host, addr);
+    }
+    builder.build().map_err(|e| format!("{e:#}"))
+}
+
+async fn probe_one_https_target(client: reqwest::Client, target: String) -> Result<u64, (String, bool)> {
+    let t0 = Instant::now();
+    match client.get(&target).send().await {
+        Ok(resp) if resp.status().is_success() => Ok(t0.elapsed().as_millis().max(1) as u64),
+        Ok(resp) => Err((format!("HTTP {}", resp.status().as_u16()), false)),
+        Err(e) => {
+            let chain = error_chain_lower(&e);
+            let is_unreach = is_net_unreachable(&chain);
+            Err((classify_reqwest_error(&e), is_unreach))
+        }
+    }
+}
+
+async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
+    let default_client = build_https_probe_client(None)?;
     let mut last_err = String::new();
     for u in urls {
         let mut target = u.to_string();
@@ -796,34 +815,117 @@ async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
         } else {
             target = format!("{}/ping", target.trim_end_matches('/'));
         }
-        let t0 = Instant::now();
-        match client.get(&target).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                return Ok(t0.elapsed().as_millis().max(1) as u64);
+
+        // For dual-stack domains, race IPv6 and IPv4 concurrently so a broken or
+        // blackholed address family cannot consume the whole connect timeout.
+        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
+            && host.parse::<Ipv4Addr>().is_err()
+            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
+        {
+            let port = u.port().unwrap_or(443);
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
+            {
+                let mut v4 = None;
+                let mut v6 = None;
+                for a in addrs {
+                    if a.is_ipv4() && v4.is_none() {
+                        v4 = Some(a);
+                    } else if a.is_ipv6() && v6.is_none() {
+                        v6 = Some(a);
+                    }
+                }
+                if let (Some(a4), Some(a6)) = (v4, v6) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for addr in [a6, a4] {
+                        if let Ok(c) = build_https_probe_client(Some((host, addr))) {
+                            let t = target.clone();
+                            set.spawn(async move { probe_one_https_target(c, t).await });
+                        }
+                    }
+                    let mut best_err: Option<(String, bool)> = None;
+                    while let Some(res) = set.join_next().await {
+                        match res {
+                            Ok(Ok(ms)) => {
+                                set.abort_all();
+                                return Ok(ms);
+                            }
+                            Ok(Err((msg, is_unreach))) => {
+                                if best_err.as_ref().is_none_or(|(_, prev_unreach)| *prev_unreach && !is_unreach) {
+                                    best_err = Some((msg, is_unreach));
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some((msg, _)) = best_err {
+                        last_err = msg;
+                        continue;
+                    }
+                }
             }
-            Ok(resp) => {
-                last_err = format!("HTTP {}", resp.status().as_u16());
-            }
-            Err(e) => {
-                last_err = classify_reqwest_error(&e);
-            }
+        }
+
+        match probe_one_https_target(default_client.clone(), target).await {
+            Ok(ms) => return Ok(ms),
+            Err((msg, _)) => last_err = msg,
         }
     }
     Err(last_err)
 }
 
+fn error_chain_parts(e: &dyn std::error::Error) -> Vec<String> {
+    let mut parts = vec![e.to_string()];
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts
+}
+
+fn error_chain_lower(e: &dyn std::error::Error) -> String {
+    error_chain_parts(e).join(": ").to_ascii_lowercase()
+}
+
+fn is_net_unreachable(s: &str) -> bool {
+    s.contains("network is unreachable")
+        || s.contains("no route to host")
+        || s.contains("10051")
+        || s.contains("10065")
+        || s.contains("enetunreach")
+        || s.contains("ehostunreach")
+}
+
 fn classify_reqwest_error(e: &reqwest::Error) -> String {
-    let s = format!("{e:#}").to_ascii_lowercase();
+    let parts = error_chain_parts(e);
+    let s = parts.join(": ").to_ascii_lowercase();
     if e.is_timeout() || s.contains("timed out") {
         tr("连接超时（检查服务器 7843/TCP 防火墙或网络）", "Timed out (check server 7843/TCP firewall or network)").into()
-    } else if s.contains("dns") || s.contains("failed to lookup") || s.contains("no such host") {
+    } else if s.contains("dns")
+        || s.contains("failed to lookup")
+        || s.contains("no such host")
+        || s.contains("no address associated")
+        || s.contains("name or service not known")
+        || s.contains("nodename nor servname")
+        || s.contains("temporary failure in name resolution")
+        || s.contains("11001")
+    {
         tr("域名无法解析（检查 DNS 或域名记录）", "DNS lookup failed (check DNS or domain record)").into()
-    } else if s.contains("certificate") || s.contains("tls") || s.contains("handshake") {
+    } else if s.contains("certificate")
+        || s.contains("tls")
+        || s.contains("handshake")
+        || s.contains("unknownissuer")
+        || s.contains("badcert")
+        || s.contains("invalidpeer")
+    {
         tr("TLS 证书校验失败（中转码可能已过期，建议重新复制粘贴）", "TLS certificate mismatch (relay code may be outdated)").into()
-    } else if s.contains("refused") || s.contains("10061") {
+    } else if s.contains("refused") || s.contains("10061") || s.contains("econnrefused") {
         tr("端口拒绝连接（检查 rc-relay 容器是否在运行及 7843/TCP 端口）", "Connection refused (check rc-relay container & port 7843/TCP)").into()
+    } else if is_net_unreachable(&s) {
+        tr("网络不可达（检查本机网络连接或路由）", "Network unreachable (check local connection or route)").into()
     } else {
-        format!("{e:#}")
+        parts.last().cloned().unwrap_or_else(|| format!("{e:#}"))
     }
 }
 
@@ -2922,6 +3024,10 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let err = rt.block_on(probe_own_relay_https(&[url])).expect_err("closed port must fail");
         assert!(!err.contains("builder error"), "unexpected builder error: {err}");
+        assert!(
+            err.contains("端口拒绝连接") || err.contains("Connection refused"),
+            "closed port should classify via source chain, got: {err}"
+        );
     }
 
     #[test]

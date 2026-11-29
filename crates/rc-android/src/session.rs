@@ -211,6 +211,15 @@ impl ActiveSession {
         self.net_change.notify_one();
     }
 
+    pub fn check_relays(&self) {
+        if let Some(ep) = self.ep.lock().unwrap().clone() {
+            tokio::spawn(async move {
+                ep.check_relays().await;
+            });
+        }
+        self.net_change.notify_one();
+    }
+
     pub fn send(&self, msg: Msg) {
         if let Msg::Throttle { fps } = &msg {
             self.away.store(*fps == THROTTLE_AWAY, Ordering::Relaxed);
@@ -347,6 +356,19 @@ impl Line {
     }
 }
 
+enum DialErr {
+    Retry(String),
+    Fatal(String),
+}
+
+impl DialErr {
+    fn into_message(self) -> String {
+        match self {
+            DialErr::Retry(m) | DialErr::Fatal(m) => m,
+        }
+    }
+}
+
 impl Peer {
     async fn open(&self, relay_only: bool) -> Result<Line, String> {
         if !relay_only && let Some(ep) = (self.lobby)() {
@@ -378,13 +400,13 @@ impl Peer {
             Ok((conn, send, recv)) => Ok((line, conn, send, recv)),
             Err(e) => {
                 line.close().await;
-                Err(e)
+                Err(e.into_message())
             }
         }
     }
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
-    async fn dial(&self, line: &Line, limit: Duration) -> Result<(Connection, SendStream, RecvStream), String> {
+    async fn dial(&self, line: &Line, limit: Duration) -> Result<(Connection, SendStream, RecvStream), DialErr> {
         let (own_relays, extra_relays) = (&self.own_relays, &self.extra_relays);
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
             (
@@ -392,11 +414,21 @@ impl Peer {
                 net_util::self_hosted_relays(own_relays, extra_relays),
             )
         } else {
+            // Match Windows `node::dial` + `view::connect`: peer's home relays first,
+            // then own relays; drop public relays when any self-hosted relay exists,
+            // and fall back to public relays if both are empty.
+            let has_own_or_peer_self = net_util::has_self_hosted_relay(own_relays, extra_relays);
             let mut r = Vec::new();
-            for u in own_relays.iter().chain(extra_relays.iter()) {
-                if !r.contains(u) {
+            for u in extra_relays.iter().chain(own_relays.iter()) {
+                if has_own_or_peer_self && net_util::public_index(u).is_some() {
+                    continue;
+                }
+                if !r.iter().any(|x| net_util::same_relay(x, u)) {
                     r.push(u.clone());
                 }
+            }
+            if r.is_empty() {
+                r = net_util::public_relays();
             }
             (self.addrs.clone(), r)
         };
@@ -418,25 +450,31 @@ impl Peer {
         };
         let conn = match tokio::time::timeout(limit, dial).await {
             Ok(Ok(c)) => c,
-            Ok(Err(e)) => return Err(format!("连接失败: {e:#}")),
+            Ok(Err(e)) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
             Err(_) => {
-                return Err(if line.relay_only {
+                return Err(DialErr::Retry(if line.relay_only {
                     "自建中转连接超时，请确认电脑与手机已接入同一中转".into()
                 } else {
                     "连接超时，请确认电脑在线或已加入同一自建中转".into()
-                });
+                }));
             }
         };
 
         let (mut send, recv) = match tokio::time::timeout(Duration::from_secs(5), conn.open_bi()).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
+                let reason = conn.close_reason();
                 conn.close(0u32.into(), b"open_bi");
-                return Err(format!("打开控制通道失败: {e:#}"));
+                if let Some(ref r) = reason
+                    && rejoin_for(Some(r)).is_none()
+                {
+                    return Err(DialErr::Fatal(close_reason_text(r)));
+                }
+                return Err(DialErr::Retry(format!("打开控制通道失败: {e:#}")));
             }
             Err(_) => {
                 conn.close(0u32.into(), b"open_bi_timeout");
-                return Err("打开控制通道超时".into());
+                return Err(DialErr::Retry("打开控制通道超时".into()));
             }
         };
 
@@ -450,8 +488,14 @@ impl Peer {
             quality: Some(vs.quality),
         };
         if let Err(e) = send.write_all(&hello.encode()).await {
+            let reason = conn.close_reason();
             conn.close(0u32.into(), b"hello");
-            return Err(format!("发送握手失败: {e:#}"));
+            if let Some(ref r) = reason
+                && rejoin_for(Some(r)).is_none()
+            {
+                return Err(DialErr::Fatal(close_reason_text(r)));
+            }
+            return Err(DialErr::Retry(format!("发送握手失败: {e:#}")));
         }
         let _ = send.write_all(&Msg::Audio(AudioCfg::default()).encode()).await;
         if let Some(idx) = vs.monitor_index
@@ -505,8 +549,10 @@ fn rejoin_for(reason: Option<&ConnectionError>) -> Option<Rejoin> {
 /// The host answers pings every 250 ms; this long without a word once the
 /// picture runs, it is gone (as `HOST_SILENT` on Windows).
 const HOST_SILENT: Duration = Duration::from_secs(6);
-/// How long a redialed host has to send its first `Info`, unless it asks its user.
+/// How long a host has to send its first `Info`, unless it asks its user.
 const REJOIN_INFO_WAIT: Duration = Duration::from_secs(10);
+/// How long to wait once the host sent `Waiting` (asking its user to accept).
+const WAITING_INFO_WAIT: Duration = Duration::from_secs(40);
 /// How long a session is dialed again before it gives up.
 const REJOIN_FOR: Duration = Duration::from_secs(45);
 /// How long a redial on 只走中转 tries the relay before it goes 自动; never
@@ -573,7 +619,8 @@ async fn rejoin(
         line.refresh(peer);
         match peer.dial(line, REDIAL_LIMIT).await {
             Ok(parts) => return Ok(parts),
-            Err(e) => tracing::info!("rejoin try {tries}: {e}"),
+            Err(DialErr::Fatal(e)) => return Err(e),
+            Err(DialErr::Retry(e)) => tracing::info!("rejoin try {tries}: {e}"),
         }
     }
 }
@@ -805,15 +852,13 @@ async fn run_session(
             LoopEvent::SwitchRoute(None) => break,
             LoopEvent::Watch => {
                 let limit = if live {
-                    Some(HOST_SILENT)
-                } else if rejoin_since.is_some() && !consent {
-                    Some(REJOIN_INFO_WAIT)
+                    HOST_SILENT
+                } else if consent {
+                    WAITING_INFO_WAIT
                 } else {
-                    None
+                    REJOIN_INFO_WAIT
                 };
-                if let Some(limit) = limit
-                    && last_heard.elapsed() >= limit
-                {
+                if last_heard.elapsed() >= limit {
                     tracing::info!("nothing from the host for {:.1} s: redialing", last_heard.elapsed().as_secs_f64());
                     conn.close(0u32.into(), b"host silent");
                     lost = Some(Rejoin::Lost);
@@ -851,6 +896,13 @@ async fn run_session(
                             "已切到自动线路"
                         });
                         Ok(parts)
+                    }
+                    Err(err1) if want && testing_relay() => {
+                        // Primary relay + 只走中转 is an explicit test of that relay:
+                        // never fall back to direct/auto (matching Windows `view.rs`).
+                        cb.on_route_changed(true);
+                        cb.on_notice("首选自建中转连接失败，未回退直连");
+                        Err(err1)
                     }
                     Err(_) => {
                         let fallback = !want;
@@ -913,7 +965,7 @@ async fn run_session(
                 }
                 Msg::Paused { on } => {
                     if on {
-                        cb.on_session_state("paused", "当前仅通过公共中转，画面已暂停，等待直连…");
+                        cb.on_session_state("paused", "正在尝试建立直连，画面已暂停…");
                     } else if connected_notified {
                         cb.on_session_state("connected", "");
                     }

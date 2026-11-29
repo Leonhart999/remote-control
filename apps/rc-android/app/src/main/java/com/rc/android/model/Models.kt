@@ -45,7 +45,7 @@ data class DeviceItem(
     val id: String,
     val shortId: String,
     val name: String,
-    val status: String, // "online", "checking", "offline", "refused"
+    val status: String, // "online", "checking", "unreachable", "offline", "refused"
     val rttMs: Int,
     val path: String,   // "direct", "relay", "public", "none"
     val onLan: Boolean,
@@ -59,7 +59,7 @@ data class DeviceItem(
         get() = when (path) {
             "direct" -> if (onLan) "局域网直连" else "直连"
             "relay" -> "自建中转"
-            "public" -> "公共中转"
+            "public" -> "正在尝试直连"
             else -> if (onLan) "局域网" else ""
         }
 }

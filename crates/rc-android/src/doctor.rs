@@ -101,8 +101,9 @@ struct PublicRelaySummary {
 pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> DoctorReport {
     let started = Instant::now();
 
-    // Fast path when Android reports no active network at all.
-    if env.transport == "none" && !env.has_internet {
+    // Fast path when Android reports no active internet-capable default network
+    // (either offline or mid-switch while Wi-Fi/cellular is still CONNECTING).
+    if !env.has_internet || env.transport == "none" {
         let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
         return build_report(
             &env,
@@ -280,13 +281,24 @@ fn build_report(
     };
 
     // 1. Network transport & VPN / Fake-IP
-    if env.transport == "none" && !env.has_internet {
+    if !env.has_internet || env.transport == "none" {
+        let (value, detail) = if env.transport != "none" && !env.has_internet {
+            (
+                format!("{transport_label} · 正在连接"),
+                format!("{transport_label}正在建立连接或尚未连通，请等待几秒网络稳定后重测"),
+            )
+        } else {
+            (
+                "未联网".into(),
+                "未检测到可用网络连接，请检查 Wi-Fi 或移动数据开关（刚切换网络时请稍等几秒重测）".into(),
+            )
+        };
         checks.push(CheckItem {
             id: "network".into(),
             level: Level::Error,
             title: "当前网络".into(),
-            value: "未联网".into(),
-            detail: "未检测到可用网络连接，请检查 Wi-Fi 或移动数据开关".into(),
+            value,
+            detail,
         });
     } else if let Some((host, ip)) = fake_ip {
         checks.push(CheckItem {
@@ -322,8 +334,8 @@ fn build_report(
         });
     }
 
-    // Short-circuit remaining checks when completely offline.
-    if env.transport == "none" && !env.has_internet {
+    // Short-circuit remaining checks when offline or mid-switch.
+    if !env.has_internet || env.transport == "none" {
         return finalize_report(env, fake_ip, net_report, checks, elapsed_ms);
     }
 
@@ -695,7 +707,7 @@ async fn run_iroh_net_report(urls: &[RelayUrl]) -> Option<IrohNetReport> {
         return None;
     }
     let map = RelayMap::from_iter(urls.iter().cloned().map(RelayConfig::from));
-    let builder = Endpoint::builder(presets::N0)
+    let builder = Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Custom(map))
         .ca_tls_config(rc_relay::tls::ca());
     let ep = tokio::time::timeout(Duration::from_secs(3), builder.bind())
@@ -709,17 +721,41 @@ async fn run_iroh_net_report(urls: &[RelayUrl]) -> Option<IrohNetReport> {
     report
 }
 
-async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
+fn build_https_probe_client(
+    pinned: Option<(&str, std::net::SocketAddr)>,
+) -> Result<reqwest::Client, String> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
         .map_err(|e| format!("{e}"))?;
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| format!("{e:#}"))?;
+        .timeout(Duration::from_secs(4));
+    if let Some((host, addr)) = pinned {
+        builder = builder.resolve(host, addr);
+    }
+    builder.build().map_err(|e| format!("{e:#}"))
+}
+
+async fn probe_one_https_target(
+    client: reqwest::Client,
+    target: String,
+) -> Result<u64, (String, bool)> {
+    let t0 = Instant::now();
+    match client.get(&target).send().await {
+        Ok(resp) if resp.status().is_success() => Ok(t0.elapsed().as_millis().max(1) as u64),
+        Ok(resp) => Err((format!("HTTP {}", resp.status().as_u16()), false)),
+        Err(e) => {
+            let chain = error_chain_lower(&e);
+            let is_unreach = is_net_unreachable(&chain);
+            Err((classify_reqwest_error(&e), is_unreach))
+        }
+    }
+}
+
+async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
+    let default_client = build_https_probe_client(None)?;
     let mut last_err = String::new();
     for u in urls {
         let mut target = u.to_string();
@@ -728,34 +764,121 @@ async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
         } else {
             target = format!("{}/ping", target.trim_end_matches('/'));
         }
-        let t0 = Instant::now();
-        match client.get(&target).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                return Ok(t0.elapsed().as_millis().max(1) as u64);
+
+        // For dual-stack domains, race IPv6 and IPv4 concurrently so a broken or
+        // blackholed address family cannot consume the whole connect timeout.
+        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
+            && host.parse::<Ipv4Addr>().is_err()
+            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
+        {
+            let port = u.port().unwrap_or(443);
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port)))
+                    .await
+            {
+                let mut v4 = None;
+                let mut v6 = None;
+                for a in addrs {
+                    if a.is_ipv4() && v4.is_none() {
+                        v4 = Some(a);
+                    } else if a.is_ipv6() && v6.is_none() {
+                        v6 = Some(a);
+                    }
+                }
+                if let (Some(a4), Some(a6)) = (v4, v6) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for addr in [a6, a4] {
+                        if let Ok(c) = build_https_probe_client(Some((host, addr))) {
+                            let t = target.clone();
+                            set.spawn(async move { probe_one_https_target(c, t).await });
+                        }
+                    }
+                    let mut best_err: Option<(String, bool)> = None;
+                    while let Some(res) = set.join_next().await {
+                        match res {
+                            Ok(Ok(ms)) => {
+                                set.abort_all();
+                                return Ok(ms);
+                            }
+                            Ok(Err((msg, is_unreach))) => {
+                                if best_err
+                                    .as_ref()
+                                    .is_none_or(|(_, prev_unreach)| *prev_unreach && !is_unreach)
+                                {
+                                    best_err = Some((msg, is_unreach));
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some((msg, _)) = best_err {
+                        last_err = msg;
+                        continue;
+                    }
+                }
             }
-            Ok(resp) => {
-                last_err = format!("HTTP {}", resp.status().as_u16());
-            }
-            Err(e) => {
-                last_err = classify_reqwest_error(&e);
-            }
+        }
+
+        match probe_one_https_target(default_client.clone(), target).await {
+            Ok(ms) => return Ok(ms),
+            Err((msg, _)) => last_err = msg,
         }
     }
     Err(last_err)
 }
 
+fn error_chain_parts(e: &dyn std::error::Error) -> Vec<String> {
+    let mut parts = vec![e.to_string()];
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts
+}
+
+fn error_chain_lower(e: &dyn std::error::Error) -> String {
+    error_chain_parts(e).join(": ").to_ascii_lowercase()
+}
+
+fn is_net_unreachable(s: &str) -> bool {
+    s.contains("network is unreachable")
+        || s.contains("no route to host")
+        || s.contains("10051")
+        || s.contains("10065")
+        || s.contains("enetunreach")
+        || s.contains("ehostunreach")
+}
+
 fn classify_reqwest_error(e: &reqwest::Error) -> String {
-    let s = format!("{e:#}").to_ascii_lowercase();
+    let parts = error_chain_parts(e);
+    let s = parts.join(": ").to_ascii_lowercase();
     if e.is_timeout() || s.contains("timed out") {
         "连接超时（检查服务器 7843/TCP 防火墙或网络）".into()
-    } else if s.contains("dns") || s.contains("failed to lookup") || s.contains("no such host") {
+    } else if s.contains("dns")
+        || s.contains("failed to lookup")
+        || s.contains("no such host")
+        || s.contains("no address associated")
+        || s.contains("name or service not known")
+        || s.contains("nodename nor servname")
+        || s.contains("temporary failure in name resolution")
+        || s.contains("11001")
+    {
         "域名无法解析（检查 DNS 或域名记录）".into()
-    } else if s.contains("certificate") || s.contains("tls") || s.contains("handshake") {
+    } else if s.contains("certificate")
+        || s.contains("tls")
+        || s.contains("handshake")
+        || s.contains("unknownissuer")
+        || s.contains("badcert")
+        || s.contains("invalidpeer")
+    {
         "TLS 证书校验失败（中转码可能已过期，建议重新粘贴）".into()
-    } else if s.contains("refused") {
+    } else if s.contains("refused") || s.contains("10061") || s.contains("econnrefused") {
         "端口拒绝连接（检查 rc-relay 服务与 7843/TCP 端口）".into()
+    } else if is_net_unreachable(&s) {
+        "网络不可达（检查网络连接或路由）".into()
     } else {
-        format!("{e:#}")
+        parts.last().cloned().unwrap_or_else(|| format!("{e:#}"))
     }
 }
 
@@ -991,5 +1114,41 @@ mod tests {
         assert_eq!(rep.level, Level::Error);
         assert_eq!(rep.checks.len(), 1);
         assert_eq!(rep.checks[0].value, "未联网");
+    }
+
+    #[test]
+    fn switching_network_without_internet_short_circuits() {
+        let mut env = sample_env("cellular");
+        env.has_internet = false;
+        env.local_v4.clear();
+        env.local_v6.clear();
+        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), 5);
+        assert!(!rep.ok);
+        assert_eq!(rep.level, Level::Error);
+        assert_eq!(rep.checks.len(), 1);
+        assert!(rep.checks[0].value.contains("正在连接"), "got: {}", rep.checks[0].value);
+        assert!(rep.checks.iter().all(|c| c.id != "ipv6"));
+    }
+
+    #[test]
+    fn probe_own_relay_https_classifies_refused_port_via_source_chain() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url: RelayUrl =
+            format!("https://127.0.0.1:{port}/?rc-cert=11111111111111111111111111111111")
+                .parse()
+                .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(probe_own_relay_https(&[url]))
+            .expect_err("closed port must fail");
+        assert!(
+            err.contains("端口拒绝连接"),
+            "closed port should classify via source chain, got: {err}"
+        );
     }
 }

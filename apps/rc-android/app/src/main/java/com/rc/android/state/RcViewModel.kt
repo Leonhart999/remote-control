@@ -242,9 +242,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun onForeground(context: Context) {
         val broadcasts = collectBroadcastAddresses(context.applicationContext)
         lifecycleExecutor.execute {
-            if (broadcasts.isNotEmpty()) {
-                RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
-            }
+            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
             RcNative.nativeOnForeground()
         }
     }
@@ -1117,26 +1115,47 @@ class RcViewModel : ViewModel(), NativeCallback {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val active = cm?.activeNetwork
             val activeCaps = if (active != null) cm.getNetworkCapabilities(active) else null
-            if (activeCaps != null) {
+            if (active != null && activeCaps != null) {
                 hasInternet = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 hasVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 transport = transportOf(activeCaps)
-                collectAddrs(cm?.getLinkProperties(active))
-            }
-            @Suppress("DEPRECATION")
-            val all = runCatching { cm?.allNetworks }.getOrNull().orEmpty()
-            for (net in all) {
-                val caps = cm?.getNetworkCapabilities(net) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    hasVpn = true
-                    continue
-                }
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                    if (transport == "none" || transport == "other") {
-                        val t = transportOf(caps)
-                        if (t != "other") transport = t
+                collectAddrs(cm.getLinkProperties(active))
+                // Only inspect underlying networks when the active default network for this app
+                // is itself a VPN tunnel (so we can report the physical transport & local IPs).
+                // When activeNetwork is not a VPN (including split-tunnel bypass), do not mark
+                // hasVpn=true or pull addresses from unrelated/connecting networks.
+                if (hasVpn) {
+                    @Suppress("DEPRECATION")
+                    val all = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+                    for (net in all) {
+                        val caps = cm.getNetworkCapabilities(net) ?: continue
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                        val props = cm.getLinkProperties(net)
+                        if (props?.linkAddresses.isNullOrEmpty()) continue
+                        if (transport == "none" || transport == "other") {
+                            val t = transportOf(caps)
+                            if (t != "other") transport = t
+                        }
+                        collectAddrs(props)
                     }
-                    collectAddrs(cm?.getLinkProperties(net))
+                }
+            } else {
+                // No active default network right now (offline or mid-switch while e.g. 5G is
+                // still CONNECTING). Keep hasInternet=false; only peek at allNetworks to tell
+                // the doctor which transport is currently connecting.
+                @Suppress("DEPRECATION")
+                val all = runCatching { cm?.allNetworks }.getOrNull().orEmpty()
+                for (net in all) {
+                    val caps = cm?.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        val t = transportOf(caps)
+                        if (t != "other") {
+                            transport = t
+                            break
+                        }
+                    }
                 }
             }
         } catch (e: Throwable) {
