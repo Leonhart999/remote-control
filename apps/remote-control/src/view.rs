@@ -280,14 +280,23 @@ impl Link {
                 via.extend(net::public_relays());
             }
         }
-        let relays = net::Relays { own: a.relay.clone(), public: !a.no_public, theirs: a.via.clone(), token: Some(proof) };
+        let relays = net::Relays { own: a.relay.clone(), public: !a.no_public, theirs: a.via.clone(), token: Some(proof), keep: false };
+        // 只走中转 with a primary relay set tests that relay alone (no rollover).
+        let settings = crate::store::Settings::load(&crate::store::settings_path(&a.key.clone().unwrap_or_else(net::default_key_path)));
+        if settings.primary {
+            net::set_primary(settings.relays.first().cloned().unwrap_or_default());
+        }
         Link { id: a.id, secret, relays, addrs: a.addr.clone(), via }
     }
 
     /// The self-hosted relays to the host: what 只走中转 goes through (a
-    /// public relay carries no session, see `net::choose`).
+    /// public relay carries no session, see `rc_proto::select`). With a
+    /// primary relay set and offered by the host, only that one.
     fn own(&self) -> Vec<RelayUrl> {
-        self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect()
+        let own: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
+        let primary = rc_proto::select::primary();
+        let only: Vec<RelayUrl> = own.iter().filter(|u| primary.iter().any(|p| rc_proto::select::same_relay(p, u))).cloned().collect();
+        if only.is_empty() { own } else { only }
     }
 
     /// A new endpoint and the host's address. An endpoint with IP transports
@@ -306,8 +315,14 @@ impl Link {
     }
 }
 
-/// How long 只走中转 tries the relay before it goes 自动 again.
+/// How long 只走中转 tries the relay before it goes 自动 again; never with a
+/// primary relay set: 只走中转 then tests that relay (see [`testing_relay`]).
 const RELAY_TRY: Duration = Duration::from_secs(10);
+
+/// 只走中转 with a primary relay: a test of that relay, which stays on it.
+fn testing_relay() -> bool {
+    !rc_proto::select::primary().is_empty()
+}
 
 fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -328,10 +343,15 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     let (mut ep, mut target) = rt.block_on(link.open(relay_only))?;
     let dial = |ep: &Endpoint, target: &EndpointAddr, limit: Duration| {
         let (ep, target) = (ep.clone(), target.clone());
-        async move { tokio::time::timeout(limit, ep.connect(target, crate::proto::ALPN)).await }
+        let has_direct = target.ip_addrs().next().is_some();
+        let has_relay = target.relay_urls().next().is_some();
+        async move {
+            net::wait_relay_if_needed(&ep, has_direct, has_relay).await;
+            tokio::time::timeout(limit, ep.connect(target, crate::proto::ALPN)).await
+        }
     };
-    let mut first = rt.block_on(dial(&ep, &target, if relay_only && !a.relay_only { RELAY_TRY } else { Duration::from_secs(15) }));
-    if relay_only && !a.relay_only && !matches!(first, Ok(Ok(_))) {
+    let mut first = rt.block_on(dial(&ep, &target, if relay_only && !a.relay_only && !testing_relay() { RELAY_TRY } else { Duration::from_secs(15) }));
+    if relay_only && !a.relay_only && !testing_relay() && !matches!(first, Ok(Ok(_))) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
@@ -405,6 +425,9 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_LOCKED
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
+                // Asked its user again and got no answer: asking once more
+                // would only pop the question up again.
+                | net::CLOSE_NO_ANSWER
         ) {
             return Some(code);
         }
@@ -417,6 +440,40 @@ async fn check_terminal_refusal(conn: &Connection) -> Option<u32> {
         let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
     }
     conn.close_reason().as_ref().and_then(terminal_close_code)
+}
+
+/// Why a running session is dialed again by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rejoin {
+    /// The host is moving the session to its background service (`CLOSE_HANDOFF`).
+    Handoff,
+    /// The host went silent or the connection broke without the host saying why.
+    Lost,
+}
+
+/// Whether a session that ended with `reason` is dialed again. A host that
+/// closed with a reason of its own (refused, busy, locked, 断开, stopped,
+/// shutting down...) is not, and neither is a close from this side.
+fn rejoin_for(reason: &ConnectionError, silent: bool) -> Option<Rejoin> {
+    if silent {
+        return Some(Rejoin::Lost);
+    }
+    match reason {
+        ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(net::CLOSE_HANDOFF) => Some(Rejoin::Handoff),
+        ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::ConnectionClosed(_) | ConnectionError::TransportError(_) => {
+            Some(Rejoin::Lost)
+        }
+        _ => None,
+    }
+}
+
+/// How long a session is dialed again before the window gives up.
+const REJOIN_FOR: Duration = Duration::from_secs(45);
+
+/// Wait before redial `tries` (1-based) after the connection was lost:
+/// 0.5, 1, 2, 2... s.
+fn rejoin_backoff(tries: u32) -> Duration {
+    Duration::from_millis(500u64 << tries.saturating_sub(1).min(2))
 }
 
 fn make_sim(a: &ViewArgs) -> Option<crate::lossim::LossSim> {
@@ -478,7 +535,7 @@ fn spawn_ctrl_read(
                         .collect();
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
                     sh.current_monitor.store(current as i32, Ordering::SeqCst);
-                    window::set_monitors(current as usize, list.len());
+                    window::set_monitors(current as usize, &list);
                     let want = sh.restore_monitor.swap(-1, Ordering::SeqCst);
                     if want >= 0 && want as usize != current as usize && (want as usize) < list.len() {
                         let _ = sh.ctrl.send(Msg::SelectMonitor { index: want as u8 });
@@ -880,6 +937,7 @@ fn run_connected(
                 };
                 let prev_monitor = sh.current_monitor.load(Ordering::SeqCst);
                 let handoff_wait = switch_to.is_err();
+                let mut rejoin: Option<Rejoin> = None;
                 match switch_to {
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
@@ -915,14 +973,8 @@ fn run_connected(
                     }
                     Err(reason) => {
                         let silent = sh.silent.load(Ordering::SeqCst);
-                        let handoff = !silent
-                            && !sh.quit.load(Ordering::Relaxed)
-                            && !wstate.closed.load(Ordering::Relaxed)
-                            && matches!(
-                                &reason,
-                                ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(net::CLOSE_HANDOFF)
-                            );
-                        if !handoff {
+                        let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
+                        let Some(why_rejoin) = (if leaving { None } else { rejoin_for(&reason, silent) }) else {
                             let why = if silent { Some(silent_text()) } else { why_closed(&reason) };
                             let Some(why) = why else { return };
                             let since = sh.last_picture.lock().unwrap().map_or(f64::NAN, |t| t.elapsed().as_secs_f64());
@@ -932,17 +984,21 @@ fn run_connected(
                             tokio::time::sleep(CLOSED_NOTICE).await;
                             window::close();
                             return;
-                        }
-
-                        log!("host is handing off (CLOSE_HANDOFF); reconnecting...");
+                        };
+                        rejoin = Some(why_rejoin);
+                        let text = match why_rejoin {
+                            Rejoin::Handoff => {
+                                log!("host is handing off (CLOSE_HANDOFF); reconnecting...");
+                                tr("对方正在切换后台服务，正在重连…", "Remote PC switching to service, reconnecting…")
+                            }
+                            Rejoin::Lost => {
+                                log!("connection lost ({}); reconnecting...", if silent { "host silent".to_string() } else { reason.to_string() });
+                                tr("连接中断，正在重连…", "Connection lost, reconnecting…")
+                            }
+                        };
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
-                        crate::toolbar::update(
-                            crate::toolbar::Tone::Fair,
-                            tr("对方正在切换后台服务，正在重连…", "Remote PC switching to service, reconnecting…").into(),
-                            vec![],
-                            true,
-                        );
+                        crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);
                         let _ = writer_tx.send(None);
                         read_handle.abort();
                         video_handle.abort();
@@ -952,7 +1008,7 @@ fn run_connected(
                 }
 
                 let started = Instant::now();
-                let deadline = started + Duration::from_secs(45);
+                let deadline = started + REJOIN_FOR;
                 let mut tries = 0u32;
                 let mut terminal_code: Option<u32> = None;
                 let mut reconnected: Option<(Connection, SendStream, AbortHandle, AbortHandle, AbortHandle)> = None;
@@ -964,7 +1020,7 @@ fn run_connected(
                     if now >= deadline {
                         break;
                     }
-                    if route.relay_only && started.elapsed() >= RELAY_TRY {
+                    if route.relay_only && !testing_relay() && started.elapsed() >= RELAY_TRY {
                         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
                         crate::toolbar::update(
                             crate::toolbar::Tone::Fair,
@@ -979,10 +1035,15 @@ fn run_connected(
                         *sh.active_ep.lock().unwrap() = route.ep.clone();
                         crate::quality::line_used(false, true);
                     }
-                    // The first try at once after a 线路 change; the host
-                    // handing off needs a moment first.
-                    if tries > 0 || handoff_wait {
-                        tokio::time::sleep(Duration::from_secs(1).min(deadline - now)).await;
+                    // The first try at once after a 线路 change or a lost
+                    // connection (then 0.5, 1, 2 s apart); the host handing
+                    // off needs a moment first.
+                    let wait = match rejoin {
+                        Some(Rejoin::Lost) => rejoin_backoff(tries),
+                        _ => Duration::from_secs(1),
+                    };
+                    if tries > 0 || rejoin == Some(Rejoin::Handoff) {
+                        tokio::time::sleep(wait.min(deadline - now)).await;
                     }
                     tries += 1;
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
@@ -1090,7 +1151,10 @@ fn run_connected(
                             break true;
                         }
                         let rem = info_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
+                        // While the host asks its user, its answer (a picture
+                        // or a close code) ends the wait, not this timer:
+                        // redialing would pop the question up again.
+                        if rem.is_zero() && !sh.waiting.load(Ordering::SeqCst) {
                             break false;
                         }
                         tokio::select! {
@@ -1100,7 +1164,7 @@ fn run_connected(
                             _ = new_conn.closed() => {
                                 break false;
                             }
-                            _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+                            _ = tokio::time::sleep(if rem.is_zero() { Duration::from_millis(100) } else { rem.min(Duration::from_millis(100)) }) => {}
                         }
                     };
                     if ready {
@@ -1128,7 +1192,7 @@ fn run_connected(
                 }
                 let Some((new_conn, new_send, new_read, new_video, new_uni)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
-                        log!("reconnect timed out after 45 s");
+                        log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         status(&format!("closed\t{}", tr("重连超时", "Reconnect timed out")));
                         crate::toolbar::closed(tr("重连超时，连接已断开", "Reconnect timed out; disconnected"));
                         tokio::time::sleep(CLOSED_NOTICE).await;
@@ -1538,6 +1602,7 @@ async fn stats_loop(
         None => None,
     };
     let mut probe_done = !probe;
+    let mut last_path = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
     for t in 1u64.. {
@@ -1560,7 +1625,11 @@ async fn stats_loop(
         let host = sh.host.lock().unwrap().take().unwrap_or_default();
         let inp = std::mem::take(&mut *sh.input_rtt.lock().unwrap());
         let k = std::mem::take(&mut *counters.lock().unwrap());
-        let (path, _, path_rtt) = net::selected_path(&conn);
+        let (path, path_addr, path_rtt) = net::selected_path(&conn);
+        if path_addr != last_path {
+            log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
+            last_path = path_addr;
+        }
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));
         // One way for a whole frame: its round trip minus the ack's way back.
@@ -1862,6 +1931,48 @@ mod tests {
         assert!(matches!(batch[2], Msg::MouseMove { x: 50, y: 50 }));
         assert!(matches!(batch[3], Msg::MouseButton { button: 0, down: false }));
         assert!(matches!(batch[4], Msg::MouseMove { x: 60, y: 60 }));
+    }
+
+    fn app_close(code: u32) -> ConnectionError {
+        ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: code.into(),
+            reason: Default::default(),
+        })
+    }
+
+    #[test]
+    fn rejoins_on_loss_and_handoff_but_not_on_the_hosts_reasons() {
+        assert_eq!(rejoin_for(&ConnectionError::TimedOut, false), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for(&ConnectionError::Reset, false), Some(Rejoin::Lost));
+        // The watchdog closes a silent connection itself.
+        assert_eq!(rejoin_for(&ConnectionError::LocallyClosed, true), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for(&ConnectionError::LocallyClosed, false), None);
+        assert_eq!(rejoin_for(&app_close(net::CLOSE_HANDOFF), false), Some(Rejoin::Handoff));
+        for code in [
+            net::CLOSE_DENIED,
+            net::CLOSE_NOT_MET,
+            net::CLOSE_BUSY,
+            net::CLOSE_LOCKED,
+            net::CLOSE_DISCONNECTED,
+            net::CLOSE_STOPPED,
+            net::CLOSE_SHUTDOWN,
+            net::CLOSE_NO_ANSWER,
+            0,
+        ] {
+            assert_eq!(rejoin_for(&app_close(code), false), None, "code {code}");
+        }
+        for code in [net::CLOSE_DENIED, net::CLOSE_BUSY, net::CLOSE_LOCKED, net::CLOSE_NO_ANSWER] {
+            assert_eq!(terminal_close_code(&app_close(code)), Some(code));
+        }
+        assert_eq!(terminal_close_code(&app_close(net::CLOSE_HANDOFF)), None);
+    }
+
+    #[test]
+    fn rejoin_backoff_is_short_and_bounded() {
+        let ms: Vec<u128> = (1..=6).map(|t| rejoin_backoff(t).as_millis()).collect();
+        assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
+        assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
+        assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
     }
 }
 

@@ -23,15 +23,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use egui::{Color32, TextureFilter, TextureId, TextureOptions, TextureWrapMode, ViewportId, epaint};
-use egui_winit::{
-    accesskit_winit,
-    winit::{
-        application::ApplicationHandler,
-        dpi::LogicalSize,
-        event::{DeviceEvent, DeviceId, WindowEvent},
-        event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-        window::{Theme, Window, WindowId},
-    },
+use egui_winit::winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    event::{DeviceEvent, DeviceId, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    window::{Theme, Window, WindowId},
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
@@ -98,13 +95,6 @@ pub struct Config {
 
 enum UserEvent {
     RequestRepaint { when: Instant },
-    AccessKit(accesskit_winit::Event),
-}
-
-impl From<accesskit_winit::Event> for UserEvent {
-    fn from(e: accesskit_winit::Event) -> Self {
-        Self::AccessKit(e)
-    }
 }
 
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -998,7 +988,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             let _ = proxy.send_event(UserEvent::RequestRepaint { when });
         });
 
-        let mut egui_state = egui_winit::State::new(
+        let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             ViewportId::ROOT,
             event_loop,
@@ -1006,7 +996,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             Some(Theme::Dark),
             Some(renderer.max_texture_side()),
         );
-        egui_state.init_accesskit(event_loop, &window, self.proxy.clone());
 
         let mut viewport_info = egui::ViewportInfo::default();
         egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, &window, true);
@@ -1057,19 +1046,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
         };
         match event {
             UserEvent::RequestRepaint { when } => host.schedule_repaint(when),
-            UserEvent::AccessKit(ev) => match ev.window_event {
-                accesskit_winit::WindowEvent::InitialTreeRequested => {
-                    host.egui_ctx.enable_accesskit();
-                    host.schedule_repaint(Instant::now());
-                }
-                accesskit_winit::WindowEvent::ActionRequested(req) => {
-                    host.egui_state.on_accesskit_action_request(req);
-                    host.schedule_repaint(Instant::now());
-                }
-                accesskit_winit::WindowEvent::AccessibilityDeactivated => {
-                    host.egui_ctx.disable_accesskit();
-                }
-            },
         }
     }
 

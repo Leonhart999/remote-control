@@ -92,6 +92,9 @@ pub struct PipeShared {
     /// Optional lightweight capture FPS cap from `Msg::Throttle` (`0` = full
     /// chosen fps, `>0` = throttle pacing without rebuilding the encoder).
     pub throttle_fps: AtomicU8,
+    /// The viewer is in the background (`Msg::Throttle` with `THROTTLE_AWAY`):
+    /// the picture pauses as for a public relay (`host::watch_path`).
+    pub viewer_away: AtomicBool,
     /// Optional single-window exclusive capture HWND (`0` = stream full monitor).
     pub target_window: AtomicU64,
     pub target_window_changed: AtomicBool,

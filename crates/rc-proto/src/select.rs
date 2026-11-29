@@ -1,0 +1,337 @@
+//! The path a connection's data takes, shared by the Windows app and Android.
+//!
+//! iroh asks [`Prefer`] when a path opens or closes, when a connection starts,
+//! and every second while connections exist (`vendor/iroh` patch). Paths are
+//! scored by round trip with the loss of the last few seconds counted in;
+//! direct paths win when about as good; public relays never carry data while
+//! anything else is open. A primary relay ([`set_primary`]), if set, carries
+//! the data whenever a relay does, while it works; when it fails the best
+//! other relay takes over, and the primary comes back after working again for
+//! [`PRIMARY_BACK_AFTER`].
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Mutex, RwLock},
+    time::{Duration, Instant},
+};
+
+use iroh::{
+    EndpointId,
+    RelayUrl,
+    endpoint::transports::{Addr, PathSelection, PathSelectionContext, PathSelector},
+};
+
+/// Each 1 % of packets lost on a path counts as 10 % more round trip.
+const LOSS_WEIGHT: f64 = 10.0;
+/// Loss is measured over this much recent time.
+const WINDOW: Duration = Duration::from_secs(4);
+/// Fewer packets than this in the window say nothing about loss yet.
+const WINDOW_SAMPLE: u64 = 20;
+/// A path that received nothing for this long is dead in all likelihood (each
+/// path is pinged every few seconds): it is only taken when nothing else is open.
+const STALE_AFTER: Duration = Duration::from_secs(8);
+/// The same for the paths of a session: both ends ping each of its paths
+/// (relay ones too) every 500 ms (`vendor/iroh` patch), so a relay that went
+/// dark is left within about 2.5 s, before the viewer gives the host up.
+const STALE_AFTER_SESSION: Duration = Duration::from_millis(1500);
+/// A path counts as clearly better only with a score lower by this share of
+/// the other's, and by at least `SWITCH_MIN`, so the choice does not flap.
+const SWITCH_SHARE: f64 = 0.10;
+const SWITCH_MIN: Duration = Duration::from_millis(5);
+/// The primary relay counts as failed with this much loss in the window.
+const PRIMARY_BAD_LOSS: f64 = 0.2;
+/// The primary relay takes the data back after working this long again.
+pub const PRIMARY_BACK_AFTER: Duration = Duration::from_secs(30);
+/// History of a path not seen for this long is dropped.
+const FORGET_AFTER: Duration = Duration::from_secs(60);
+
+static PRIMARY: RwLock<Vec<RelayUrl>> = RwLock::new(Vec::new());
+
+/// The primary relay (its addresses), or empty for none: then every
+/// connection takes the best relay.
+pub fn set_primary(relay: Vec<RelayUrl>) {
+    *PRIMARY.write().unwrap_or_else(|e| e.into_inner()) = relay;
+}
+
+pub fn primary() -> Vec<RelayUrl> {
+    PRIMARY.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether two relay URLs name the same relay (host and port; the
+/// certificate pin in the query aside).
+pub fn same_relay(a: &RelayUrl, b: &RelayUrl) -> bool {
+    a.host_str().map(|h| h.trim_end_matches('.')) == b.host_str().map(|h| h.trim_end_matches('.'))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Direct,
+    OwnRelay,
+    PublicRelay,
+}
+
+/// One open path as the choice sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate {
+    pub way: Way,
+    /// Round trip with loss counted in, in seconds: lower is better.
+    pub score: f64,
+    pub current: bool,
+    /// Received nothing for `STALE_AFTER` (`STALE_AFTER_SESSION` in a session).
+    pub stale: bool,
+    /// Through the primary relay.
+    pub primary: bool,
+    /// Not stale and loss below `PRIMARY_BAD_LOSS`.
+    pub healthy: bool,
+    /// For the primary: no failure of it seen for `PRIMARY_BACK_AFTER`.
+    pub settled: bool,
+}
+
+impl Candidate {
+    pub fn new(way: Way, score: f64, current: bool) -> Self {
+        Candidate { way, score, current, stale: false, primary: false, healthy: true, settled: true }
+    }
+}
+
+/// Whether `a` is clearly better than `b`.
+fn clearly_better(a: f64, b: f64) -> bool {
+    a + (b * SWITCH_SHARE).max(SWITCH_MIN.as_secs_f64()) < b
+}
+
+/// The path to carry the data: see the module docs.
+pub fn choose(c: &[Candidate]) -> Option<usize> {
+    let pick_from = |keep: &dyn Fn(&Candidate) -> bool| -> Vec<usize> { (0..c.len()).filter(|&i| keep(&c[i])).collect() };
+    // Live, not public, and not a primary that failed (or did so lately and
+    // carries nothing now); else less picky.
+    let mut pool = pick_from(&|x| {
+        x.way != Way::PublicRelay && !x.stale && !(x.primary && (!x.healthy || (!x.settled && !x.current)))
+    });
+    if pool.is_empty() {
+        pool = pick_from(&|x| x.way != Way::PublicRelay && !x.stale);
+    }
+    if pool.is_empty() {
+        pool = pick_from(&|x| x.way != Way::PublicRelay);
+    }
+    if pool.is_empty() {
+        pool = (0..c.len()).collect();
+    }
+    let lowest = |ix: &mut dyn Iterator<Item = usize>| ix.min_by(|&a, &b| c[a].score.total_cmp(&c[b].score));
+    let mut pick = lowest(&mut pool.iter().copied())?;
+    if c[pick].way != Way::Direct
+        && let Some(d) = lowest(&mut pool.iter().copied().filter(|&i| c[i].way == Way::Direct))
+        && !clearly_better(c[pick].score, c[d].score)
+    {
+        pick = d;
+    }
+    if let Some(cur) = pool.iter().copied().find(|&i| c[i].current) {
+        let to_direct = c[pick].way == Way::Direct && c[cur].way != Way::Direct && !clearly_better(c[cur].score, c[pick].score);
+        if !clearly_better(c[pick].score, c[cur].score) && !to_direct {
+            pick = cur;
+        }
+    }
+    // A relay carries the data: the primary one while it works.
+    if c[pick].way == Way::OwnRelay
+        && let Some(p) = pool.iter().copied().find(|&i| c[i].primary && c[i].healthy && (c[i].current || c[i].settled))
+    {
+        pick = p;
+    }
+    Some(pick)
+}
+
+#[derive(Debug)]
+struct Track {
+    /// (time, packets sent, packets lost) over the last `WINDOW`.
+    samples: VecDeque<(Instant, u64, u64)>,
+    rx: u64,
+    rx_at: Instant,
+    seen: Instant,
+}
+
+/// The path selector set on every endpoint; see the module docs.
+#[derive(Debug)]
+pub struct Prefer {
+    is_public: fn(&RelayUrl) -> bool,
+    tracks: Mutex<HashMap<u64, Track>>,
+    /// When the primary relay was last seen failing.
+    primary_bad_at: Mutex<Option<Instant>>,
+    /// When each remote was last seen with a path through the primary relay:
+    /// one that had it and lost it counts as the primary failing (the dead path
+    /// is closed, see `vendor/iroh` `close_dead_paths`).
+    primary_seen: Mutex<HashMap<EndpointId, Instant>>,
+}
+
+impl Prefer {
+    /// `is_public`: whether a relay is one of the public ones.
+    pub fn new(is_public: fn(&RelayUrl) -> bool) -> Self {
+        Prefer { is_public, tracks: Mutex::new(HashMap::new()), primary_bad_at: Mutex::new(None), primary_seen: Mutex::new(HashMap::new()) }
+    }
+}
+
+impl PathSelector for Prefer {
+    fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+        let now = Instant::now();
+        let current = ctx.current();
+        let primary = primary();
+        let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut paths = Vec::new();
+        let mut cands: Vec<Candidate> = Vec::new();
+        let mut remote = None;
+        for psd in ctx.paths() {
+            let Some(s) = psd.stats() else { continue };
+            // A path noq already dropped (all zero).
+            if s.cwnd == 0 && s.rtt.is_zero() {
+                continue;
+            }
+            let (way, is_primary) = match psd.network_path().remote() {
+                Addr::Relay(url, _) if (self.is_public)(&url) => (Way::PublicRelay, false),
+                Addr::Relay(url, id) => {
+                    remote = Some(id);
+                    (Way::OwnRelay, primary.iter().any(|p| same_relay(p, &url)))
+                }
+                _ => (Way::Direct, false),
+            };
+            let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
+            let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
+            let rx = s.udp_rx.datagrams;
+            let t = tracks.entry(psd.path_key()).or_insert_with(|| Track {
+                samples: VecDeque::new(),
+                rx,
+                rx_at: now,
+                seen: now,
+            });
+            t.seen = now;
+            if rx != t.rx {
+                t.rx = rx;
+                t.rx_at = now;
+            }
+            t.samples.push_back((now, sent, lost));
+            while t.samples.len() > 2 && t.samples.front().is_some_and(|f| now.duration_since(f.0) > WINDOW) {
+                t.samples.pop_front();
+            }
+            let (_, sent0, lost0) = *t.samples.front().expect("just pushed");
+            let d_sent = sent.saturating_sub(sent0);
+            let loss = if d_sent >= WINDOW_SAMPLE { lost.saturating_sub(lost0) as f64 / d_sent as f64 } else { 0.0 };
+            let stale_after = if psd.fast_failover() { STALE_AFTER_SESSION } else { STALE_AFTER };
+            let stale = now.duration_since(t.rx_at) >= stale_after;
+            let healthy = !stale && loss < PRIMARY_BAD_LOSS;
+            cands.push(Candidate {
+                way,
+                score: s.rtt.as_secs_f64() * (1.0 + LOSS_WEIGHT * loss),
+                current: Some(psd.network_path()) == current,
+                stale,
+                primary: is_primary,
+                healthy,
+                settled: true,
+            });
+            paths.push(psd);
+        }
+        tracks.retain(|_, t| now.duration_since(t.seen) < FORGET_AFTER);
+        drop(tracks);
+        // The primary failing anywhere (on any connection) holds it back for a while.
+        let mut bad_at = self.primary_bad_at.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.primary_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let lost_primary = match remote {
+            Some(r) if cands.iter().any(|c| c.primary) => {
+                seen.insert(r, now);
+                false
+            }
+            Some(r) => !primary.is_empty() && seen.get(&r).is_some_and(|t| now.duration_since(*t) < FORGET_AFTER),
+            None => false,
+        };
+        seen.retain(|_, t| now.duration_since(*t) < FORGET_AFTER);
+        drop(seen);
+        if lost_primary || cands.iter().any(|c| c.primary && !c.healthy) {
+            *bad_at = Some(now);
+        }
+        let settled = bad_at.is_none_or(|t| now.duration_since(t) >= PRIMARY_BACK_AFTER);
+        drop(bad_at);
+        for c in cands.iter_mut().filter(|c| c.primary) {
+            c.settled = settled;
+        }
+        let mut selection = PathSelection::none();
+        if let Some(i) = choose(&cands)
+            && !cands[i].current
+        {
+            selection.set(&paths[i]);
+        }
+        selection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Candidate, Way, choose};
+
+    fn c(way: Way, ms: f64, current: bool) -> Candidate {
+        Candidate::new(way, ms / 1000.0, current)
+    }
+
+    fn p(ms: f64, current: bool, healthy: bool, settled: bool) -> Candidate {
+        Candidate { primary: true, healthy, settled, ..c(Way::OwnRelay, ms, current) }
+    }
+
+    #[test]
+    fn the_better_path_wins_whatever_its_kind() {
+        let slow_direct = [c(Way::OwnRelay, 200.0, true), c(Way::Direct, 2980.0, false)];
+        assert_eq!(choose(&slow_direct), Some(0), "a 3 s direct path does not beat a 200 ms relay");
+        let fast_direct = [c(Way::OwnRelay, 200.0, true), c(Way::Direct, 60.0, false)];
+        assert_eq!(choose(&fast_direct), Some(1));
+        let from_slow_direct = [c(Way::Direct, 2980.0, true), c(Way::OwnRelay, 200.0, false)];
+        assert_eq!(choose(&from_slow_direct), Some(1), "leaves a direct path that turned slow");
+    }
+
+    #[test]
+    fn about_as_good_goes_direct_and_otherwise_stays() {
+        let close = [c(Way::OwnRelay, 200.0, true), c(Way::Direct, 210.0, false)];
+        assert_eq!(choose(&close), Some(1), "about as good: direct, which costs the relay nothing");
+        let stay = [c(Way::Direct, 200.0, true), c(Way::OwnRelay, 190.0, false)];
+        assert_eq!(choose(&stay), Some(0), "10 ms less is not clearly better");
+        let two_direct = [c(Way::Direct, 100.0, true), c(Way::Direct, 96.0, false)];
+        assert_eq!(choose(&two_direct), Some(0), "no flapping between direct paths");
+        let first = [c(Way::OwnRelay, 200.0, false), c(Way::Direct, 205.0, false)];
+        assert_eq!(choose(&first), Some(1));
+    }
+
+    #[test]
+    fn a_public_relay_only_while_nothing_else_is_open() {
+        let only = [c(Way::PublicRelay, 300.0, true)];
+        assert_eq!(choose(&only), Some(0));
+        let slower_own = [c(Way::PublicRelay, 150.0, true), c(Way::OwnRelay, 400.0, false)];
+        assert_eq!(choose(&slower_own), Some(1));
+        assert_eq!(choose(&[]), None);
+    }
+
+    #[test]
+    fn without_a_primary_the_best_relay_wins() {
+        let v = [c(Way::OwnRelay, 200.0, true), c(Way::OwnRelay, 60.0, false)];
+        assert_eq!(choose(&v), Some(1), "a clearly faster relay takes over mid-session");
+        let v = [c(Way::OwnRelay, 100.0, true), c(Way::OwnRelay, 95.0, false)];
+        assert_eq!(choose(&v), Some(0), "no flapping between about equal relays");
+    }
+
+    #[test]
+    fn a_dead_path_loses_to_a_live_one() {
+        let dead = Candidate { stale: true, ..c(Way::Direct, 3.0, true) };
+        assert_eq!(choose(&[dead, c(Way::OwnRelay, 120.0, false)]), Some(1));
+        assert_eq!(choose(&[dead]), Some(0), "still taken when nothing else is open");
+    }
+
+    #[test]
+    fn the_primary_relay_carries_the_data_while_it_works() {
+        let v = [c(Way::OwnRelay, 40.0, true), p(200.0, false, true, true)];
+        assert_eq!(choose(&v), Some(1), "the primary even though slower");
+        let v = [p(200.0, true, true, false), c(Way::OwnRelay, 40.0, false)];
+        assert_eq!(choose(&v), Some(0), "stays on the primary");
+        let v = [p(200.0, true, false, false), c(Way::OwnRelay, 400.0, false)];
+        assert_eq!(choose(&v), Some(1), "a failed primary rolls to another relay");
+        let v = [c(Way::OwnRelay, 400.0, true), p(200.0, false, true, false)];
+        assert_eq!(choose(&v), Some(0), "back only after working for a while");
+        let v = [c(Way::OwnRelay, 400.0, true), p(200.0, false, true, true)];
+        assert_eq!(choose(&v), Some(1), "then back");
+        let v = [p(200.0, true, true, true), c(Way::Direct, 5.0, false)];
+        assert_eq!(choose(&v), Some(1), "a direct path still wins");
+        let v = [p(200.0, true, false, false)];
+        assert_eq!(choose(&v), Some(0), "a failed primary that is all there is");
+    }
+}

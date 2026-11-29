@@ -12,7 +12,6 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     endpoint::{
         Connection, IdleTimeout, QuicTransportConfig, presets,
-        transports::{Addr, PathSelection, PathSelectionContext, PathSelectionData, PathSelector},
     },
 };
 
@@ -55,6 +54,17 @@ pub const SEND_BUFFER: usize = 4 * 1024 * 1024;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
 
+/// The node's own endpoint (lobby links, keepers, and the host side of
+/// sessions) pings far less: a lobby link pinging every second kept phones
+/// awake all day. iroh still pings every path each 5 s on its own
+/// (`HEARTBEAT_INTERVAL`), which keeps NAT bindings and relay paths alive, so
+/// this mostly stops the extra connection-level pings. A device that vanishes
+/// drops off the list after `MEET_IDLE_TIMEOUT`. Sessions and terminals are
+/// dialed from their own endpoints with `transport_config()`, and QUIC uses the
+/// shorter idle timeout of the two ends, so they keep 10 s and the dialer's 1 s pings.
+pub const MEET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
+
 /// Application close codes on the desktop connection (0 is a normal end).
 /// The host has not met the viewer (no connection code, not on its LAN, not
 /// in its device list).
@@ -79,13 +89,79 @@ pub const CLOSE_HANDOFF: u32 = 10;
 
 /// BBR (phase 0: far less queueing than Cubic on WiFi) kept from collapsing
 /// on a still screen (see `cc`), and a datagram queue that never drops a key frame.
+/// Desktop sessions (and only they: an idle lobby link would ping all day) also
+/// get fast direct-path failover, so a dead direct path hands over to the
+/// relay in about 2 s (see `vendor/iroh/PATCHES.md`).
 pub fn transport_config() -> QuicTransportConfig {
+    transport(IDLE_TIMEOUT, KEEP_ALIVE)
+}
+
+/// For the node's endpoint, see [`MEET_IDLE_TIMEOUT`].
+pub fn meet_transport_config() -> QuicTransportConfig {
+    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE)
+}
+
+fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
+    iroh::endpoint::set_fast_failover_alpns([crate::proto::ALPN.to_vec()]);
     QuicTransportConfig::builder()
+        .initial_rtt(Duration::from_millis(150))
         .congestion_controller_factory(crate::cc::factory())
         .datagram_send_buffer_size(SEND_BUFFER)
-        .max_idle_timeout(Some(IdleTimeout::try_from(IDLE_TIMEOUT).expect("a few seconds fit")))
-        .keep_alive_interval(KEEP_ALIVE)
+        .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
+        .keep_alive_interval(keep_alive)
         .build()
+}
+
+/// Wait briefly for a relay connection when dialing without any direct IP addresses,
+/// so QUIC's initial RTT timer does not absorb the relay TLS/auth setup latency.
+pub async fn wait_relay_if_needed(ep: &Endpoint, has_direct: bool, has_relay: bool) {
+    if !has_direct && has_relay {
+        let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
+    }
+}
+
+/// Fast-drop, single-spike-resistant RTT filter (ms) for lobby and status display.
+#[derive(Clone, Debug, Default)]
+pub struct FastRtt {
+    value: Option<f64>,
+    prev_high: Option<f64>,
+}
+
+impl FastRtt {
+    pub fn push(&mut self, sample_ms: f64) -> f64 {
+        if !sample_ms.is_finite() || sample_ms <= 0.0 {
+            return self.value.unwrap_or(0.0);
+        }
+        let next = match self.value {
+            None => {
+                self.prev_high = None;
+                sample_ms
+            }
+            Some(cur) if sample_ms <= cur => {
+                self.prev_high = None;
+                let w = if sample_ms < cur * 0.5 { 0.8 } else { 0.65 };
+                w * sample_ms + (1.0 - w) * cur
+            }
+            Some(cur) => match self.prev_high {
+                None => {
+                    self.prev_high = Some(sample_ms);
+                    cur
+                }
+                Some(prev) => {
+                    let sustained = sample_ms.min(prev);
+                    self.prev_high = Some(sample_ms);
+                    0.25 * sustained + 0.75 * cur
+                }
+            },
+        };
+        self.value = Some(next);
+        next
+    }
+
+    pub fn reset(&mut self) {
+        self.value = None;
+        self.prev_high = None;
+    }
 }
 
 /// Which relays an endpoint keeps a connection to (its home is the fastest).
@@ -101,6 +177,9 @@ pub struct Relays {
     pub theirs: Vec<RelayUrl>,
     /// Sent to every self-hosted relay: a device proof, for a session key (see `ident`).
     pub token: Option<String>,
+    /// Stay connected to every own relay (the node), not only to the home
+    /// one: other devices reach this computer through any of them.
+    pub keep: bool,
 }
 
 impl Relays {
@@ -115,7 +194,7 @@ impl Relays {
         };
         let mut v: Vec<RelayConfig> = Vec::new();
         if !self.own.is_empty() {
-            v.extend(self.own.iter().map(config));
+            v.extend(self.own.iter().map(|u| if self.keep { config(u).keep_connected() } else { config(u) }));
         } else if self.public {
             v.extend(public_relays().into_iter().map(RelayConfig::from));
         }
@@ -128,105 +207,29 @@ impl Relays {
     }
 }
 
-/// Each 1 % of packets lost on a path counts as 10 % more round trip.
-const LOSS_WEIGHT: f64 = 10.0;
-/// Fewer packets than this say nothing about a path's loss yet.
-const LOSS_SAMPLE: u64 = 50;
-/// A path counts as clearly better only with a score lower by this share
-/// of the other's, and by at least `SWITCH_MIN`, so the choice does not flap.
-const SWITCH_SHARE: f64 = 0.10;
-const SWITCH_MIN: Duration = Duration::from_millis(5);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Way {
-    Direct,
-    OwnRelay,
-    PublicRelay,
+/// Whether `url` is one of the public relays (for the path selector).
+fn is_public(url: &RelayUrl) -> bool {
+    public_index(url).is_some()
 }
 
-/// One open path as the choice sees it.
-#[derive(Clone, Copy, Debug)]
-struct Candidate {
-    way: Way,
-    /// Round trip with loss counted in, in seconds: lower is better.
-    score: f64,
-    current: bool,
+/// The primary relay (its addresses) for the path choice; empty for none
+/// (`rc_proto::select`). Set from the settings by the node and the viewer.
+pub fn set_primary(relay: Vec<RelayUrl>) {
+    rc_proto::select::set_primary(relay);
 }
 
-/// Whether `a` is clearly better than `b`.
-fn clearly_better(a: f64, b: f64) -> bool {
-    a + (b * SWITCH_SHARE).max(SWITCH_MIN.as_secs_f64()) < b
-}
-
-/// The path to carry the data (`target-plan` 1, 5.2): the best score among
-/// direct paths and self-hosted relays, a direct one when about as good (it
-/// costs the relay nothing), the current one unless another is clearly
-/// better. A public relay only while nothing else is open: it helps two
-/// devices meet and never carries a session (see `host`).
-fn choose(c: &[Candidate]) -> Option<usize> {
-    let pool: Vec<usize> = match (0..c.len()).filter(|&i| c[i].way != Way::PublicRelay).collect::<Vec<_>>() {
-        v if v.is_empty() => (0..c.len()).collect(),
-        v => v,
-    };
-    let lowest = |ix: &mut dyn Iterator<Item = usize>| ix.min_by(|&a, &b| c[a].score.total_cmp(&c[b].score));
-    let mut pick = lowest(&mut pool.iter().copied())?;
-    if c[pick].way != Way::Direct
-        && let Some(d) = lowest(&mut pool.iter().copied().filter(|&i| c[i].way == Way::Direct))
-        && !clearly_better(c[pick].score, c[d].score)
-    {
-        pick = d;
-    }
-    if let Some(cur) = pool.iter().copied().find(|&i| c[i].current) {
-        let to_direct = c[pick].way == Way::Direct && c[cur].way != Way::Direct && !clearly_better(c[cur].score, c[pick].score);
-        if !clearly_better(c[pick].score, c[cur].score) && !to_direct {
-            pick = cur;
-        }
-    }
-    Some(pick)
-}
-
-fn score(s: &iroh::endpoint::PathStats) -> f64 {
-    let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
-    let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
-    let loss = if sent >= LOSS_SAMPLE { lost as f64 / sent as f64 } else { 0.0 };
-    s.rtt.as_secs_f64() * (1.0 + LOSS_WEIGHT * loss)
-}
-
-/// iroh asks this whenever a path opens or closes and when a connection
-/// starts; see `choose`. iroh's own choice ranks only by round trip with
-/// every relay alike, so a public relay could carry a session, and its
-/// direct-first bias kept a direct path of 3 s over a relay of 200 ms.
-#[derive(Debug)]
-struct Prefer;
-
-impl PathSelector for Prefer {
-    fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
-        let current = ctx.current();
-        let mut paths: Vec<PathSelectionData<'_>> = Vec::new();
-        let mut cands: Vec<Candidate> = Vec::new();
-        for psd in ctx.paths() {
-            let Some(stats) = psd.stats() else { continue };
-            let way = match psd.network_path().remote() {
-                Addr::Relay(url, _) if public_index(&url).is_none() => Way::OwnRelay,
-                Addr::Relay(..) => Way::PublicRelay,
-                _ => Way::Direct,
-            };
-            let is_current = Some(psd.network_path()) == current;
-            cands.push(Candidate { way, score: score(&stats), current: is_current });
-            paths.push(psd);
-        }
-        let mut selection = PathSelection::none();
-        if let Some(i) = choose(&cands)
-            && !cands[i].current
-        {
-            selection.set(&paths[i]);
-        }
-        selection
-    }
-}
-
+/// An endpoint for dialing one session or terminal (the viewer, `exec`).
 pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<Endpoint> {
-    let mut b = builder(secret, &[ALPN, crate::meet::ALPN, crate::term::ALPN]);
+    bind(secret, relays, ip, transport_config()).await
+}
+
+/// The node's long-lived endpoint: lobby links, and the host side of sessions.
+pub async fn node_endpoint(secret: SecretKey, relays: &Relays) -> Result<Endpoint> {
+    bind(secret, relays, true, meet_transport_config()).await
+}
+
+async fn bind(secret: SecretKey, relays: &Relays, ip: bool, transport: QuicTransportConfig) -> Result<Endpoint> {
+    let mut b = builder(secret, &[ALPN, crate::meet::ALPN, crate::term::ALPN], transport);
     // No relay of its own: an empty map, not RelayMode::Disabled, which
     // would also refuse the other side's relay named in a connection code.
     let map = relays.map().unwrap_or_else(iroh::RelayMap::empty);
@@ -237,13 +240,13 @@ pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<En
     b.bind().await.map_err(|e| anyhow!("bind: {e:#}"))
 }
 
-fn builder(secret: SecretKey, alpns: &[&[u8]]) -> iroh::endpoint::Builder {
+fn builder(secret: SecretKey, alpns: &[&[u8]], transport: QuicTransportConfig) -> iroh::endpoint::Builder {
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(alpns.iter().map(|a| a.to_vec()).collect())
-        .transport_config(transport_config())
+        .transport_config(transport)
         .ca_tls_config(rc_relay::tls::ca())
-        .path_selector(Arc::new(Prefer));
+        .path_selector(Arc::new(rc_proto::select::Prefer::new(is_public)));
     match ipv6_detour() {
         Some(src) => {
             log!("IPv6 to the internet leaves from {src}, not a public address of this computer (a gateway in between, such as a proxy router): no IPv6 for direct connections");
@@ -278,11 +281,6 @@ fn is_public_v6(ip: &std::net::Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xe000) == 0x2000
 }
 
-/// Whether the endpoint is connected to one of `relays` now.
-pub fn connected_to(ep: &Endpoint, relays: &[RelayUrl]) -> bool {
-    use iroh::Watcher;
-    ep.home_relay_status().get().iter().any(|s| s.is_connected() && relays.contains(s.url()))
-}
 
 /// The relay this endpoint is reachable through now, if any.
 pub fn home_relay(ep: &Endpoint) -> Option<RelayUrl> {
@@ -419,13 +417,94 @@ pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
     })
 }
 
-/// Congestion state of the selected path: (window bytes, bandwidth estimate
-/// bits/s, packets lost so far, congestion events so far).
+/// A LAN address the connection reaches the other side on: the selected path
+/// if it is one, else any other live direct path to a LAN address. A device
+/// on the LAN stays "on the LAN" while the selector briefly prefers another
+/// path (a relay at the start, or a public relay path opened alongside).
+pub fn lan_addr(conn: &Connection) -> Option<SocketAddr> {
+    let paths = conn.paths();
+    let lan = |a: &TransportAddr| match a {
+        TransportAddr::Ip(sa) if is_lan(sa.ip()) || on_own_link(sa.ip()) => Some(*sa),
+        _ => None,
+    };
+    paths
+        .iter()
+        .filter(|p| p.is_selected())
+        .find_map(|p| lan(p.remote_addr()))
+        .or_else(|| paths.iter().filter(|p| p.stats().cwnd > 0).find_map(|p| lan(p.remote_addr())))
+}
+
+/// The connection's paths for a log line: address, `*` for the selected one,
+/// and the congestion window (0 once closed).
+pub fn describe_paths(conn: &Connection) -> String {
+    let paths = conn.paths();
+    let v: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let a = match p.remote_addr() {
+                TransportAddr::Ip(sa) => sa.to_string(),
+                TransportAddr::Relay(u) => format!("relay {u}"),
+                other => format!("{other:?}"),
+            };
+            format!("{}{a} cwnd {}", if p.is_selected() { "*" } else { "" }, p.stats().cwnd)
+        })
+        .collect();
+    if v.is_empty() { "no paths".into() } else { v.join(", ") }
+}
+
+/// Waits up to `limit` for the connection to have a LAN path (`lan_addr`):
+/// a device dialing over its relay and the LAN at once may finish the
+/// handshake on the relay, and the LAN path opens a moment later.
+pub async fn wait_lan_addr(conn: &Connection, limit: Duration) -> Option<SocketAddr> {
+    let until = tokio::time::Instant::now() + limit;
+    loop {
+        if let Some(a) = lan_addr(conn) {
+            return Some(a);
+        }
+        if tokio::time::Instant::now() >= until || conn.close_reason().is_some() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Congestion state of the path carrying the data: (window bytes, bandwidth
+/// estimate bits/s, packets lost so far, congestion events so far). The
+/// selected path, unless noq already dropped it (all zero): then the live path
+/// that sent the most.
 pub fn path_congestion(conn: &Connection) -> Option<(u64, Option<u64>, u64, u64)> {
     let paths = conn.paths();
-    let p = paths.iter().find(|p| p.is_selected())?;
-    let s = p.stats();
+    let live: Vec<_> = paths.iter().map(|p| (p.is_selected(), p.stats())).filter(|(_, s)| s.cwnd > 0).collect();
+    let (_, s) = live.iter().find(|(sel, _)| *sel).or_else(|| live.iter().max_by_key(|(_, s)| s.sent_bytes))?;
     Some((s.cwnd, s.bandwidth_estimate, s.lost_packets, s.congestion_events))
+}
+
+/// Whether a global IPv6 address is on one of this computer's own on-link
+/// prefixes: a device on the same home network reached over IPv6 (often the
+/// path QUIC picks there) is on the LAN, though its address is public. The
+/// interface list is read at most every 5 s.
+pub fn on_own_link(ip: IpAddr) -> bool {
+    let IpAddr::V6(v6) = ip else { return false };
+    if (v6.segments()[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    static NETS: std::sync::Mutex<Option<(std::time::Instant, Vec<(std::net::Ipv6Addr, u8)>)>> = std::sync::Mutex::new(None);
+    let mut nets = NETS.lock().unwrap();
+    if nets.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
+        let list = netdev::get_interfaces()
+            .into_iter()
+            .filter(|i| i.is_up() && !i.is_loopback())
+            .flat_map(|i| i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())))
+            .filter(|(a, len)| (a.segments()[0] & 0xe000) == 0x2000 && (48..=64).contains(len))
+            .collect();
+        *nets = Some((std::time::Instant::now(), list));
+    }
+    nets.as_ref().is_some_and(|(_, list)| list.iter().any(|(a, len)| same_prefix(*a, v6, *len)))
+}
+
+fn same_prefix(a: std::net::Ipv6Addr, b: std::net::Ipv6Addr, len: u8) -> bool {
+    let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+    u128::from(a) & mask == u128::from(b) & mask
 }
 
 pub fn is_lan(ip: IpAddr) -> bool {
@@ -446,42 +525,19 @@ pub fn dial_addr(id: EndpointId, ips: &[SocketAddr], relays: &[RelayUrl]) -> End
     EndpointAddr::from_parts(id, t)
 }
 
+
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, Way, choose};
-
-    fn c(way: Way, ms: f64, current: bool) -> Candidate {
-        Candidate { way, score: ms / 1000.0, current }
-    }
+    use super::*;
 
     #[test]
-    fn the_better_path_wins_whatever_its_kind() {
-        let slow_direct = [c(Way::OwnRelay, 200.0, true), c(Way::Direct, 2980.0, false)];
-        assert_eq!(choose(&slow_direct), Some(0), "a 3 s direct path does not beat a 200 ms relay");
-        let fast_direct = [c(Way::OwnRelay, 200.0, true), c(Way::Direct, 60.0, false)];
-        assert_eq!(choose(&fast_direct), Some(1));
-        let from_slow_direct = [c(Way::Direct, 2980.0, true), c(Way::OwnRelay, 200.0, false)];
-        assert_eq!(choose(&from_slow_direct), Some(1), "leaves a direct path that turned slow");
-    }
-
-    #[test]
-    fn about_as_good_goes_direct_and_otherwise_stays() {
-        let close = [c(Way::OwnRelay, 200.0, true), c(Way::Direct, 210.0, false)];
-        assert_eq!(choose(&close), Some(1), "about as good: direct, which costs the relay nothing");
-        let stay = [c(Way::Direct, 200.0, true), c(Way::OwnRelay, 190.0, false)];
-        assert_eq!(choose(&stay), Some(0), "10 ms less is not clearly better");
-        let two_direct = [c(Way::Direct, 100.0, true), c(Way::Direct, 96.0, false)];
-        assert_eq!(choose(&two_direct), Some(0), "no flapping between direct paths");
-        let first = [c(Way::OwnRelay, 200.0, false), c(Way::Direct, 205.0, false)];
-        assert_eq!(choose(&first), Some(1));
-    }
-
-    #[test]
-    fn a_public_relay_only_while_nothing_else_is_open() {
-        let only = [c(Way::PublicRelay, 300.0, true)];
-        assert_eq!(choose(&only), Some(0));
-        let slower_own = [c(Way::PublicRelay, 150.0, true), c(Way::OwnRelay, 400.0, false)];
-        assert_eq!(choose(&slower_own), Some(1));
-        assert_eq!(choose(&[]), None);
+    fn same_prefix_matches_the_home_64() {
+        let a: std::net::Ipv6Addr = "240e:3bd:32a0:1340:1::5".parse().unwrap();
+        let b: std::net::Ipv6Addr = "240e:3bd:32a0:1340:6ea9:960c:2d52:d17b".parse().unwrap();
+        let c: std::net::Ipv6Addr = "240e:3bd:32a0:1341::1".parse().unwrap();
+        assert!(same_prefix(a, b, 64));
+        assert!(!same_prefix(a, c, 64));
+        assert!(same_prefix(a, c, 56));
+        assert!(!on_own_link("192.168.1.5".parse().unwrap()));
     }
 }

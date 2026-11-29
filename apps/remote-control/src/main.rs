@@ -252,11 +252,11 @@ fn main() -> Result<()> {
     if needs_parent_console() {
         attach_parent_console();
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<tracing_subscriber::filter::LevelFilter>().ok())
+        .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
+    tracing_subscriber::fmt().with_max_level(level).init();
     stats::now_us();
     setup_process();
     if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() != Some("apply-update") {
