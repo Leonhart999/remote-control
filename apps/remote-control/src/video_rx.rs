@@ -93,6 +93,11 @@ pub struct Reorder {
     behind: BTreeMap<u32, Instant>,
     /// Frames asked for again.
     asked: HashSet<u32>,
+    /// Incomplete frames that may be a keyframe (shard 0 parsed `key == true`,
+    /// or shard 0 is missing on a multi-shard frame while waiting for a keyframe).
+    key_candidates: HashSet<u32>,
+    /// Frames confirmed via shard 0 not to be keyframes.
+    non_key_frames: HashSet<u32>,
     newest: Option<u32>,
     /// Frames asked for again so far, and of those completed in time.
     pub resend_asked: u64,
@@ -102,16 +107,50 @@ pub struct Reorder {
 /// More frames than this missing at once (an outage, not a loss): a key
 /// frame costs less than sending them all again.
 const BEHIND_MAX: u32 = 8;
+/// Minimum data shard count to treat a frame with a missing shard 0 as a
+/// potential keyframe while `need_key` is active.
+const KEY_CANDIDATE_MIN_SHARDS: u16 = 4;
 
 impl Reorder {
     /// A shard of `frame` arrived.
     pub fn on_shard(&mut self, frame: u32, now: Instant) {
+        self.on_shard_meta(frame, 0, 1, None, now);
+    }
+
+    /// A shard of `frame` arrived, with optional keyframe hint parsed from shard 0.
+    pub fn on_shard_meta(
+        &mut self,
+        frame: u32,
+        shard_index: u16,
+        data_shards: u16,
+        key_hint: Option<bool>,
+        now: Instant,
+    ) {
         self.first_seen.get_or_insert(now);
         if self.next.is_some_and(|n| frame < n) || self.pending.contains_key(&frame) {
             return;
         }
-        self.incomplete.insert(frame, now);
+        match key_hint {
+            Some(true) => {
+                self.non_key_frames.remove(&frame);
+                self.key_candidates.insert(frame);
+            }
+            Some(false) => {
+                self.key_candidates.remove(&frame);
+                self.non_key_frames.insert(frame);
+            }
+            None if shard_index > 0 && data_shards >= KEY_CANDIDATE_MIN_SHARDS && !self.non_key_frames.contains(&frame) => {
+                self.key_candidates.insert(frame);
+            }
+            None => {}
+        }
+        // While waiting for a keyframe, skip tracking confirmed P-frames in `incomplete`
+        // so they neither trigger useless resends nor trip `stuck` and wipe an in-flight keyframe.
+        if !(self.need_key && self.non_key_frames.contains(&frame)) {
+            self.incomplete.insert(frame, now);
+        }
         if let Some(n) = self.next
+            && !self.need_key
             && self.newest.is_none_or(|m| frame > m)
             && frame - n <= BEHIND_MAX
         {
@@ -128,9 +167,26 @@ impl Reorder {
 
     /// Frames to ask the host for again now.
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
-        if !self.resend || self.need_key {
+        if !self.resend {
             self.behind.clear();
             return Vec::new();
+        }
+        if self.need_key {
+            self.behind.clear();
+            let mut out = Vec::new();
+            for (&f, &t) in &self.incomplete {
+                if !self.key_candidates.contains(&f) || self.asked.contains(&f) {
+                    continue;
+                }
+                let newer_arrived = self.newest.is_some_and(|m| m > f);
+                let wait = if newer_arrived { RESEND_AFTER } else { TAIL_WAIT };
+                if now.duration_since(t) >= wait {
+                    out.push(f);
+                }
+            }
+            self.asked.extend(&out);
+            self.resend_asked += out.len() as u64;
+            return out;
         }
         if let Some(n) = self.next {
             self.behind.retain(|f, _| *f >= n);
@@ -169,6 +225,8 @@ impl Reorder {
     pub fn push(&mut self, frame: u32, d: Delivered, now: Instant) -> Vec<Delivered> {
         self.incomplete.remove(&frame);
         self.behind.remove(&frame);
+        self.key_candidates.remove(&frame);
+        self.non_key_frames.remove(&frame);
         if self.asked.remove(&frame) {
             self.resend_saved += 1;
         }
@@ -239,6 +297,8 @@ impl Reorder {
             self.incomplete.clear();
             self.behind.clear();
             self.asked.clear();
+            self.key_candidates.clear();
+            self.non_key_frames.clear();
             self.gap_since = None;
         }
         let no_start = self.next.is_none() && self.first_seen.is_some_and(|t| now.duration_since(t) > STUCK_WAIT);
@@ -387,8 +447,13 @@ pub async fn run(
                 }
                 total += d.len() as u64;
                 let now = Instant::now();
-                if let Some((h, _)) = ShardHeader::parse(&d) {
-                    ro.on_shard(h.frame, now);
+                if let Some((h, payload)) = ShardHeader::parse(&d) {
+                    let key_hint = if h.index == 0 {
+                        FrameHeader::parse(payload).map(|(fh, _)| fh.key)
+                    } else {
+                        None
+                    };
+                    ro.on_shard_meta(h.frame, h.index, h.data, key_hint, now);
                     if h.index == 0 || h.index == h.data {
                         let mut k = counters.lock().unwrap();
                         if h.data >= k.largest {
@@ -695,5 +760,35 @@ mod tests {
         r.push(2, frame(true), t);
         assert!(!r.tick(t + Duration::from_millis(500)));
         assert_eq!(r.lost, 0);
+    }
+
+    #[test]
+    fn keyframe_shards_are_resent_while_waiting_for_keyframe() {
+        let mut r = resending(20);
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame(true), t);
+        // Trigger need_key via lost frame 1.
+        r.on_shard(2, ms(1));
+        r.push(2, frame(false), ms(1));
+        assert_eq!(r.resends(ms(5)), vec![1]);
+        assert!(r.tick(ms(70)));
+        assert_eq!(r.lost, 1);
+
+        // Confirmed P-frame 10 arriving during need_key must NOT be resent.
+        r.on_shard_meta(10, 0, 2, Some(false), ms(80));
+        r.on_shard_meta(11, 0, 2, Some(false), ms(90));
+        assert!(r.resends(ms(100)).is_empty());
+
+        // In-flight keyframe 12 missing a shard MUST trigger resend once frame 13 arrives.
+        r.on_shard_meta(12, 0, 20, Some(true), ms(110));
+        r.on_shard_meta(13, 0, 2, Some(false), ms(115));
+        assert_eq!(r.resends(ms(116)), vec![12]);
+        assert!(r.resends(ms(120)).is_empty(), "asked once");
+
+        // Resent shard completes keyframe 12 and recovers stream cleanly.
+        let out = r.push(12, frame(true), ms(140));
+        assert_eq!(out.len(), 1);
+        assert_eq!(r.resend_saved, 1);
     }
 }

@@ -9,6 +9,10 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Lock-light ring buffer mapping decoded frame timestamps (nanoseconds = MediaCodec ptsUs * 1000)
@@ -79,31 +83,49 @@ class VideoDecoder(
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-video-decoder").apply { priority = Thread.MAX_PRIORITY }
     }
+    private val queuedFrames = AtomicInteger(0)
+
+    private val outputLock = ReentrantLock()
+    private val outputCond = outputLock.newCondition()
+    private var outputCodec: MediaCodec? = null
+    private var outputInCall: Boolean = false
+    private var outputDestroyed: Boolean = false
+    private var inFlightFrames: Int = 0
+    private var lastInputAtMs: Long = 0L
+    private val outBufferInfo = MediaCodec.BufferInfo()
+    private val outputThread = Thread({ runOutputLoop() }, "rc-video-out").apply {
+        priority = Thread.MAX_PRIORITY
+        isDaemon = true
+    }
 
     private var codec: MediaCodec? = null
     private var activeSurface: Surface? = null
     private var configuredCodec: Int = -1 // 0 = H.264, 1 = HEVC
-    private var configuredWidth: Int = 0
-    private var configuredHeight: Int = 0
+    @Volatile private var configuredWidth: Int = 0
+    @Volatile private var configuredHeight: Int = 0
     private var adaptiveEnabled: Boolean = false
     private var maxConfiguredWidth: Int = 0
     private var maxConfiguredHeight: Int = 0
     private var waitingForKeyframe: Boolean = true
-    private var firstFrameReported: Boolean = false
+    @Volatile private var firstFrameReported: Boolean = false
     private var outputFormatWidth: Int = 0
     private var outputFormatHeight: Int = 0
     private var lastReportedWidth: Int = 0
     private var lastReportedHeight: Int = 0
-    private var expectedWide: Boolean? = null
-    private var expectedWideDeadlineMs: Long = 0L
+    @Volatile private var expectedWide: Boolean? = null
+    @Volatile private var expectedWideDeadlineMs: Long = 0L
     private var ptsUs: Long = 0L
     private var minInputSizeBytes: Int = 1_572_864
     private var lastErrorReportedMs: Long = 0L
+    private var lastDropRekeyMs: Long = 0L
     private var minDecoderTier: Int = 0 // 0=full HW, 1=bare HW, 2=fallback/SW
     private var activeDecoderTier: Int = 0
     private var configuredAtMs: Long = 0L
     private var submittedSinceConfig: Int = 0
-    private val bufferInfo = MediaCodec.BufferInfo()
+
+    init {
+        outputThread.start()
+    }
 
     /**
      * When switching between monitors of opposite orientations (e.g., 2560x1440 <-> 1440x2560),
@@ -132,7 +154,9 @@ class VideoDecoder(
             val c = codec
             if (c != null) {
                 try {
+                    pauseOutputLocked()
                     c.setOutputSurface(surface)
+                    resumeOutputLocked(c)
                     onRequestKeyframe()
                     return@execute
                 } catch (e: Throwable) {
@@ -177,145 +201,182 @@ class VideoDecoder(
     }
 
     fun submitFrame(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
-        executor.execute {
-            val surface = activeSurface
-            if (surface == null || !surface.isValid) return@execute
-
-            val wantWide = expectedWide
-            if (wantWide != null) {
-                val now = SystemClock.uptimeMillis()
-                val frameWide = width >= height
-                if (now < expectedWideDeadlineMs && frameWide != wantWide) {
-                    // Drop stale-orientation tail frames from the previous monitor
-                    return@execute
-                }
-                if (frameWide == wantWide) {
-                    if (!key) {
-                        return@execute
-                    }
-                    expectedWide = null
-                    expectedWideDeadlineMs = 0L
-                } else {
-                    // Timeout elapsed; accept whatever orientation host is sending
-                    expectedWide = null
-                    expectedWideDeadlineMs = 0L
-                }
-            }
-
-            val sizeChanged = configuredWidth != width || configuredHeight != height
-            val orientationFlipped = configuredWidth > 0 && configuredHeight > 0 &&
-                ((configuredWidth >= configuredHeight) != (width >= height))
-            val canAdaptInPlace = codec != null &&
-                configuredCodec == codecType &&
-                adaptiveEnabled &&
-                width <= maxConfiguredWidth &&
-                height <= maxConfiguredHeight
-            val needReconfig = codec == null ||
-                configuredCodec != codecType ||
-                (sizeChanged && !canAdaptInPlace)
-
-            if (needReconfig) {
-                if (!key) {
-                    if (!waitingForKeyframe) {
-                        waitingForKeyframe = true
-                        onRequestKeyframe()
-                    }
-                    return@execute
-                }
-                if (!createCodecLocked(codecType, width, height, surface)) {
-                    return@execute
-                }
-            } else if (sizeChanged && key) {
-                // Flush queued old-monitor buffers when aspect flips so no stale frame renders
-                // interleaved with the new monitor's first IDR frame.
-                if (orientationFlipped) {
-                    runCatching { codec?.flush() }.onFailure {
-                        if (!createCodecLocked(codecType, width, height, surface)) {
-                            return@execute
+        if (!key && queuedFrames.get() >= MAX_QUEUED_FRAMES) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastDropRekeyMs >= 300L) {
+                lastDropRekeyMs = now
+                runCatching {
+                    executor.execute {
+                        if (!waitingForKeyframe) {
+                            waitingForKeyframe = true
+                            onRequestKeyframe()
                         }
                     }
                 }
-                configuredWidth = width
-                configuredHeight = height
-            } else if (sizeChanged && !key) {
+            }
+            return
+        }
+        queuedFrames.incrementAndGet()
+        val submitted = runCatching {
+            executor.execute {
+                try {
+                    submitFrameLocked(codecType, key, width, height, data)
+                } finally {
+                    queuedFrames.decrementAndGet()
+                }
+            }
+        }
+        if (submitted.isFailure) {
+            queuedFrames.decrementAndGet()
+        }
+    }
+
+    private fun submitFrameLocked(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
+        val surface = activeSurface
+        if (surface == null || !surface.isValid) return
+
+        val wantWide = expectedWide
+        if (wantWide != null) {
+            val now = SystemClock.uptimeMillis()
+            val frameWide = width >= height
+            if (now < expectedWideDeadlineMs && frameWide != wantWide) {
+                // Drop stale-orientation tail frames from the previous monitor
+                return
+            }
+            if (frameWide == wantWide) {
+                if (!key) {
+                    return
+                }
+                expectedWide = null
+                expectedWideDeadlineMs = 0L
+            } else {
+                // Timeout elapsed; accept whatever orientation host is sending
+                expectedWide = null
+                expectedWideDeadlineMs = 0L
+            }
+        }
+
+        val sizeChanged = configuredWidth != width || configuredHeight != height
+        val orientationFlipped = configuredWidth > 0 && configuredHeight > 0 &&
+            ((configuredWidth >= configuredHeight) != (width >= height))
+        val canAdaptInPlace = codec != null &&
+            configuredCodec == codecType &&
+            adaptiveEnabled &&
+            width <= maxConfiguredWidth &&
+            height <= maxConfiguredHeight
+        val needReconfig = codec == null ||
+            configuredCodec != codecType ||
+            (sizeChanged && !canAdaptInPlace)
+
+        if (needReconfig) {
+            if (!key) {
                 if (!waitingForKeyframe) {
                     waitingForKeyframe = true
                     onRequestKeyframe()
                 }
-                return@execute
+                return
             }
-
-            if (waitingForKeyframe && !key) {
-                return@execute
+            if (!createCodecLocked(codecType, width, height, surface)) {
+                return
             }
-
-            val c = codec ?: return@execute
-            try {
-                drainOutputLocked(c)
-
-                val inIdx = c.dequeueInputBuffer(8_000L)
-                if (inIdx < 0) {
-                    drainOutputLocked(c)
-                    return@execute
-                }
-                val inBuf = c.getInputBuffer(inIdx) ?: return@execute
-                inBuf.clear()
-                if (inBuf.capacity() < data.size) {
-                    Log.w(TAG, "Input buffer (${inBuf.capacity()}) smaller than frame (${data.size}); recreating decoder")
-                    c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                    minInputSizeBytes = maxOf(minInputSizeBytes, data.size * 2)
-                    if (key && createCodecLocked(codecType, width, height, surface, minInputSizeBytes)) {
-                        val c2 = codec ?: return@execute
-                        val inIdx2 = c2.dequeueInputBuffer(8_000L)
-                        if (inIdx2 >= 0) {
-                            val inBuf2 = c2.getInputBuffer(inIdx2)
-                            if (inBuf2 != null && inBuf2.capacity() >= data.size) {
-                                inBuf2.clear()
-                                inBuf2.put(data)
-                                ptsUs += 16_666L
-                                DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
-                                c2.queueInputBuffer(inIdx2, 0, data.size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
-                                waitingForKeyframe = false
-                                drainOutputLocked(c2)
-                                return@execute
-                            }
-                            c2.queueInputBuffer(inIdx2, 0, 0, 0L, 0)
-                        }
+        } else if (sizeChanged && key) {
+            // Flush queued old-monitor buffers when aspect flips so no stale frame renders
+            // interleaved with the new monitor's first IDR frame.
+            if (orientationFlipped) {
+                val cur = codec
+                if (cur != null) {
+                    pauseOutputLocked()
+                    val flushed = runCatching { cur.flush() }.isSuccess
+                    if (flushed) {
+                        resumeOutputLocked(cur)
+                    } else if (!createCodecLocked(codecType, width, height, surface)) {
+                        return
                     }
+                }
+            }
+            configuredWidth = width
+            configuredHeight = height
+        } else if (sizeChanged && !key) {
+            if (!waitingForKeyframe) {
+                waitingForKeyframe = true
+                onRequestKeyframe()
+            }
+            return
+        }
+
+        if (waitingForKeyframe && !key) {
+            return
+        }
+
+        val c = codec ?: return
+        try {
+            val inIdx = c.dequeueInputBuffer(8_000L)
+            if (inIdx < 0) {
+                // Input buffers saturated: dropping a P-frame breaks reference chain,
+                // so ask the host for a fresh keyframe immediately instead of corrupting
+                // up to a 60 s GOP.
+                if (!waitingForKeyframe) {
                     waitingForKeyframe = true
                     onRequestKeyframe()
-                    return@execute
                 }
-                inBuf.put(data)
-                ptsUs += 16_666L
-                DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
-                val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                c.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
-                waitingForKeyframe = false
-                submittedSinceConfig += 1
-
-                drainOutputLocked(c)
-
-                // First-frame stall watchdog: if an OEM hardware decoder accepts configure() and
-                // input frames but never emits a single output frame after 1.5s & >=15 frames,
-                // automatically step down to the next compatibility tier (bare HW -> software).
-                if (!firstFrameReported &&
-                    activeDecoderTier < 2 &&
-                    submittedSinceConfig >= 15 &&
-                    SystemClock.uptimeMillis() - configuredAtMs >= 1_500L
-                ) {
-                    minDecoderTier = activeDecoderTier + 1
-                    Log.w(TAG, "No output after $submittedSinceConfig frames on tier $activeDecoderTier; escalating to tier $minDecoderTier")
-                    releaseCodecLocked()
-                    waitingForKeyframe = true
-                    onRequestKeyframe()
+                return
+            }
+            val inBuf = c.getInputBuffer(inIdx) ?: return
+            inBuf.clear()
+            if (inBuf.capacity() < data.size) {
+                Log.w(TAG, "Input buffer (${inBuf.capacity()}) smaller than frame (${data.size}); recreating decoder")
+                c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                minInputSizeBytes = maxOf(minInputSizeBytes, data.size * 2)
+                if (key && createCodecLocked(codecType, width, height, surface, minInputSizeBytes)) {
+                    val c2 = codec ?: return
+                    val inIdx2 = c2.dequeueInputBuffer(8_000L)
+                    if (inIdx2 >= 0) {
+                        val inBuf2 = c2.getInputBuffer(inIdx2)
+                        if (inBuf2 != null && inBuf2.capacity() >= data.size) {
+                            inBuf2.clear()
+                            inBuf2.put(data)
+                            ptsUs += 16_666L
+                            DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
+                            c2.queueInputBuffer(inIdx2, 0, data.size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                            waitingForKeyframe = false
+                            notifyFrameQueuedLocked()
+                            return
+                        }
+                        c2.queueInputBuffer(inIdx2, 0, 0, 0L, 0)
+                    }
                 }
-            } catch (e: Throwable) {
-                Log.w(TAG, "Decode error, resetting codec: ${e.message}")
+                waitingForKeyframe = true
+                onRequestKeyframe()
+                return
+            }
+            inBuf.put(data)
+            ptsUs += 16_666L
+            DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
+            val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            c.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
+            waitingForKeyframe = false
+            submittedSinceConfig += 1
+            notifyFrameQueuedLocked()
+
+            // First-frame stall watchdog: if an OEM hardware decoder accepts configure() and
+            // input frames but never emits a single output frame after 1.5s & >=15 frames,
+            // automatically step down to the next compatibility tier (bare HW -> software).
+            if (!firstFrameReported &&
+                activeDecoderTier < 2 &&
+                submittedSinceConfig >= 15 &&
+                SystemClock.uptimeMillis() - configuredAtMs >= 1_500L
+            ) {
+                minDecoderTier = activeDecoderTier + 1
+                Log.w(TAG, "No output after $submittedSinceConfig frames on tier $activeDecoderTier; escalating to tier $minDecoderTier")
                 releaseCodecLocked()
                 waitingForKeyframe = true
                 onRequestKeyframe()
             }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Decode error, resetting codec: ${e.message}")
+            releaseCodecLocked()
+            waitingForKeyframe = true
+            onRequestKeyframe()
         }
     }
 
@@ -479,6 +540,7 @@ class VideoDecoder(
             configuredAtMs = SystemClock.uptimeMillis()
             submittedSinceConfig = 0
             waitingForKeyframe = true
+            resumeOutputLocked(mc)
             true
         } catch (e: Throwable) {
             runCatching { mc.release() }
@@ -486,16 +548,108 @@ class VideoDecoder(
         }
     }
 
-    private fun drainOutputLocked(c: MediaCodec) {
-        // Give strict hardware decoders a brief 4 ms window to emit the very first IDR frame
-        // so first-frame display never stalls waiting for extra frames.
-        var timeoutUs = if (!firstFrameReported) 4_000L else 0L
+    private fun pauseOutputLocked() {
+        outputLock.withLock {
+            outputCodec = null
+            inFlightFrames = 0
+            outputCond.signalAll()
+            while (outputInCall) {
+                try {
+                    outputCond.await(20L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun resumeOutputLocked(c: MediaCodec) {
+        outputLock.withLock {
+            outputCodec = c
+            inFlightFrames = 0
+            outputCond.signalAll()
+        }
+    }
+
+    private fun notifyFrameQueuedLocked() {
+        outputLock.withLock {
+            inFlightFrames += 1
+            lastInputAtMs = SystemClock.uptimeMillis()
+            outputCond.signalAll()
+        }
+    }
+
+    private fun runOutputLoop() {
         while (true) {
-            val outIdx = c.dequeueOutputBuffer(bufferInfo, timeoutUs)
-            timeoutUs = 0L
+            val c: MediaCodec? = outputLock.withLock {
+                while (!outputDestroyed) {
+                    val active = outputCodec
+                    val idleElapsed = SystemClock.uptimeMillis() - lastInputAtMs
+                    if (active != null && inFlightFrames > 0 && idleElapsed < OUTPUT_IDLE_TIMEOUT_MS) {
+                        break
+                    }
+                    try {
+                        outputCond.await()
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+                if (outputDestroyed) {
+                    null
+                } else {
+                    val active = outputCodec
+                    if (active != null) {
+                        outputInCall = true
+                    }
+                    active
+                }
+            }
+            if (c == null) {
+                if (outputLock.withLock { outputDestroyed }) return
+                continue
+            }
+            try {
+                drainOutputPass(c)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Output drain error, resetting codec: ${e.message}")
+                runCatching {
+                    executor.execute {
+                        if (codec === c) {
+                            releaseCodecLocked()
+                            waitingForKeyframe = true
+                            onRequestKeyframe()
+                        }
+                    }
+                }
+            } finally {
+                outputLock.withLock {
+                    outputInCall = false
+                    outputCond.signalAll()
+                }
+            }
+        }
+    }
+
+    private fun drainOutputPass(c: MediaCodec) {
+        // Block natively inside MediaCodec for up to 8 ms so each decoded frame is
+        // rendered the instant the hardware finishes (eliminating the +1 frame delay
+        // and frozen final frame before still screens) while keeping lifecycle pauses
+        // responsive within <= 8 ms.
+        var timeoutUs = OUTPUT_POLL_TIMEOUT_US
+        while (true) {
+            val outIdx = c.dequeueOutputBuffer(outBufferInfo, timeoutUs)
             when {
                 outIdx >= 0 -> {
-                    val ptsNs = bufferInfo.presentationTimeUs * 1000L
+                    timeoutUs = 0L
+                    outputLock.withLock {
+                        if (inFlightFrames > 0) {
+                            inFlightFrames -= 1
+                        }
+                        if (inFlightFrames > 0) {
+                            lastInputAtMs = SystemClock.uptimeMillis()
+                        }
+                    }
+                    val ptsNs = outBufferInfo.presentationTimeUs * 1000L
                     val packed = DecodedFrameSizeLedger.lookupPacked(ptsNs)
                     val stampedW = (packed ushr 32).toInt()
                     val stampedH = (packed and 0xffffffffL).toInt()
@@ -573,6 +727,7 @@ class VideoDecoder(
     }
 
     private fun releaseCodecLocked() {
+        pauseOutputLocked()
         val c = codec
         codec = null
         configuredCodec = -1
@@ -599,11 +754,18 @@ class VideoDecoder(
         executor.execute {
             activeSurface = null
             releaseCodecLocked()
+            outputLock.withLock {
+                outputDestroyed = true
+                outputCond.signalAll()
+            }
         }
         executor.shutdown()
     }
 
     companion object {
         private const val TAG = "RcVideoDecoder"
+        private const val MAX_QUEUED_FRAMES = 4
+        private const val OUTPUT_POLL_TIMEOUT_US = 8_000L
+        private const val OUTPUT_IDLE_TIMEOUT_MS = 250L
     }
 }
