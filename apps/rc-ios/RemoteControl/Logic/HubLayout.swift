@@ -68,13 +68,13 @@ enum HubLayout {
 
         let side = forceSide ?? (sideArea >= sideBias * topArea && sideW > 0)
         if side {
-            let tvW = min(max(sideW, aw * 0.35), aw - gap - cardMinW)
+            let tvW = max(0, min(max(sideW, aw * 0.35), aw - gap - cardMinW))
             // The frame hugs the picture: a narrower column makes the frame shorter instead
             // of leaving empty strips above and below.
             let tvH = min(ah, tvW / ratio)
             // Centred in the space above the floating dock.
             let tvY = max((ah - dockRoom - tvH) * 0.5, 0)
-            let list = CGRect(x: tvW + gap, y: 0, width: aw - tvW - gap, height: ah)
+            let list = CGRect(x: tvW + gap, y: 0, width: max(0, aw - tvW - gap), height: ah)
             return HubLayoutResult(
                 sideBySide: true,
                 tv: CGRect(x: 0, y: tvY, width: tvW, height: tvH),
@@ -83,8 +83,8 @@ enum HubLayout {
             )
         }
         // Never taller than the picture, so no empty strips above and below it.
-        let tvH = max(topH, 60)
-        let list = CGRect(x: 0, y: tvH + gap, width: aw, height: ah - tvH - gap)
+        let tvH = min(max(topH, 60), ah)
+        let list = CGRect(x: 0, y: tvH + gap, width: aw, height: max(0, ah - tvH - gap))
         return HubLayoutResult(
             sideBySide: false,
             tv: CGRect(x: 0, y: 0, width: aw, height: tvH),

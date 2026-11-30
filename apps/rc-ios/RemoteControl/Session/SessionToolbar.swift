@@ -12,6 +12,9 @@ struct SessionToolbar: View {
     let onTouch: () -> Void
     let onKeyboard: () -> Void
 
+    @State private var showingOptions = false
+    @State private var rotateAfterDismiss = false
+    @State private var optionsStats = LiveStats()
     @Namespace private var glassNamespace
     @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -151,14 +154,42 @@ struct SessionToolbar: View {
     }
 
     private var moreMenu: some View {
-        Menu {
+        Button {
+            onTouch()
+            optionsStats = model.telemetry.stats
+            showingOptions = true
+        } label: {
+            iconLabel("更多选项", systemImage: "ellipsis")
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("连接信息、画质、显示器、只走中转和断开连接")
+        .sheet(isPresented: $showingOptions, onDismiss: optionsDismissed) {
+            NavigationStack {
+                optionsForm
+                    .navigationTitle("主控选项")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showingOptions = false }
+                        }
+                    }
+            }
+        }
+    }
+
+    private var optionsForm: some View {
+        Form {
             Section {
                 Text(headerTitle)
                 if let w = model.activeWindow {
                     let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
                     if !sub.isEmpty { Text(sub) }
                 }
-                Text(infoLine)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(Int(model.streamSize.width))×\(Int(model.streamSize.height))")
+                    Text(metricsLine).monospacedDigit()
+                }
+                .foregroundStyle(.secondary)
             }
             Section("画质") {
                 qualityPicker("分辨率", options: QualityPrefs.resOptions, value: resBinding)
@@ -187,18 +218,17 @@ struct SessionToolbar: View {
                     Toggle("只走中转", isOn: relayOnlyBinding)
                 }
                 Toggle("显示帧率与延迟", isOn: statsHudBinding)
-                Button(action: toggleOrientation) {
+                Button {
+                    rotateAfterDismiss = true
+                    showingOptions = false
+                } label: {
                     Label("切换横竖屏", systemImage: "rotate.right")
                 }
             }
             Button(role: .destructive, action: disconnect) {
                 Label("断开连接", systemImage: "xmark.circle")
             }
-        } label: {
-            iconLabel("更多选项", systemImage: "ellipsis")
         }
-        .simultaneousGesture(TapGesture().onEnded { _ in onTouch() })
-        .accessibilityHint("连接信息、画质、显示器、只走中转和断开连接")
     }
 
     /// An icon-only label in a 44 pt circle that keeps its text for VoiceOver.
@@ -260,13 +290,10 @@ struct SessionToolbar: View {
         return "\(model.activeDevice?.displayName ?? "电脑") · \(monitor)"
     }
 
-    /// "2560×1440 · 60 fps · 12 ms · 直连", as on Android.
-    private var infoLine: String {
-        let s = model.stats
-        var line = "\(Int(model.streamSize.width))×\(Int(model.streamSize.height))"
-        line += " · \(s.fps) fps · \(s.rttMs) ms"
-        if !s.pathLabel.isEmpty { line += " · \(s.pathLabel)" }
-        return line
+    private var metricsLine: String {
+        var parts = ["\(optionsStats.fps)\u{00A0}fps", "\(optionsStats.rttMs)\u{00A0}ms"]
+        if !optionsStats.pathLabel.isEmpty { parts.append(optionsStats.pathLabel) }
+        return parts.joined(separator: " · ")
     }
 
     /// The relay switch only matters when a self-hosted relay exists.
@@ -334,7 +361,9 @@ struct SessionToolbar: View {
         model.disconnect()
     }
 
-    private func toggleOrientation() {
+    private func optionsDismissed() {
+        guard rotateAfterDismiss, model.layer == .fullscreen else { return }
+        rotateAfterDismiss = false
         onTouch()
         let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
         model.toggleOrientation(in: scene)

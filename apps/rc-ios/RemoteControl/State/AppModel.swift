@@ -27,6 +27,10 @@ struct LiveStats: Equatable {
     }
 }
 
+final class SessionTelemetry: ObservableObject {
+    @Published var stats = LiveStats()
+}
+
 struct Feedback: Equatable {
     var ok: Bool
     var message: String
@@ -45,7 +49,7 @@ final class AppModel: ObservableObject {
     @Published var sessionMessage = ""
     @Published var streamSize = CGSize(width: 1920, height: 1080)
     @Published var encoder = ""
-    @Published var stats = LiveStats()
+    let telemetry = SessionTelemetry()
     @Published var monitors: [MonitorInfo] = []
     @Published var currentMonitor = 0
     @Published var windows: [RunningWindowItem] = []
@@ -335,7 +339,7 @@ final class AppModel: ObservableObject {
         virtualDisplay = VirtualDisplayState()
         appIcons = [:]
         windowThumbs = [:]
-        stats = LiveStats()
+        telemetry.stats = LiveStats()
         hintCode = 0
         hintMessage = ""
         hasFirstFrame = false
@@ -507,12 +511,20 @@ final class AppModel: ObservableObject {
 
     /// ⟳: lock the other orientation; the system rotates right away.
     func toggleOrientation(in scene: UIWindowScene?) {
-        let landscape = scene.map { $0.interfaceOrientation.isLandscape } ?? (UIScreen.main.bounds.width > UIScreen.main.bounds.height)
-        orientationLock = landscape ? .portrait : .landscape
-        OrientationLock.mask = orientationLock
         guard let scene else { return }
-        scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientationLock)) { _ in }
+        let previous = OrientationLock.mask
+        let requested: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscape
+        let controller = scene.keyWindow?.rootViewController
+        orientationLock = requested
+        OrientationLock.mask = requested
+        controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: requested)) { [weak self, weak controller] _ in
+            guard let self, self.orientationLock == requested else { return }
+            self.orientationLock = previous
+            OrientationLock.mask = previous
+            controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            self.showToast("当前窗口无法切换方向")
+        }
     }
 
     /// Back to any orientation (leaving the session).
@@ -521,7 +533,7 @@ final class AppModel: ObservableObject {
         orientationLock = .all
         OrientationLock.mask = .all
         let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-        scene?.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        scene?.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
     }
 
     // MARK: - Input helpers
@@ -659,7 +671,7 @@ final class AppModel: ObservableObject {
     }
 
     func onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
-        stats = LiveStats(fps: fps, kbps: kbps, rttMs: rttMs, pathKind: pathKind)
+        telemetry.stats = LiveStats(fps: fps, kbps: kbps, rttMs: rttMs, pathKind: pathKind)
     }
 
     func onHint(code: Int, message: String) {

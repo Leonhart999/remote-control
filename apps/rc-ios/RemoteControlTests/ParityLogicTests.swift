@@ -184,6 +184,16 @@ final class ParityLogicTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(r.columns, 2)
     }
 
+    func testHubLayoutDuringResizeHasNonnegativeFrames() {
+        for side in [false, true] {
+            let layout = HubLayout.compute(w: 0, h: 0, pcRatio: 1.6, forceSide: side)
+            for frame in [layout.tv, layout.list] {
+                XCTAssertGreaterThanOrEqual(frame.size.width, 0)
+                XCTAssertGreaterThanOrEqual(frame.size.height, 0)
+            }
+        }
+    }
+
     func testHubLayoutForceSideKeepsDecision() {
         let r = HubLayout.compute(w: 362, h: 700, pcRatio: 16.0 / 9.0, forceSide: true)
         XCTAssertTrue(r.sideBySide)

@@ -8,7 +8,7 @@ engine in `crates/rc-android` (LAN discovery, `rc/meet/1` handshake, QUIC sessio
 is SwiftUI + UIKit, video is decoded by VideoToolbox through `AVSampleBufferDisplayLayer`.
 To the host the app looks like the Android controller, so existing PCs need no update.
 
-## What works (0.4.1, on the v0.5.6 engine)
+## What works (0.4.2, on the v0.5.6 engine)
 
 - Computer list: LAN computers show up by themselves; `rc1…` connection codes and `rcr1…`
   relay codes can be pasted; remember / agree / refuse / forget, retry (including `unreachable`

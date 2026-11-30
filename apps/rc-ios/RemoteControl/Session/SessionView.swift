@@ -80,7 +80,7 @@ struct SessionView: View {
 
                 // Stats chip stacks under whatever is open, so it never covers the key bar.
                 if model.showStatsHud && model.phase == .connected {
-                    StatsHud(stats: model.stats)
+                    StatsHud(telemetry: model.telemetry)
                         .allowsHitTesting(false)
                 }
             }

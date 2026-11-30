@@ -7,7 +7,6 @@ import UIKit
 struct HubView: View {
     @ObservedObject var model: AppModel
     @State private var pinnedApp: String?
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private static let padH: CGFloat = 14
     private static let tvRadius: CGFloat = 12
@@ -17,53 +16,51 @@ struct HubView: View {
         GeometryReader { geo in
             let apps = DockApp.groups(model.windows)
             let showDock = apps.count >= 2
-            let dockRoom: CGFloat = showDock ? 86 : 20
+            let dockRoom: CGFloat = showDock ? 80 : 0
             let ratio = mainRatio
             let side = HubLayout.compute(
                 w: geo.size.width - Self.padH * 2,
-                h: geo.size.height - Self.topBarHeight,
+                h: geo.size.height - Self.topBarHeight - dockRoom,
                 pcRatio: ratio,
-                dockRoom: dockRoom
+                dockRoom: 0
             ).sideBySide
             let compactBar = side && geo.size.height < 520
-            ZStack(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    HubTopBar(model: model, wide: side, compact: compactBar)
-                    if !side && model.monitors.count > 1 {
-                        MonitorPill(model: model)
-                            .padding(.top, 2)
-                            .padding(.bottom, 6)
+            VStack(spacing: 0) {
+                HubTopBar(model: model, wide: side, compact: compactBar)
+                if !side && model.monitors.count > 1 {
+                    MonitorPill(model: model)
+                        .padding(.top, 2)
+                        .padding(.bottom, 6)
+                }
+                GeometryReader { inner in
+                    let layout = HubLayout.compute(
+                        w: inner.size.width,
+                        h: inner.size.height,
+                        pcRatio: ratio,
+                        dockRoom: 0,
+                        forceSide: side
+                    )
+                    ZStack(alignment: .topLeading) {
+                        windowList(layout: layout)
+                            .frame(width: layout.list.width, height: layout.list.height)
+                            .offset(x: layout.list.minX, y: layout.list.minY)
+                        HubDesktopTile(model: model, radius: Self.tvRadius)
+                            .frame(width: layout.tv.width, height: layout.tv.height)
+                            .offset(x: layout.tv.minX, y: layout.tv.minY)
                     }
-                    GeometryReader { inner in
-                        let layout = HubLayout.compute(
-                            w: inner.size.width,
-                            h: inner.size.height,
-                            pcRatio: ratio,
-                            dockRoom: dockRoom,
-                            forceSide: side
+                }
+                .padding(.horizontal, Self.padH)
+                .padding(.top, 4)
+                .overlay(alignment: .top) {
+                    if let req = model.incomingRememberRequest {
+                        RememberRequestBanner(
+                            device: req,
+                            onAgree: { model.agreeRemember(req) },
+                            onRefuse: { model.refuseRemember(req) }
                         )
-                        ZStack(alignment: .topLeading) {
-                            windowList(layout: layout, bottomClearance: dockRoom)
-                                .frame(width: layout.list.width, height: layout.list.height)
-                                .offset(x: layout.list.minX, y: layout.list.minY)
-                            HubDesktopTile(model: model, radius: Self.tvRadius)
-                                .frame(width: layout.tv.width, height: layout.tv.height)
-                                .offset(x: layout.tv.minX, y: layout.tv.minY)
-                        }
-                    }
-                    .padding(.horizontal, Self.padH)
-                    .padding(.top, 4)
-                    .overlay(alignment: .top) {
-                        if let req = model.incomingRememberRequest {
-                            RememberRequestBanner(
-                                device: req,
-                                onAgree: { model.agreeRemember(req) },
-                                onRefuse: { model.refuseRemember(req) }
-                            )
-                            .padding(.horizontal, Self.padH)
-                            .padding(.top, 10)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                        }
+                        .padding(.horizontal, Self.padH)
+                        .padding(.top, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
                 if showDock {
@@ -80,6 +77,7 @@ struct HubView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
             .overlay {
                 SessionToast(message: model.toast, clearsWheel: showDock)
             }
@@ -109,7 +107,7 @@ struct HubView: View {
     }
 
     @ViewBuilder
-    private func windowList(layout: HubLayoutResult, bottomClearance: CGFloat) -> some View {
+    private func windowList(layout: HubLayoutResult) -> some View {
         if model.windows.isEmpty {
             Text(layout.sideBySide ? "等待同步运行中的窗口（点左侧画面直接进入桌面）" : "等待同步运行中的窗口（点上方画面直接进入桌面）")
                 .font(.footnote)
@@ -137,7 +135,7 @@ struct HubView: View {
                         }
                     }
                     .padding(.top, 4)
-                    .padding(.bottom, bottomClearance)
+                    .padding(.bottom, 4)
                     .animation(Theme.Motion.gentle, value: orderedWindows.map(\.hwnd))
                 }
                 .scrollIndicators(.hidden)
@@ -185,14 +183,7 @@ struct HubTopBar: View {
                 Text(model.activeDevice?.displayName ?? "电脑")
                     .font(.headline)
                     .lineLimit(1)
-                let status = HubTopBar.status(model)
-                if !status.isEmpty {
-                    Text(status)
-                        .font(.footnote.weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                HubConnectionStatus(phase: model.phase, telemetry: model.telemetry)
             }
             .accessibilityElement(children: .combine)
             .frame(maxWidth: wide ? nil : .infinity)
@@ -244,14 +235,29 @@ struct HubTopBar: View {
         let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
         model.toggleOrientation(in: scene)
     }
+}
+
+private struct HubConnectionStatus: View {
+    let phase: SessionPhase
+    @ObservedObject var telemetry: SessionTelemetry
+
+    var body: some View {
+        if !status.isEmpty {
+            Text(status)
+                .font(.footnote.weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
 
     /// "直连 · 12 ms" while live, else the phase (Android's formatConnectionStatus).
-    static func status(_ model: AppModel) -> String {
-        switch model.phase {
+    private var status: String {
+        switch phase {
         case .connected:
             var parts: [String] = []
-            if !model.stats.pathLabel.isEmpty { parts.append(model.stats.pathLabel) }
-            if model.stats.rttMs > 0 { parts.append("\(model.stats.rttMs) ms") }
+            if !telemetry.stats.pathLabel.isEmpty { parts.append(telemetry.stats.pathLabel) }
+            if telemetry.stats.rttMs > 0 { parts.append("\(telemetry.stats.rttMs) ms") }
             return parts.isEmpty ? "已连接" : parts.joined(separator: " · ")
         case .waitingConsent: return "等待电脑允许…"
         case .connecting: return "连接中…"

@@ -149,7 +149,6 @@ struct DockApp: Identifiable, Equatable {
 
 /// Floating dock at the bottom of the hub: 全部 plus one tile per app. Tapping an app floats
 /// its windows to the top of the list; tapping it again (or 全部) restores the order.
-/// It floats over content, so it is glass.
 struct HubDock: View {
     let apps: [DockApp]
     let icons: [String: UIImage]
@@ -187,8 +186,9 @@ struct HubDock: View {
                 }
             }
             .scrollIndicators(.hidden)
-            .fixedSize(horizontal: true, vertical: false)
+            .frame(maxWidth: CGFloat(apps.count) * (tileSize + 8) - 8)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, compact ? 9 : 10)
         .padding(.top, compact ? 5 : 7)
         .padding(.bottom, compact ? 4 : 6)
