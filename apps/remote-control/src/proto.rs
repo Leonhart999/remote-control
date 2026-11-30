@@ -314,6 +314,11 @@ pub enum Msg {
     Throttle { fps: u8 },
 }
 
+/// `Msg::Throttle` value: the viewer is in the background (a phone app left
+/// the screen). No video, no audio, no probing until a `Throttle` with any
+/// other value; the picture then starts with a key frame.
+pub const THROTTLE_AWAY: u8 = 255;
+
 pub const HINT_NONE: u8 = 0;
 /// No display to capture (a laptop with its lid closed and no screen attached).
 pub const HINT_NO_DISPLAY: u8 = 1;
@@ -615,6 +620,10 @@ impl Msg {
                 w.u32(*id).u16(i.width).u16(i.height).u16(i.hot_x).u16(i.hot_y);
                 w.u32(i.mask.len() as u32).0.extend_from_slice(&i.mask);
                 w.u32(i.color.len() as u32).0.extend_from_slice(&i.color);
+                let (dw, dh) = i.display_size();
+                if dw != i.width || dh != i.height {
+                    w.u16(dw).u16(dh);
+                }
             }
             Msg::CursorUse { id } => {
                 w.u32(*id);
@@ -752,7 +761,9 @@ impl Msg {
                 let (width, height, hot_x, hot_y) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
                 let mask = r.bytes()?;
                 let color = r.bytes()?;
-                let image = CursorImage { width, height, hot_x, hot_y, color, mask };
+                let disp_w = r.u16().ok().filter(|&v| v > 0).unwrap_or(width);
+                let disp_h = r.u16().ok().filter(|&v| v > 0).unwrap_or(height);
+                let image = CursorImage { width, height, hot_x, hot_y, disp_w, disp_h, color, mask };
                 if !image.valid() {
                     bail!("bad cursor image {width}x{height}");
                 }
@@ -913,7 +924,7 @@ mod tests {
             Msg::Desktop { name: "Winlogon".into() },
             Msg::CursorShape {
                 id: 3,
-                image: CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, color: vec![1; 8], mask: vec![0x40, 0] },
+                image: CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, disp_w: 4, disp_h: 2, color: vec![1; 8], mask: vec![0x40, 0] },
             },
             Msg::CursorUse { id: 3 },
             Msg::CursorHidden,
@@ -1049,6 +1060,21 @@ mod tests {
         let h = Msg::Hello { max_kbps: 20_000, fps: 60, caps: CAN_HEVC, proof: "rcd1".into(), quality: Some(q) };
         let eh = h.encode();
         assert_eq!(Msg::decode(&eh[4..eh.len() - 1]).unwrap(), h);
+        // Legacy CursorShape without trailing disp_w/disp_h defaults display size to bitmap size,
+        // and encoding with disp == raw omits the tail so older peers keep decoding cleanly.
+        let legacy_cursor = Msg::CursorShape {
+            id: 9,
+            image: CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, disp_w: 2, disp_h: 1, color: vec![1; 8], mask: vec![0x40, 0] },
+        };
+        let scaled_cursor = Msg::CursorShape {
+            id: 9,
+            image: CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, disp_w: 4, disp_h: 2, color: vec![1; 8], mask: vec![0x40, 0] },
+        };
+        let enc_legacy = legacy_cursor.encode();
+        let enc_scaled = scaled_cursor.encode();
+        assert_eq!(enc_scaled.len(), enc_legacy.len() + 4);
+        assert_eq!(&enc_scaled[4..enc_legacy.len()], &enc_legacy[4..]);
+        assert_eq!(Msg::decode(&enc_legacy[4..]).unwrap(), legacy_cursor);
     }
 
     #[test]

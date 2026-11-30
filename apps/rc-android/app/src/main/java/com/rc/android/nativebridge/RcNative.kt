@@ -11,7 +11,16 @@ interface NativeCallback {
     fun onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String)
     fun onHint(code: Int, message: String)
     fun onNotice(message: String)
-    fun onCursorShape(id: Int, width: Int, height: Int, hotX: Int, hotY: Int, rgba: ByteArray)
+    fun onCursorShape(
+        id: Int,
+        width: Int,
+        height: Int,
+        dispWidth: Int,
+        dispHeight: Int,
+        hotX: Int,
+        hotY: Int,
+        rgba: ByteArray,
+    )
     fun onCursorUse(id: Int)
     fun onCursorHidden()
     fun onCursorMeta(kind: Int)
@@ -26,10 +35,16 @@ object RcNative {
         System.loadLibrary("rc_android")
     }
 
-    external fun nativeInit(filesDir: String, deviceName: String, callback: NativeCallback): String
+    /** [appContext]: the application context; iroh reads the system DNS servers through it. */
+    external fun nativeInit(appContext: android.content.Context, filesDir: String, deviceName: String, callback: NativeCallback): String
     external fun nativeSetBroadcasts(csv: String)
     external fun nativeSetDeviceName(name: String)
     external fun nativeTriggerScan()
+    external fun nativeNetworkChanged()
+    /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */
+    external fun nativeSetPrimaryRelay(url: String)
+    external fun nativeOnForeground()
+    external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
     external fun nativeConnect(idHex: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Boolean): String
     external fun nativeSetRelayOnly(relayOnly: Boolean)
@@ -71,4 +86,5 @@ object RcNative {
     external fun nativeRefuseRemember(idHex: String)
     external fun nativeCancelRemember(idHex: String)
     external fun nativeRetryDevice(idHex: String)
+    external fun nativeDiagnoseNetwork(netInfoJson: String): String
 }

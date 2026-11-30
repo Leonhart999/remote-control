@@ -46,7 +46,7 @@ use crate::{
     cursor::{self, CursorImage},
     keys::{self, KeyRouter, Mods, Route},
     log,
-    proto::Msg,
+    proto::{MonitorDesc, Msg},
     theme,
     vp::letterbox,
 };
@@ -161,12 +161,12 @@ thread_local! {
     static SKIP_UP: Cell<u8> = const { Cell::new(0) };
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
     static RELEASING_CAPTURE: Cell<bool> = const { Cell::new(false) };
-    /// Cursors built from the host's images, by id.
-    static BUILT: RefCell<HashMap<u32, HCURSOR>> = RefCell::default();
+    /// Cursors built from the host's images, by id (`(scaled_w, scaled_h, HCURSOR)`).
+    static BUILT: RefCell<HashMap<u32, (u16, u16, HCURSOR)>> = RefCell::default();
 }
 
-/// The host's displays: (streamed one, how many), from its latest list.
-static MONITORS: Mutex<(usize, usize)> = Mutex::new((0, 0));
+/// The host's displays: (streamed index, full list), from its latest list.
+static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 
 pub fn set_cursor_dump(dir: PathBuf) {
     let _ = CURSOR_DUMP.set(dir);
@@ -178,18 +178,59 @@ pub fn set_resize_wake(cb: Arc<dyn Fn() + Send + Sync>) {
 }
 
 /// The host sent its display list (any thread, also before the window exists).
-pub fn set_monitors(current: usize, count: usize) {
-    *MONITORS.lock().unwrap() = (current, count);
+pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
+    *MONITORS.lock().unwrap() = (current, list.to_vec());
     let h = WINDOW.load(Ordering::Relaxed);
     if h != 0 {
         show_title(HWND(h as *mut _));
     }
+    let pic = PICTURE.load(Ordering::Relaxed);
+    if pic != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(pic as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn current_monitor_wh() -> Option<(u32, u32)> {
+    let m = MONITORS.lock().unwrap();
+    m.1.get(m.0).map(|d| (d.width, d.height))
+}
+
+/// Target viewer cursor size in physical pixels so the cursor keeps the exact
+/// proportion it has on the host's physical display inside the letterboxed picture.
+pub fn viewer_cursor_target_size(
+    disp_w: u16,
+    disp_h: u16,
+    stream: (u32, u32),
+    client: (u32, u32),
+    monitor_wh: Option<(u32, u32)>,
+) -> (u16, u16) {
+    let r = letterbox(stream, (client.0.max(1), client.1.max(1)));
+    let pic_w = (r.right - r.left).max(1) as f64;
+    let stream_w = stream.0.max(1) as f64;
+    let stream_h = stream.1.max(1) as f64;
+    let stream_aspect = stream_w / stream_h;
+    let desktop_w = monitor_wh
+        .filter(|&(mw, mh)| mw > 0 && mh > 0)
+        .filter(|&(mw, mh)| {
+            let ma = mw as f64 / mh as f64;
+            (ma - stream_aspect).abs() <= stream_aspect * 0.03
+        })
+        .map_or(stream_w, |(mw, _)| mw as f64);
+    let scale = (pic_w / desktop_w).max(0.01);
+    let tw = ((disp_w.max(1) as f64) * scale).round().clamp(8.0, cursor::MAX_SIDE as f64) as u16;
+    let th = ((disp_h.max(1) as f64) * scale).round().clamp(8.0, cursor::MAX_SIDE as f64) as u16;
+    (tw, th)
 }
 
 /// Asks the host for another display (hotkeys and `--script`). Works in
 /// watch-only mode too: it is not input for the host's desktop.
 pub fn pick_monitor(key: keys::MonitorKey) {
-    let (current, count) = *MONITORS.lock().unwrap();
+    let (current, count) = {
+        let g = MONITORS.lock().unwrap();
+        (g.0, g.1.len())
+    };
     let index = match key {
         keys::MonitorKey::Pick(i) => i as usize,
         keys::MonitorKey::Prev => crate::monitors::cycle(current, count, -1),
@@ -220,10 +261,13 @@ pub fn remote_cursor(m: Msg) {
         let mut c = CURSORS.lock().unwrap();
         match m {
             Msg::CursorShape { id, image } => {
+                let (dw, dh) = image.display_size();
                 log!(
-                    "cursor {id}: {}x{} {}, hotspot ({}, {})",
+                    "cursor {id}: {}x{} (host {}x{}) {}, hotspot ({}, {})",
                     image.width,
                     image.height,
+                    dw,
+                    dh,
                     if image.is_color() { "colour" } else { "monochrome" },
                     image.hot_x,
                     image.hot_y
@@ -337,6 +381,7 @@ fn place_picture(hwnd: HWND) {
         let top = if fullscreen() { 0 } else { caption_px(hwnd) };
         let _ = MoveWindow(pic, 0, top, c.right, (c.bottom - top).max(1), true);
     }
+    refresh_cursor(pic);
 }
 
 fn caption_px(hwnd: HWND) -> i32 {
@@ -392,7 +437,8 @@ fn show_title(hwnd: HWND) {
 
 /// The host's displays: (streamed one, how many).
 pub fn monitors() -> (usize, usize) {
-    *MONITORS.lock().unwrap()
+    let m = MONITORS.lock().unwrap();
+    (m.0, m.1.len())
 }
 
 /// Keyboard and mouse may go to the host (not watching only).
@@ -598,7 +644,7 @@ fn drain_evicted_built(evicted: &[u32]) -> Vec<HCURSOR> {
     let mut out = Vec::new();
     BUILT.with_borrow_mut(|built| {
         for id in evicted {
-            if let Some(h) = built.remove(id) {
+            if let Some((_, _, h)) = built.remove(id) {
                 out.push(h);
             }
         }
@@ -615,30 +661,47 @@ fn destroy_cursors(list: Vec<HCURSOR>) {
 }
 
 /// The cursor to show over the picture: None for the local arrow, Some(None) for no cursor.
-/// Shown at the size the host shows it, whatever the picture's scale (as RDP and Parsec do).
+/// Scaled strictly to the host's physical screen proportion inside the displayed video frame.
 fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
     let mut c = CURSORS.lock().unwrap();
     let evicted = std::mem::take(&mut c.evicted);
-    let to_destroy = drain_evicted_built(&evicted);
+    let mut to_destroy = drain_evicted_built(&evicted);
     let id = match c.shown {
         Shown::Local => return (None, to_destroy),
         Shown::Hidden => return (Some(None), to_destroy),
         Shown::Remote(id) => id,
     };
-    let res = BUILT.with_borrow_mut(|built| {
-        if let Some(h) = built.get(&id) {
-            return Some(Some(*h));
+    let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
+    let mut pic_rect = RECT::default();
+    let pic = picture();
+    if !pic.is_invalid() {
+        unsafe {
+            let _ = GetClientRect(pic, &mut pic_rect);
         }
+    }
+    let client = (pic_rect.right.max(1) as u32, pic_rect.bottom.max(1) as u32);
+    let mon_wh = current_monitor_wh();
+    let res = BUILT.with_borrow_mut(|built| {
         let (img, _) = c.images.get(&id)?;
-        match cursor::build(img) {
+        let (disp_w, disp_h) = img.display_size();
+        let (tw, th) = viewer_cursor_target_size(disp_w, disp_h, stream, client, mon_wh);
+        if let Some(&(cw, ch, h)) = built.get(&id)
+            && (cw, ch) == (tw, th)
+        {
+            return Some(Some(h));
+        }
+        match cursor::build_scaled(img, tw, th) {
             Ok(h) => {
                 if let Some(dir) = CURSOR_DUMP.get() {
-                    match cursor::dump(h, img, &dir.join(format!("cursor-{id}.png"))) {
-                        Ok(()) => log!("cursor {id} built at {}x{}, saved", img.width, img.height),
+                    let scaled = cursor::scale_image(img, tw, th);
+                    match cursor::dump(h, &scaled, &dir.join(format!("cursor-{id}.png"))) {
+                        Ok(()) => log!("cursor {id} built at {}x{}, saved", scaled.width, scaled.height),
                         Err(e) => log!("cursor {id}: dump failed: {e:#}"),
                     }
                 }
-                built.insert(id, h);
+                if let Some((_, _, old)) = built.insert(id, (tw, th, h)) {
+                    to_destroy.push(old);
+                }
                 Some(Some(h))
             }
             Err(e) => {
@@ -1058,7 +1121,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WINDOW.store(0, Ordering::Relaxed);
             PICTURE.store(0, Ordering::Relaxed);
             BUILT.with_borrow_mut(|built| {
-                for (_, h) in built.drain() {
+                for (_, (_, _, h)) in built.drain() {
                     unsafe {
                         let _ = DestroyCursor(h);
                     }
@@ -1072,4 +1135,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::viewer_cursor_target_size;
+
+    #[test]
+    fn cursor_target_size_matches_host_physical_screen_proportion() {
+        // PETERBOOK (2880x1920, 175% DPI, CursorBaseSize=48 -> disp=72x72)
+        // viewed fullscreen on 2560x1440 monitor -> letterboxed picture is 2160x1440 (0.75x) -> 54x54.
+        assert_eq!(
+            viewer_cursor_target_size(72, 72, (2880, 1920), (2560, 1440), Some((2880, 1920))),
+            (54, 54)
+        );
+        // Same host streamed at 720p (1080x720) in 2560x1440 fullscreen still uses 2880 monitor width -> 54x54.
+        assert_eq!(
+            viewer_cursor_target_size(72, 72, (1080, 720), (2560, 1440), Some((2880, 1920))),
+            (54, 54)
+        );
+        // Local PC (2560x1440, 100% DPI, CursorBaseSize=48 -> disp=48x48) viewed fullscreen on 2560x1440 -> 48x48.
+        assert_eq!(
+            viewer_cursor_target_size(48, 48, (2560, 1440), (2560, 1440), Some((2560, 1440))),
+            (48, 48)
+        );
+        // Windowed 85% (2176x1180 -> letterbox 1770x1180) of 2880x1920 -> 72 * 1770 / 2880 = 44.25 -> 44x44.
+        assert_eq!(
+            viewer_cursor_target_size(72, 72, (2880, 1920), (2176, 1180), Some((2880, 1920))),
+            (44, 44)
+        );
+    }
 }

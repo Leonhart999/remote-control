@@ -175,11 +175,35 @@ impl Hello {
 /// Streams to an admitted viewer until either side ends the session.
 /// `service`: this is the service's helper (files are read as the console user).
 pub async fn session(conn: Connection, send: SendStream, mut recv: RecvStream, hello: Hello, cfg: PipeConfig, service: bool) -> Result<()> {
-    SESSIONS.lock().unwrap().push(conn.clone());
+    for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
+        log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
+        old.close(0u32.into(), b"replaced");
+    }
     let id = conn.stable_id();
     let r = stream(&conn, send, &mut recv, hello, cfg, service).await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
     r
+}
+
+/// Adds `conn` and takes out the sessions it replaces: a viewer window keeps
+/// its session key across reconnects and holds one connection at a time, so an
+/// older one from the same key is dead (its QUIC idle timeout has not run out
+/// yet) and would keep a second capture and encoder going.
+fn replace_session<C: SessionConn>(sessions: &mut Vec<C>, conn: &C) -> Vec<C> {
+    let (old, keep): (Vec<C>, Vec<C>) = std::mem::take(sessions).into_iter().partition(|c| c.remote() == conn.remote());
+    *sessions = keep;
+    sessions.push(conn.clone());
+    old
+}
+
+trait SessionConn: Clone {
+    fn remote(&self) -> EndpointId;
+}
+
+impl SessionConn for Connection {
+    fn remote(&self) -> EndpointId {
+        self.remote_id()
+    }
 }
 
 async fn stream(conn: &Connection, mut send: SendStream, recv: &mut RecvStream, hello: Hello, cfg: PipeConfig, service: bool) -> Result<()> {
@@ -352,7 +376,8 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Video and input never go through a public relay: while the only way left
 /// is one, the picture pauses; if no direct way (or own relay) comes back
-/// within `PAUSE_LIMIT`, the session ends.
+/// within `PAUSE_LIMIT`, the session ends. The picture also pauses (with no
+/// limit and nothing told the viewer) while the viewer is in the background.
 async fn watch_path(
     conn: Connection,
     tx: Arc<VideoTx>,
@@ -361,7 +386,8 @@ async fn watch_path(
     wtx: mpsc::UnboundedSender<Msg>,
 ) {
     let mut since: Option<Instant> = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut paused = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
     while conn.close_reason().is_none() {
         tick.tick().await;
         let (kind, addr, _) = net::selected_path(&conn);
@@ -370,8 +396,6 @@ async fn watch_path(
             (true, None) => {
                 log!("only a public relay ({addr}) between us: picture paused");
                 since = Some(Instant::now());
-                tx.paused.store(true, Ordering::Relaxed);
-                audio_paused.store(true, Ordering::Relaxed);
                 let _ = wtx.send(Msg::Paused { on: true });
             }
             (true, Some(t)) if t.elapsed() > PAUSE_LIMIT => {
@@ -382,12 +406,18 @@ async fn watch_path(
             (false, Some(t)) => {
                 log!("{} again after {:.1} s: picture goes on", kind.label(), t.elapsed().as_secs_f64());
                 since = None;
-                tx.paused.store(false, Ordering::Relaxed);
-                audio_paused.store(false, Ordering::Relaxed);
-                sh.want_key.store(true, Ordering::Relaxed);
                 let _ = wtx.send(Msg::Paused { on: false });
             }
             _ => {}
+        }
+        let want = since.is_some() || sh.viewer_away.load(Ordering::Relaxed);
+        if want != paused {
+            paused = want;
+            tx.paused.store(want, Ordering::Relaxed);
+            audio_paused.store(want, Ordering::Relaxed);
+            if !want {
+                sh.want_key.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -806,7 +836,15 @@ async fn control_loop(
             Msg::ReleaseAll => {
                 let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
             }
+            Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
+                if !sh.viewer_away.swap(true, Ordering::Relaxed) {
+                    log!("viewer went to the background: picture paused");
+                }
+            }
             Msg::Throttle { fps } => {
+                if sh.viewer_away.swap(false, Ordering::Relaxed) {
+                    log!("viewer is back: picture goes on");
+                }
                 let prev = sh.throttle_fps.swap(fps, Ordering::Relaxed);
                 if prev != fps {
                     if fps > 0 {
@@ -900,5 +938,34 @@ async fn control_loop(
     match result {
         Err(e) if format!("{e:#}").contains("closed") => Ok(()),
         r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SessionConn, replace_session};
+    use iroh::{EndpointId, SecretKey};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Fake(EndpointId, u32);
+
+    impl SessionConn for Fake {
+        fn remote(&self) -> EndpointId {
+            self.0
+        }
+    }
+
+    #[test]
+    fn reconnect_from_same_session_key_replaces_old_session() {
+        let viewer = SecretKey::from_bytes(&[1; 32]).public();
+        let other = SecretKey::from_bytes(&[2; 32]).public();
+        let mut s = vec![Fake(viewer, 1), Fake(other, 2)];
+        let old = replace_session(&mut s, &Fake(viewer, 3));
+        assert_eq!(old, vec![Fake(viewer, 1)]);
+        assert_eq!(s, vec![Fake(other, 2), Fake(viewer, 3)]);
+        // Another window (its own key) leaves the rest alone.
+        let third = SecretKey::from_bytes(&[3; 32]).public();
+        assert!(replace_session(&mut s, &Fake(third, 4)).is_empty());
+        assert_eq!(s.len(), 3);
     }
 }

@@ -276,6 +276,7 @@ impl Relay {
         let mut rc = RelayConfig::new(cfg.http_bind_addr);
         rc.tls = Some(TlsConfig::new(cfg.tls.https_bind_addr, CertConfig::Manual { server_config: tls }));
         rc.access = policy;
+        rc.enable_udp_relay = true;
         rc.handlers = vec![
             (Method::POST, api::CLAIM_PATH, route(&shared, Shared::claim)),
             (Method::POST, api::GUESTS_PATH, route(&shared, Shared::set_guests)),

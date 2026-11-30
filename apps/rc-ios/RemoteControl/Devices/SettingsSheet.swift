@@ -1,0 +1,377 @@
+import SwiftUI
+import UIKit
+
+/// Device name, connection preferences, primary relay, network check and app info.
+struct SettingsSheet: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var saved = false
+
+    private var relayOnlyBinding: Binding<Bool> {
+        Binding(get: { model.relayOnly }, set: { model.setRelayOnly($0) })
+    }
+
+    private var touchModeBinding: Binding<TouchMode> {
+        Binding(get: { model.defaultTouchMode }, set: { model.setDefaultTouchMode($0) })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent {
+                        TextField(model.modelName, text: $name)
+                            .multilineTextAlignment(.trailing)
+                            .onSubmit(save)
+                            .submitLabel(.done)
+                            .accessibilityLabel("设备名称")
+                            .accessibilityHint("留空时使用 \(model.modelName)")
+                    } label: {
+                        Label("设备名称", systemImage: "ipad.and.iphone")
+                    }
+                } footer: {
+                    Text(saved ? "已保存设备名称" : "电脑上看到的这台设备的名称，留空则使用设备型号")
+                }
+
+                Section {
+                    if model.ownRelayCount > 0 {
+                        Toggle(isOn: relayOnlyBinding) {
+                            Label("只走中转", systemImage: "arrow.triangle.branch")
+                        }
+                    }
+                    Picker(selection: touchModeBinding) {
+                        Text("触控板").tag(TouchMode.trackpad)
+                        Text("直触").tag(TouchMode.direct)
+                    } label: {
+                        Label("默认触控模式", systemImage: "hand.point.up.left")
+                    }
+                } header: {
+                    Text("连接")
+                } footer: {
+                    Text(connectionFooter)
+                }
+
+                if !model.ownRelays.isEmpty {
+                    primaryRelaySection
+                }
+
+                NetworkCheckSection(model: model)
+
+                Section("关于") {
+                    LabeledContent {
+                        Text(Self.version)
+                    } label: {
+                        Label("版本", systemImage: "info.circle")
+                    }
+                    UpdateCheckRow(model: model)
+                    if !model.localDeviceId.isEmpty {
+                        LabeledContent {
+                            Text(String(model.localDeviceId.prefix(10)))
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                        } label: {
+                            Label("本机 ID", systemImage: "number")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成", action: saveAndClose)
+                }
+            }
+            .onAppear { name = model.customName }
+        }
+    }
+
+    private var connectionFooter: String {
+        let touch = "触控板：像笔记本触控板一样移动光标；直触：点哪按哪。"
+        return model.ownRelayCount > 0 ? "只走中转：跳过直连，只经自建中转连接。" + touch : touch
+    }
+
+    /// One row per self-hosted relay plus 不设首选; the checked row is the current choice.
+    private var primaryRelaySection: some View {
+        let none = !model.ownRelays.contains { $0.primary }
+        return Section {
+            choiceRow("不设首选（自动）", selected: none) {
+                if !none { model.setPrimaryRelay("") }
+            }
+            ForEach(model.ownRelays) { relay in
+                choiceRow(relay.host.isEmpty ? relay.url : relay.host, selected: relay.primary) {
+                    if !relay.primary { model.setPrimaryRelay(relay.url) }
+                }
+            }
+        } header: {
+            Text("首选中转")
+        } footer: {
+            Text(none ? "走中转时自动选最快的自建中转，线路变慢时中途切换" : "走中转时固定走首选；它不可用时自动换到别的中转，恢复稳定后再换回。和「只走中转」一起用可锁定这台中转测试")
+        }
+    }
+
+    private func choiceRow(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func save() {
+        model.setDeviceName(name)
+        saved = true
+    }
+
+    private func saveAndClose() {
+        save()
+        dismiss()
+    }
+
+    private static var version: String {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+}
+
+/// Read-only network check (IPv6, NAT, relays), collapsible with a copyable report.
+struct NetworkCheckSection: View {
+    @ObservedObject var model: AppModel
+    @State private var copied = false
+    @State private var collapsed = false
+
+    private var hasItems: Bool {
+        if case .done(let report) = model.networkCheck { return !report.checks.isEmpty }
+        return false
+    }
+
+    var body: some View {
+        Section {
+            HStack(spacing: Theme.Spacing.m) {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("网络检测")
+                        Text(statusLine)
+                            .font(.footnote)
+                            .foregroundStyle(statusColor)
+                    }
+                } icon: {
+                    Image(systemName: "stethoscope")
+                }
+                Spacer(minLength: 0)
+                actions
+            }
+            if case .done(let report) = model.networkCheck, !collapsed {
+                ForEach(report.checks) { item in
+                    checkRow(item)
+                }
+                if !report.plainText.isEmpty {
+                    HStack {
+                        Spacer()
+                        Button(copied ? "已复制" : "复制诊断报告", action: copyReport)
+                            .buttonStyle(.bordered)
+                            .disabled(copied)
+                    }
+                }
+            }
+        } header: {
+            Text("网络")
+        } footer: {
+            Text("仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制报告排查")
+        }
+        .onChange(of: model.networkCheck) { phase in
+            if case .running = phase {
+                collapsed = false
+                copied = false
+            }
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            do {
+                try await Task.sleep(nanoseconds: 1_600_000_000)
+                copied = false
+            } catch {
+                // A new report or dismissal cancels the confirmation.
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        switch model.networkCheck {
+        case .idle:
+            Button("开始检测") { model.runNetworkCheck() }
+                .buttonStyle(.bordered)
+        case .running:
+            ProgressView()
+                .accessibilityHidden(true)
+        case .done:
+            HStack(spacing: Theme.Spacing.s) {
+                if hasItems {
+                    Button {
+                        withAnimation(Theme.Motion.quick) { collapsed.toggle() }
+                    } label: {
+                        Text(collapsed ? "展开" : "收起")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(collapsed ? "展开诊断详情" : "收起诊断详情")
+                }
+                Button("重测") { model.runNetworkCheck() }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("重新检测")
+            }
+        case .failed:
+            Button("重试") { model.runNetworkCheck() }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private var statusLine: String {
+        switch model.networkCheck {
+        case .idle: return "检测当前网络、IPv6、NAT 与中转连通性"
+        case .running: return "正在检测，约 3–5 秒…"
+        case .done(let report):
+            let sec = String(format: "%.1f", Double(report.elapsedMs) / 1000)
+            return "\(report.summary) · \(sec) 秒"
+        case .failed(let message): return "检测失败：\(message)"
+        }
+    }
+
+    /// The app toast lives on the session screen, so the copy confirms here instead.
+    private func copyReport() {
+        model.copyNetworkReport()
+        copied = true
+        UIAccessibility.post(notification: .announcement, argument: "已复制检测报告")
+    }
+
+    private var statusColor: Color {
+        switch model.networkCheck {
+        case .done(let report): return Self.color(report.level)
+        case .failed: return .red
+        default: return .secondary
+        }
+    }
+
+    private func checkRow(_ item: NetworkCheckItem) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: Self.symbol(item.level))
+                    .foregroundStyle(Self.color(item.level))
+                    .accessibilityLabel(Self.levelName(item.level))
+                Text(item.title)
+                Spacer(minLength: Theme.Spacing.s)
+                Text(item.value)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+            if !item.detail.isEmpty {
+                Text(item.detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    static func color(_ level: NetworkCheckLevel) -> Color {
+        switch level {
+        case .ok: return .green
+        case .info: return .secondary
+        case .warn: return .orange
+        case .error: return .red
+        }
+    }
+
+    static func symbol(_ level: NetworkCheckLevel) -> String {
+        switch level {
+        case .ok: return "checkmark.circle.fill"
+        case .info: return "info.circle.fill"
+        case .warn: return "exclamationmark.triangle.fill"
+        case .error: return "xmark.octagon.fill"
+        }
+    }
+
+    static func levelName(_ level: NetworkCheckLevel) -> String {
+        switch level {
+        case .ok: return "正常"
+        case .info: return "信息"
+        case .warn: return "注意"
+        case .error: return "异常"
+        }
+    }
+}
+
+/// Manual check against GitHub Releases (`ios-v*` tags); opens the release page in Safari to
+/// download the latest IPA for sideloading.
+struct UpdateCheckRow: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.m) {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("检查更新")
+                    Text(statusText)
+                        .font(.footnote)
+                        .foregroundStyle(statusColor)
+                }
+            } icon: {
+                Image(systemName: "arrow.down.circle")
+            }
+            Spacer(minLength: 0)
+            actionButton
+        }
+    }
+
+    @ViewBuilder
+    private var actionButton: some View {
+        switch model.updatePhase {
+        case .idle, .upToDate:
+            Button("检查") { model.checkForUpdates() }
+                .buttonStyle(.bordered)
+        case .checking:
+            ProgressView()
+                .accessibilityHidden(true)
+        case .available(let release):
+            Button("前往下载") { openURL(release.htmlURL) }
+                .buttonStyle(.borderedProminent)
+        case .failed:
+            Button("重试") { model.checkForUpdates() }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private var statusText: String {
+        switch model.updatePhase {
+        case .idle: return "手动检查 GitHub 最新版本"
+        case .checking: return "正在检查更新…"
+        case .upToDate: return "已是最新版本"
+        case .available(let release): return "发现新版本 v\(release.version)"
+        case .failed(let message): return message
+        }
+    }
+
+    private var statusColor: Color {
+        switch model.updatePhase {
+        case .available: return .accentColor
+        case .upToDate: return .green
+        case .failed: return .red
+        default: return .secondary
+        }
+    }
+}

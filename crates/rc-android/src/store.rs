@@ -30,6 +30,10 @@ pub struct StoreData {
     /// Each entry is one self-hosted relay (1..=4 URLs: IPv4 / IPv6 / domain).
     #[serde(default)]
     pub own_relays: Vec<Vec<String>>,
+    /// The primary relay (its first URL, one of `own_relays`), or none: then
+    /// every connection takes the best relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_relay: Option<String>,
     #[serde(default)]
     pub forgotten: Vec<String>,
 }
@@ -88,14 +92,96 @@ impl Store {
             .collect()
     }
 
+    /// One URL per self-hosted relay group (its first/preferred URL), matching
+    /// Windows `own_map`, so iroh never opens duplicate connections with the
+    /// same device key to a multi-URL relay.
+    pub fn own_relay_map_urls(&self) -> Vec<RelayUrl> {
+        self.data
+            .own_relays
+            .iter()
+            .filter_map(|g| g.iter().find_map(|s| s.parse::<RelayUrl>().ok()))
+            .collect()
+    }
+
+    pub fn own_relay_groups(&self) -> Vec<Vec<RelayUrl>> {
+        self.data
+            .own_relays
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|s| s.parse::<RelayUrl>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|g| !g.is_empty())
+            .collect()
+    }
+
+    fn group_matches(group: &[String], target: &str) -> bool {
+        if group.iter().any(|s| s == target) {
+            return true;
+        }
+        let Ok(t) = target.parse::<RelayUrl>() else {
+            return false;
+        };
+        group.iter().any(|s| {
+            s.parse::<RelayUrl>()
+                .is_ok_and(|u| crate::net_util::same_relay(&u, &t))
+        })
+    }
+
+    /// The primary relay's addresses, if one is set and still listed.
+    pub fn primary_group(&self) -> Option<Vec<RelayUrl>> {
+        let p = self.data.primary_relay.as_ref()?;
+        let g = self
+            .data
+            .own_relays
+            .iter()
+            .find(|g| Self::group_matches(g, p))?;
+        Some(g.iter().filter_map(|s| s.parse::<RelayUrl>().ok()).collect())
+    }
+
+    /// Whether `group` is the current primary relay.
+    pub fn is_primary_group(&self, group: &[String]) -> bool {
+        self.data
+            .primary_relay
+            .as_deref()
+            .is_some_and(|p| Self::group_matches(group, p))
+    }
+
+    /// Sets the primary relay to the own relay `url` belongs to, or clears it.
+    /// Returns whether the setting changed.
+    pub fn set_primary(&mut self, url: Option<&str>) -> bool {
+        let next = url.and_then(|u| {
+            self.data
+                .own_relays
+                .iter()
+                .find(|g| Self::group_matches(g, u))
+                .and_then(|g| g.first().cloned())
+        });
+        if next == self.data.primary_relay {
+            return false;
+        }
+        self.data.primary_relay = next;
+        self.save();
+        true
+    }
+
     pub fn add_own_relay(&mut self, urls: &[RelayUrl]) {
         if urls.is_empty() {
             return;
         }
         let strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+        let was_primary = self
+            .data
+            .own_relays
+            .iter()
+            .any(|g| self.is_primary_group(g) && strings.iter().any(|s| Self::group_matches(g, s)));
         self.data
             .own_relays
-            .retain(|g| !g.iter().any(|u| strings.contains(u)));
+            .retain(|g| !strings.iter().any(|s| Self::group_matches(g, s)));
+        if was_primary {
+            self.data.primary_relay = strings.first().cloned();
+        }
         self.data.own_relays.insert(0, strings);
         self.save();
     }

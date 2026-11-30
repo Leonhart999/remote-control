@@ -19,10 +19,11 @@
 
 - **Cross-Device Control for AI Agents**: One-click Skill install (`~/.claude/skills`, `~/.agents/skills`) lets Claude Code and Codex call `devices`, `exec`, and `cp` on your other Windows PCs, reusing the lobby's connections and device permissions.
 - **Remote Desktop**: GPU hardware encoding/decoding and DXGI rendering (up to 144 fps, 4:4:4 crisp text mode, FEC packet-loss recovery); supports multi-monitor switching, clipboard sync (text, images, files, folders), `Ctrl+Alt+Del`, and lock-screen control.
-- **Android Controller**: Control your PCs from a phone or tablet with trackpad and direct-touch modes, local zoom, and a full PC keyboard with modifier keys. See the [Android guide](docs/android.en.md).
+- **Android Controller (~5.2 MB)**: Control your PCs from a phone or tablet via a live desktop & running-windows hub; offers laptop-style trackpad and direct-touch modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan joystick, a bottom-right scroll wheel, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/guides/android.en.md).
 - **Remote Audio**: Supports Opus and lossless 24-bit PCM modes with independent volume control and one-click remote speaker mute.
 - **Remote Terminal & File Transfer**: Drop straight into remote PowerShell, run commands, or transfer files/folders via CLI without starting a desktop stream.
-- **Private Relay (Optional)**: Single Docker image with built-in self-signed TLS, no domain required, forwarding end-to-end encrypted traffic exclusively for your devices.
+- **Network Doctor & Multi-Relay Failover (Optional)**: Built-in **Network Diagnostics** (`Settings → Network Diagnostics` or `remote-control doctor`) checks IPv6, NAT, firewall, and relay health with one-click fixes; self-host one or more Docker relays using a low-latency UDP fast path (`7842/UDP`, automatic `7843/TCP` fallback when UDP is blocked), with automatic RTT/loss path selection or an optional primary relay with fast failover.
+- **Ultra-Lightweight & Quiet Updates**: ~20 MB single portable `.exe` on Windows; manual in-app update checks in **Settings** (GitHub & CNB mirrors) with zero background popups.
 
 ---
 
@@ -51,7 +52,12 @@
 | Firewall blocks all UDP                              | **Requires private relay** (via TCP) |
 
 - **Public Relay Assist**: Uses free public iroh nodes solely to exchange addresses for hole-punching — **never forwards screen video or input** (can be disabled in **Settings → Network & Discovery → Public Relay Assist**).
-- **Private Relay**: Forwards end-to-end encrypted traffic only when direct P2P fails. Try enabling IPv6 on your router first before deploying a relay (mobile hotspots and many campus networks have IPv6; most corporate LANs do not).
+- **Private Relays & Multi-Relay Selection**:
+  - PCs stay connected to all configured self-hosted relays and advertise all of them in connection codes; relays remain idle when no session is active.
+  - Self-hosted relays forward QUIC over a low-latency **UDP fast path (`7842/UDP`)** with automatic **`7843/TCP`** fallback when UDP is blocked.
+  - By default, path selection picks the best route by RTT + packet loss (direct is always preferred over relay). You can also pick an optional **Primary relay** in Settings: it fails over within ~2.5–3 s if the primary breaks or loses ≥ 20% packets and switches back after 30 s stable; combining a primary relay with **Relay only** pins traffic to that relay for testing.
+  - Active sessions probe all paths every 500 ms and drop dead paths within ~2 s without reconnecting.
+- **Network Diagnostics**: Before deploying a relay, run **Settings → Network Diagnostics** (or `remote-control doctor`) to check IPv6, firewall rules, TUN adapters, and relay reachability, with one-click fixes and sanitized report export.
 
 ---
 
@@ -65,9 +71,16 @@ Run `remote-control.exe` on both PCs:
 - **Across Networks**: Have the other side click **Copy Connection Code** and paste it into the top input bar (or press `Ctrl+V`). Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** on a temporary device to add each other as **Trusted Devices**; set a device as **My Devices** in the `···` menu for prompt-free connections on double-click.
 
-### 2. Control a PC from Your Phone
+### 2. Control a PC from Your Phone / Tablet
 
-Install `remote-control.apk` from [Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) (Android 10+, arm64). PCs on the same LAN appear automatically; tap one to connect. Across networks, tap **+** and paste the PC's connection code. Gestures, the white / yellow / blue circles on screen, and the keyboard are explained in the [Android guide](docs/android.en.md).
+Install the latest `remote-control.apk` (~5.2 MB, Android 10+, arm64) from [Releases](https://github.com/Peteroooooooo/remote-control/releases) (or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)). PCs on the same LAN appear automatically; tap one to connect. Across networks, tap **+** and paste the PC's connection code.
+
+- After connecting, you land on the **PC Hub**: live desktop preview at the top and running window cards below — tap once to bring a window to the front, tap again to open full screen.
+- Full screen offers laptop-style **Trackpad / Direct-Touch** modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan **joystick**, a bottom-right **scroll wheel**, a **full PC keyboard**, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/guides/android.en.md) for gestures.
+
+<p align="center">
+  <img src="docs/images/android-hub.jpg" width="760" alt="Android PC Hub" />
+</p>
 
 ### 3. Background Service
 
@@ -102,6 +115,7 @@ All commands (`remote-control <command> --help` shows each one's options):
 | `set <setting> <value> …` | Change settings, see [section 6](#6-command-line-setup--batch-deployment) |
 | `install-service` / `uninstall-service` | Install / remove the background service (admin) |
 | `service-status` | Show whether the background service is running |
+| `doctor` | Diagnose network connectivity, IPv6, firewall, and relay status |
 | `update` | Check for and install a new version |
 | `id` | Show this device's ID |
 | `host` | Stay online without the window, waiting to be connected to |
@@ -128,7 +142,7 @@ volumes:
 
    ![Relay TUI](docs/images/relay-tui.png)
 
-If you don't want to rent a cloud VPS, you can run `rc-relay` on a home Raspberry Pi, Linux SBC, or mini server (note: most corporate LANs lack IPv6 and still need a public IPv4 relay; see [Home Broadband Relay Guide](docs/home-relay.en.md) for trade-offs and setup). See [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md) for custom domains, TLS certificates, and advanced options.
+If you don't want to rent a cloud VPS, you can run `rc-relay` on a home Raspberry Pi, Linux SBC, or mini server (note: most corporate LANs lack IPv6 and still need a public IPv4 relay; see [Home Broadband Relay Guide](docs/guides/home-relay.en.md) for trade-offs and setup). See [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md) for custom domains, TLS certificates, and advanced options.
 
 ### 6. Command-Line Setup & Batch Deployment
 
@@ -136,7 +150,7 @@ If you don't want to rent a cloud VPS, you can run `rc-relay` on a home Raspberr
 
 ```powershell
 remote-control set relay rcr1… public off host-only on   # Join a private relay, turn off public assist, host only
-remote-control set relay rcr1A… relay rcr1B…             # Two relays: A normally, B when A cannot be reached
+remote-control set relay rcr1A… relay rcr1B…             # Multiple relays: auto-picks the fastest relay, or set an optional primary in Settings
 remote-control install-service                           # Install the background service (admin)
 ```
 
@@ -168,3 +182,7 @@ pause
 
 - `%~dp0` is the folder the `.bat` is in, so it finds the exe wherever the zip is extracted.
 - The second line installs the background service (reachable on the lock and login screens and UAC prompts). It needs **Run as administrator**, from the account that normally uses the PC. Without the service, delete that line and just double-click.
+
+---
+
+Licensed under AGPL-3.0, see [LICENSE](LICENSE).

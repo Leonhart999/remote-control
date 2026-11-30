@@ -115,6 +115,7 @@ struct Peer {
     /// e.g. after this computer's endpoint changed ports (`renew`).
     reached_at: Option<SocketAddr>,
     status: Status,
+    rtt_filter: net::FastRtt,
     /// When the current meet connection came up.
     since: Option<Instant>,
     conn: Option<Connection>,
@@ -133,6 +134,10 @@ struct Peer {
     redial: u64,
     /// It said it is a phone in its last hello or welcome.
     phone: bool,
+    /// When its newest own meet connection to this computer was welcomed:
+    /// one later than the last answer on this computer's connection means it
+    /// may have given that one up (`talk`).
+    called: Option<Instant>,
 }
 
 /// A meet connection that only holds a path through a device's self-hosted
@@ -158,6 +163,7 @@ impl Peer {
             home: Vec::new(),
             reached_at: None,
             status: Status::Checking,
+            rtt_filter: net::FastRtt::default(),
             since: None,
             conn: None,
             wake: Arc::new(Notify::new()),
@@ -169,6 +175,7 @@ impl Peer {
             keep_wait: KEEP_WAIT,
             redial: 0,
             phone: false,
+            called: None,
         }
     }
 
@@ -186,7 +193,7 @@ impl Peer {
 }
 
 fn is_lan_conn(c: &Connection) -> bool {
-    c.close_reason().is_none() && net::direct_addr(c).is_some_and(|a| net::is_lan(a.ip()))
+    c.close_reason().is_none() && net::lan_addr(c).is_some()
 }
 
 struct Issued {
@@ -243,8 +250,10 @@ struct St {
     /// Per-relay outcome of the last guest-list send: true = ok, false = fail
     /// (by the relay's first address).
     relay_ok: BTreeMap<String, bool>,
-    /// The own relay standing in while the chosen one does not answer.
-    using: Option<Vec<RelayUrl>>,
+    /// Per own relay (by its first address): whether it answered its last probe
+    /// (`relay_watch_loop`): its round trip in ms, None when it did not answer.
+    /// Missing: not probed yet.
+    relay_up: BTreeMap<String, Option<u32>>,
     /// Active hosting authorization carried across service handoff.
     handoff_host: Option<(EndpointId, String, Instant)>,
 }
@@ -297,8 +306,34 @@ const HELLO_AGAIN: u32 = 5;
 /// silent disconnect on the LAN is detected in ~4-6 s instead of ~10-15 s.
 const LAN_HELLO_AGAIN: u32 = 2;
 const LAN_ASK_WAIT: Duration = Duration::from_secs(2);
-/// How often a device that is not connected is tried again (`target-plan` 2.2).
+/// After it refused this computer, a device is tried again this much later.
 const REFIND_EVERY: Duration = Duration::from_secs(15);
+/// A device that is not connected is tried again `REDIAL_FIRST` after the
+/// first failed try, twice as long after each one more, up to `REDIAL_CAP`
+/// (`redial_wait`). Any wake-up (another network, the device on the LAN or
+/// calling in, a retry, the lobby window opening) starts over.
+const REDIAL_FIRST: Duration = Duration::from_secs(4);
+const REDIAL_CAP: Duration = Duration::from_secs(120);
+/// A deleted device that was not told yet is tried this many times per run.
+const FORGOTTEN_TRIES: u32 = 2;
+/// At start, the devices are tried this far apart, not all at once.
+const START_STAGGER: Duration = Duration::from_millis(250);
+/// A peer whose home is a self-hosted relay is looked for at the public
+/// relays too only every this many failed tries.
+const PUBLIC_EVERY_SELF_HOSTED: u32 = 4;
+/// Hello on a connection while the device has a newer one to this computer:
+/// this long for the answer before the newer one shows the card.
+const RIVAL_ASK_WAIT: Duration = Duration::from_secs(2);
+/// An incoming connection's path is logged once selected, or after this.
+const PATH_LOG_WAIT: Duration = Duration::from_secs(1);
+/// Going away: guest lists and codes on the own relays get this long, and
+/// everything including the endpoint's close `GOODBYE_BUDGET` (the service
+/// kills its helper 3 s after asking it to stop).
+const GOODBYE_RELAYS_WAIT: Duration = Duration::from_millis(1000);
+const GOODBYE_BUDGET: Duration = Duration::from_millis(2500);
+/// Handing off: the endpoint's close gets this long before the device key is
+/// free for the service's helper (it waits 10 s for it).
+const HANDOFF_CLOSE_WAIT: Duration = Duration::from_secs(3);
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
@@ -311,8 +346,10 @@ const ASK_WAIT: Duration = Duration::from_secs(30);
 const LOBBY_GONE: Duration = Duration::from_secs(4);
 /// No own relay connected for this long: the public relays help (if allowed).
 const FALLBACK_AFTER: Duration = Duration::from_secs(10);
-/// While they do, how often the own relays are asked whether they are back.
-const FALLBACK_RECHECK: Duration = Duration::from_secs(30);
+/// How often each own relay is asked for its round trip (`fallback_loop`),
+/// and how long it has to answer.
+const RELAY_PROBE_EVERY: Duration = Duration::from_secs(5);
+const RELAY_PROBE_WAIT: Duration = Duration::from_secs(3);
 /// How often `keep_loop` looks at the devices.
 const KEEP_EVERY: Duration = Duration::from_secs(5);
 /// A new connection gets this long for its path through the relay to come up.
@@ -321,6 +358,27 @@ const KEEP_OPEN: Duration = Duration::from_secs(10);
 /// twice as long after each one more, up to `KEEP_WAIT_MAX`.
 const KEEP_WAIT: Duration = Duration::from_secs(15);
 const KEEP_WAIT_MAX: Duration = Duration::from_secs(300);
+
+/// Wait before the next try after `fails` failed tries in a row: 4, 8, 16,
+/// 32, 64, then 120 s.
+fn redial_wait(fails: u32) -> Duration {
+    REDIAL_FIRST.saturating_mul(1 << fails.saturating_sub(1).min(16)).min(REDIAL_CAP)
+}
+
+/// Whether try number `round` (0: the first) of a peer at `home` goes to
+/// the public relays too: always when its home is unknown, every other try
+/// when its home is a public relay, every `PUBLIC_EVERY_SELF_HOSTED` when it
+/// is at a self-hosted relay (it falls back to the public ones only when
+/// that relay is gone).
+fn public_round(home: &[RelayUrl], round: u32) -> bool {
+    if home.is_empty() {
+        true
+    } else if home.iter().any(|h| net::public_index(h).is_none()) {
+        round % PUBLIC_EVERY_SELF_HOSTED == PUBLIC_EVERY_SELF_HOSTED - 1
+    } else {
+        round % 2 == 1
+    }
+}
 
 fn short(id: &EndpointId) -> String {
     format!("{} {}", crate::i18n::tr("设备", "Device"), &id.to_string()[..6])
@@ -354,16 +412,23 @@ fn first_of(group: &[RelayUrl], first: &RelayUrl) -> Vec<RelayUrl> {
     v
 }
 
-/// The own relay the endpoint uses: the chosen one (first in the list), or
-/// `using` while it stands in for the chosen one (`fallback_loop`).
-fn current_group(s: &Settings, using: &Option<Vec<RelayUrl>>) -> Option<Vec<RelayUrl>> {
-    using.clone().filter(|g| s.relays.contains(g)).or_else(|| s.relays.first().cloned())
+/// The own relays the endpoint stays connected to: every one, at its first
+/// address (one connection per relay: a second one from the same key would
+/// push the first off). Others reach this computer through any of them.
+fn own_map(s: &Settings) -> Option<Vec<RelayUrl>> {
+    let v: Vec<RelayUrl> = s.relays.iter().filter_map(|g| g.first().cloned()).collect();
+    (!v.is_empty()).then_some(v)
 }
 
-/// Every own relay gets the guest list (`guests_loop`); the endpoint is
-/// only at the one in use.
-fn relays_of(s: &Settings, using: &Option<Vec<RelayUrl>>) -> net::Relays {
-    net::Relays { own: current_group(s, using).unwrap_or_default(), public: s.public_relays, theirs: Vec::new(), token: None }
+/// The primary relay, if one is set: the first of the list.
+fn primary_of(s: &Settings) -> Option<&Vec<RelayUrl>> {
+    s.relays.first().filter(|_| s.primary)
+}
+
+/// Every own relay gets the guest list (`guests_loop`), and the endpoint is
+/// at all of them.
+fn relays_of(s: &Settings) -> net::Relays {
+    net::Relays { own: own_map(s).unwrap_or_default(), public: s.public_relays, theirs: Vec::new(), token: None, keep: true }
 }
 
 /// The relays in the endpoint's map for `r` (public fallback aside).
@@ -449,6 +514,12 @@ impl Shared {
         st.lobby_was_open = open;
         if open {
             log!("the lobby window is open");
+            // Someone looks at the list: devices waiting to be tried again are tried now.
+            for p in st.peers.values() {
+                if p.conn.is_none() {
+                    p.wake.notify_one();
+                }
+            }
         } else {
             log!("the lobby window closed: connection codes void, temporary devices forgotten");
             self.forget_strangers(st);
@@ -479,6 +550,43 @@ impl Shared {
         let mut m = self.meets.lock().unwrap();
         m.retain(|c| c.close_reason().is_none());
         m.push(conn.clone());
+    }
+
+    /// A live meet connection to `id` other than `conn`, the newest (the
+    /// device called again, so it may have given `conn` up).
+    fn rival(&self, id: &EndpointId, conn: &Connection) -> Option<Connection> {
+        let m = self.meets.lock().unwrap();
+        m.iter()
+            .rev()
+            .find(|c| c.remote_id() == *id && c.stable_id() != conn.stable_id() && c.close_reason().is_none())
+            .cloned()
+    }
+
+    /// Closes every meet connection (keepers too) with `code`, so the other
+    /// sides know at once and the endpoint's close does not wait for them.
+    fn close_meets(&self, code: u32, reason: &[u8]) {
+        for c in std::mem::take(&mut *self.meets.lock().unwrap()) {
+            c.close(code.into(), reason);
+        }
+        for p in self.st.lock().unwrap().peers.values_mut() {
+            if let Some(k) = p.keeper.take() {
+                k.conn.close(code.into(), reason);
+            }
+            if let Some(c) = &p.conn {
+                c.close(code.into(), reason);
+            }
+        }
+    }
+
+    /// Closes the endpoint, waiting at most `wait`: after the connections
+    /// have said goodbye, iroh closes its relay connections.
+    async fn close_endpoint(&self, wait: Duration) {
+        let t = Instant::now();
+        let ep = self.ep();
+        match tokio::time::timeout(wait, ep.close()).await {
+            Ok(()) => log!("endpoint closed in {} ms", t.elapsed().as_millis()),
+            Err(_) => log!("endpoint not closed within {} ms: its relay connections may linger", wait.as_millis()),
+        }
     }
 
     fn notice(&self, st: &mut St, text: impl Into<String>) {
@@ -545,12 +653,14 @@ impl Shared {
         for p in st.peers.values() {
             p.wake.notify_one();
         }
-        let after = relays_of(&st.settings, &st.using);
-        if map_urls(&before) != map_urls(&after) {
+        let after = relays_of(&st.settings);
+        net::set_primary(primary_of(&st.settings).cloned().unwrap_or_default());
+        let (old, new) = (map_urls(&before), map_urls(&after));
+        if old.iter().any(|u| !new.contains(u)) {
             let n = st.codes.iter().filter(|c| c.by.is_none()).count();
             st.codes.retain(|c| c.by.is_some());
             if n > 0 {
-                log!("the relay in use changed: {n} connection code(s) not used yet are void");
+                log!("a relay was removed: {n} connection code(s) not used yet are void");
             }
         }
         if before != after {
@@ -676,15 +786,37 @@ impl Shared {
 
     /// Where this computer is reachable now: its home relay, with the other
     /// addresses of the same own relay.
+    /// Where others find this computer: every own relay (the one it is home
+    /// at first, then the rest in list order), else the home relay (public).
     fn home_list(&self, st: &St) -> Vec<RelayUrl> {
-        match net::home_relay(&self.ep()) {
-            Some(h) => group_of(&st.settings, &h).map_or_else(|| vec![h.clone()], |g| first_of(g, &h)),
-            None => Vec::new(),
+        let home = net::home_relay(&self.ep());
+        let own = &st.settings.relays;
+        if own.is_empty() {
+            return home.into_iter().collect();
         }
+        let at = home.as_ref().and_then(|h| own.iter().position(|g| g.contains(h)));
+        let mut v = Vec::new();
+        match (at, home.as_ref()) {
+            (Some(i), Some(h)) => v.extend(first_of(&own[i], h)),
+            // At a public relay while no own one answers (`fallback_loop`).
+            (None, Some(h)) => v.push(h.clone()),
+            _ => {}
+        }
+        for (j, g) in own.iter().enumerate() {
+            if Some(j) != at {
+                v.extend(g.iter().cloned());
+            }
+        }
+        v
     }
 
     /// Makes sure `id` has a peer entry and a running task.
     fn ensure(self: &Arc<Self>, st: &mut St, id: EndpointId) {
+        self.ensure_after(st, id, Duration::ZERO);
+    }
+
+    /// `ensure`, a new task making its first try `delay` from now (or when woken).
+    fn ensure_after(self: &Arc<Self>, st: &mut St, id: EndpointId, delay: Duration) {
         if id == self.me {
             return;
         }
@@ -692,7 +824,7 @@ impl Shared {
         if !p.running {
             p.running = true;
             let wake = p.wake.clone();
-            tokio::spawn(peer_loop(self.clone(), id, wake));
+            tokio::spawn(peer_loop(self.clone(), id, wake, delay));
         } else {
             p.wake.notify_one();
         }
@@ -710,9 +842,35 @@ impl Shared {
         }
     }
 
+    /// Who an incoming connection is from, for the log: the device when the
+    /// relay says or the address is one it was seen at, else the address.
+    fn incoming_from(&self, addr: &iroh::endpoint::IncomingAddr) -> String {
+        use iroh::endpoint::IncomingAddr;
+        let st = self.st.lock().unwrap();
+        match addr {
+            IncomingAddr::Relay { url, endpoint_id } => {
+                format!("{} ({}) via {url}", endpoint_id.fmt_short(), self.shown_name(&st, endpoint_id))
+            }
+            IncomingAddr::Ip(sa) => {
+                let seen = |id: &EndpointId| {
+                    st.peers.get(id).is_some_and(|p| {
+                        p.lan.is_some_and(|(a, _)| a == *sa) || p.reached_at == Some(*sa) || p.code_addrs.contains(sa)
+                    }) || st.store.get(id).is_some_and(|d| d.addrs.contains(sa))
+                };
+                let ids = st.peers.keys().chain(st.store.devices.iter().map(|d| &d.id));
+                match ids.into_iter().find(|id| seen(id)) {
+                    Some(id) => format!("{sa} ({}, {})", id.fmt_short(), self.shown_name(&st, id)),
+                    None => sa.to_string(),
+                }
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
     /// Where to look for `id`: its addresses, and relays (its home, this
     /// computer's own relay, and the public ones every other round when its
-    /// home is unknown or did not work).
+    /// home is unknown or did not work; only every `PUBLIC_EVERY_SELF_HOSTED`
+    /// rounds when its home is a self-hosted relay).
     fn dial_plan(&self, st: &St, id: &EndpointId, round: u32) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let p = st.peers.get(id);
         let d = st.store.devices.iter().find(|d| d.id == *id);
@@ -741,8 +899,8 @@ impl Shared {
             None => d.map(|d| d.relays.clone()).unwrap_or_default(),
         };
         relays.extend(home.iter().filter(|h| public_ok || net::public_index(h).is_none()).cloned());
-        relays.extend(current_group(&st.settings, &st.using).unwrap_or_default());
-        if public_ok && (home.is_empty() || round % 2 == 1) {
+        relays.extend(own_map(&st.settings).unwrap_or_default());
+        if public_ok && public_round(&home, round) {
             relays.extend(net::public_relays());
         }
         let mut seen = BTreeSet::new();
@@ -890,7 +1048,8 @@ impl Shared {
         let stuck = kind == PathKind::Public
             && !net::has_direct_path(conn)
             && p.since.is_some_and(|t| t.elapsed() > UNREACHABLE_AFTER);
-        p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: rtt, path: kind } };
+        let shown_rtt = p.rtt_filter.push(rtt);
+        p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
         let direct = net::direct_addr(conn);
         if direct.is_some() {
             p.reached_at = direct;
@@ -991,9 +1150,9 @@ impl Shared {
                 if st.store.remove(id) {
                     self.save(st);
                     let msg = if crate::i18n::is_en() {
-                        format!("\"{name}\" removed this computer")
+                        format!("\"{name}\" removed this PC")
                     } else {
-                        format!("「{name}」把这台电脑删除了")
+                        format!("「{name}」已将本机从设备列表移除")
                     };
                     self.notice(st, msg);
                 }
@@ -1110,7 +1269,7 @@ impl Shared {
             return Msg::MeetRefuse { reason: meet::REFUSE_FORGOTTEN };
         }
         if !known(&st) {
-            let lan_direct = net::direct_addr(conn).filter(|a| net::is_lan(a.ip()));
+            let lan_direct = net::lan_addr(conn);
             let lan = st.peers.get(&from).is_some_and(|p| p.on_lan()) || lan_direct.is_some();
             if !(lan && st.settings.lan_visible) {
                 return Msg::MeetRefuse { reason: meet::REFUSE_UNKNOWN };
@@ -1358,7 +1517,8 @@ impl Node {
         }
         let handoff = load_handoff(&handoff_path(&opts.key));
         let detoured = net::ipv6_detour().is_some();
-        let ep = net::endpoint(secret.clone(), &relays_of(&settings, &None), true).await?;
+        net::set_primary(primary_of(&settings).cloned().unwrap_or_default());
+        let ep = net::node_endpoint(secret.clone(), &relays_of(&settings)).await?;
         let me = ep.id();
         log!("node: device id {me}{}", if opts.service { " (service)" } else { "" });
         for a in ep.bound_sockets() {
@@ -1406,7 +1566,7 @@ impl Node {
             notice_seq: 0,
             suggest: None,
             relay_ok: BTreeMap::new(),
-            using: None,
+            relay_up: BTreeMap::new(),
             handoff_host,
         };
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
@@ -1422,10 +1582,16 @@ impl Node {
             fallback: Default::default(),
         });
         {
+            // One after the other, not all at once (public relays rate-limit
+            // a burst): devices met before first, deleted ones last.
             let mut st = sh.st.lock().unwrap();
-            let ids: Vec<EndpointId> = st.store.devices.iter().map(|d| d.id).chain(st.peers.keys().copied()).collect();
-            for id in ids {
-                sh.ensure(&mut st, id);
+            let mut ids: Vec<EndpointId> = st.peers.keys().copied().collect();
+            ids.extend(st.store.devices.iter().map(|d| d.id).filter(|id| !st.store.is_forgotten(id)));
+            ids.extend(st.store.devices.iter().map(|d| d.id).filter(|id| st.store.is_forgotten(id)));
+            let mut seen = BTreeSet::new();
+            ids.retain(|id| seen.insert(*id));
+            for (i, id) in ids.into_iter().enumerate() {
+                sh.ensure_after(&mut st, id, START_STAGGER * i as u32);
             }
         }
         serve_endpoint(&sh, &ep);
@@ -1463,17 +1629,19 @@ impl Node {
                 log!("handoff save failed: {e:#}");
             }
         }
-        for c in std::mem::take(&mut *self.sh.meets.lock().unwrap()) {
-            c.close(net::CLOSE_HANDOFF.into(), b"handoff");
-        }
+        // First, with the handoff code (a closed connection keeps its first code).
+        self.sh.close_meets(net::CLOSE_HANDOFF, b"handoff");
         self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Their dials in flight go too (`peer_loop`).
         for p in self.sh.st.lock().unwrap().peers.values() {
             p.wake.notify_one();
         }
         let n = host::session_count();
         log!("node handing off (close code {}): closing {n} session(s)", net::CLOSE_HANDOFF);
         host::close_sessions(net::CLOSE_HANDOFF);
-        let _ = tokio::time::timeout(Duration::from_millis(1500), self.sh.ep().close()).await;
+        // The device key stays taken until the endpoint and its relay
+        // connections are gone: the helper waits for it before it goes online.
+        self.sh.close_endpoint(HANDOFF_CLOSE_WAIT).await;
         self.sh.st.lock().unwrap().hosting = None;
         self.sh.lock.lock().unwrap().take();
         log!("node stopped for handoff");
@@ -1483,33 +1651,48 @@ impl Node {
     /// relay's guest list loses the temporary devices first, and the
     /// connection codes not used yet go.
     pub async fn goodbye(&self, code: u32) {
+        let deadline = Instant::now() + GOODBYE_BUDGET;
         self.sh.leaving.store(true, std::sync::atomic::Ordering::SeqCst);
         // First, so the cards on the other side go at once (`departed`).
-        for c in std::mem::take(&mut *self.sh.meets.lock().unwrap()) {
-            c.close(net::CLOSE_STOPPED.into(), b"leaving");
+        self.sh.close_meets(net::CLOSE_STOPPED, b"leaving");
+        // No new dials, and those in flight go (`peer_loop`).
+        self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        for p in self.sh.st.lock().unwrap().peers.values() {
+            p.wake.notify_one();
         }
+        let n = host::session_count();
+        log!("node going away (close code {code}): closing {n} session(s)");
+        host::close_sessions(code);
         let (relays, list, codes) = {
             let st = self.sh.st.lock().unwrap();
             (st.settings.relays.clone(), self.sh.guests(&st), st.codes.iter().any(|c| c.by.is_none() && !c.expired()))
         };
+        // The own relays lose the temporary devices and unused codes; one
+        // that does not answer cannot hold up the rest.
         let mut handles = Vec::new();
         for relay in relays {
             let sh = self.sh.clone();
             let list = list.clone();
             handles.push(tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), sh.send_guests(&relay, &list)).await;
+                let _ = sh.send_guests(&relay, &list).await;
                 if codes {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), sh.send_invites(&relay, &[])).await;
+                    let _ = sh.send_invites(&relay, &[]).await;
                 }
             }));
         }
-        for h in handles {
-            let _ = h.await;
+        let all = async {
+            for h in handles.iter_mut() {
+                let _ = h.await;
+            }
+        };
+        if tokio::time::timeout(GOODBYE_RELAYS_WAIT, all).await.is_err() {
+            log!("own relays: not all told within {} ms", GOODBYE_RELAYS_WAIT.as_millis());
         }
-        let n = host::session_count();
-        log!("node going away (close code {code}): closing {n} session(s)");
-        host::close_sessions(code);
-        let _ = tokio::time::timeout(Duration::from_millis(1500), self.sh.ep().close()).await;
+        for h in handles {
+            h.abort();
+        }
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
+        self.sh.close_endpoint(left).await;
     }
 
     /// One request from the lobby (see the module comment and `lobby`).
@@ -1553,6 +1736,7 @@ impl Node {
             "set-public" => Ok(self.settings(|s| s.public_relays = f.get(1) == Some(&"1"))),
             "relay-claim" => self.claim_relay(f.get(1).copied().unwrap_or("")),
             "relay-use" => self.use_relay(f.get(1).copied().unwrap_or("")),
+            "relay-no-primary" => Ok(self.no_primary()),
             "relay-remove" => self.remove_relay(f.get(1).copied().unwrap_or("")),
             "disconnect" => {
                 if let Some(h) = &self.sh.st.lock().unwrap().hosting {
@@ -1639,24 +1823,24 @@ impl Node {
             s.language.as_str(),
             s.host_only as u8,
         );
-        // In the order of the list, the chosen relay first. home: in use;
-        // temp: in use while the chosen one does not answer; idle: joined,
-        // gets the guest list, not in use; fail: the last guest list did not
-        // go through; wait: in use, not connected yet.
-        let home = net::home_relay(&sh.ep());
-        let cur = current_group(s, &st.using);
+        // In the order of the list. home: the primary, answering; pdown: the
+        // primary, not answering (the 4th field: the relay with the shortest
+        // round trip that answers, carrying the data meanwhile); on / down:
+        // another relay answering or not; wait: not probed yet; fail: the
+        // last guest list did not go through.
+        let up = |g: &Vec<RelayUrl>| st.relay_up.get(&g[0].to_string()).copied();
+        let stand_in = s.relays.iter().skip(1).filter_map(|g| up(g).flatten().map(|ms| (ms, g))).min_by_key(|(ms, _)| *ms).map(|(_, g)| g[0].to_string());
         for (i, g) in s.relays.iter().enumerate() {
             let ok = st.relay_ok.get(&g[0].to_string()).copied();
-            let state = if ok == Some(false) {
-                "fail"
-            } else if cur.as_ref() != Some(g) {
-                "idle"
-            } else if home.as_ref().is_some_and(|h| g.contains(h)) && net::connected_to(&sh.ep(), g) {
-                if i == 0 { "home" } else { "temp" }
-            } else {
-                "wait"
+            let primary = i == 0 && s.primary;
+            let (state, via) = match (ok, up(g)) {
+                (Some(false), _) => ("fail", None),
+                (_, None) => ("wait", None),
+                (_, Some(Some(_))) => (if primary { "home" } else { "on" }, None),
+                (_, Some(None)) if primary => ("pdown", stand_in.clone()),
+                (_, Some(None)) => ("down", None),
             };
-            out += &format!("relay\t{}\t{state}\t\n", url_list(g));
+            out += &format!("relay\t{}\t{state}\t{}\n", url_list(g), via.unwrap_or_default());
         }
         if let Some(h) = &st.hosting {
             out += &format!("hosting\t{}\t{}\n", h.id, h.name);
@@ -1703,11 +1887,13 @@ impl Node {
         let (text, own) = {
             let mut st = self.sh.st.lock().unwrap();
             let home = net::home_relay(&self.sh.ep());
-            let find = match (current_group(&st.settings, &st.using), home) {
-                (Some(g), Some(h)) if g.contains(&h) => Find::Relay(first_of(&g, &h)),
-                (Some(g), _) => Find::Relay(g),
-                (None, Some(h)) => net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public),
-                (None, None) => Find::Nowhere,
+            // Every own relay (the primary first, it is first in the list):
+            // the computer is on all of them, the receiver tries all at once.
+            let own: Vec<RelayUrl> = st.settings.relays.iter().flatten().cloned().collect();
+            let find = match home {
+                _ if !own.is_empty() => Find::Relay(own),
+                Some(h) => net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public),
+                None => Find::Nowhere,
             };
             let code = ConnCode { device: self.sh.me, token, find, addrs: code_addrs(&self.sh.ep()) };
             let text = code.encode();
@@ -1835,8 +2021,8 @@ impl Node {
         let name = self.sh.st.lock().unwrap().settings.shown_name();
         let claim = rc_relay::client::claim(&code, &self.sh.secret, &name, &ca);
         let urls = self.sh.rt.block_on(claim).map_err(relay_error)?;
-        log!("joined the relay {}: using it from now on", url_list(&urls));
-        self.choose_relay(urls.clone());
+        log!("joined the relay {}", url_list(&urls));
+        self.put_relay(urls.clone(), false);
         Ok(url_list(&urls))
     }
 
@@ -1857,22 +2043,35 @@ impl Node {
         Ok(String::new())
     }
 
-    /// 「使用」 on a relay of the list: it is the chosen one from now on.
+    /// 「设为首选」 on a relay of the list: the primary one from now on.
     fn use_relay(&self, urls: &str) -> Result<String> {
         let relay = self.own_relay(urls)?;
-        log!("chose the relay {}: using it from now on", url_list(&relay));
-        self.choose_relay(relay);
+        log!("the relay {} is the primary one from now on", url_list(&relay));
+        self.put_relay(relay, true);
         Ok(String::new())
     }
 
-    /// Makes `relay` the chosen one (first in the list) and uses it now; the
-    /// same relay at other addresses gives way to it.
-    fn choose_relay(&self, relay: Vec<RelayUrl>) {
+    /// 「取消首选」: no primary relay; every connection takes the best one.
+    fn no_primary(&self) -> String {
+        log!("no primary relay from now on: each connection takes the best one");
+        self.settings(|s| s.primary = false)
+    }
+
+    /// Puts `relay` in the list: first and the primary one with `primary`,
+    /// else last (where it is when already listed). The same relay at other
+    /// addresses gives way to it.
+    fn put_relay(&self, relay: Vec<RelayUrl>, primary: bool) {
         let mut st = self.sh.st.lock().unwrap();
-        let before = relays_of(&st.settings, &st.using);
+        let before = relays_of(&st.settings);
+        let at = st.settings.relays.iter().position(|g| *g == relay || g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
         st.settings.relays.retain(|g| *g != relay && !g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
-        st.settings.relays.insert(0, relay);
-        st.using = None;
+        if primary {
+            st.settings.relays.insert(0, relay);
+            st.settings.primary = true;
+        } else {
+            let at = at.unwrap_or(st.settings.relays.len()).min(st.settings.relays.len());
+            st.settings.relays.insert(at, relay);
+        }
         self.sh.settings_changed(&mut st, before);
     }
 
@@ -1976,7 +2175,7 @@ impl Node {
             relays.retain(|r| net::public_index(r).is_none());
         }
         let own_relays: Vec<String> =
-            current_group(&st.settings, &st.using).unwrap_or_default().iter().map(|r| r.to_string()).collect();
+            own_map(&st.settings).unwrap_or_default().iter().map(|r| r.to_string()).collect();
         format!(
             "{}\t{}\t{}\t{}\t{}",
             list(addrs.iter().map(|a| a.to_string()).collect()),
@@ -1989,12 +2188,9 @@ impl Node {
 
     fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
         let mut st = self.sh.st.lock().unwrap();
-        let before = relays_of(&st.settings, &st.using);
+        let before = relays_of(&st.settings);
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
-        if st.using.as_ref().is_some_and(|g| !st.settings.relays.contains(g)) {
-            st.using = None;
-        }
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         crate::i18n::set_pref(st.settings.language);
         if self.sh.opts.service
@@ -2014,7 +2210,9 @@ async fn apply_relays(ep: &Endpoint, before: &net::Relays, after: &net::Relays) 
         ep.remove_relay(u).await;
     }
     for u in new.iter().filter(|u| !old.contains(u)) {
-        ep.insert_relay(u.clone(), Arc::new(RelayConfig::from(u.clone()))).await;
+        let c = RelayConfig::from(u.clone());
+        let c = if after.keep && after.own.contains(u) { c.keep_connected() } else { c };
+        ep.insert_relay(u.clone(), Arc::new(c)).await;
     }
     log!("relays now: {}", new.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(", "));
 }
@@ -2074,11 +2272,17 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         Ask::In => "in",
         Ask::None => "-",
     };
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\n", listed as u8, auto as u8)
+    let phone = (st.store.get(id).is_some_and(|d| d.phone) || p.is_some_and(|p| p.phone)) as u8;
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\n", listed as u8, auto as u8)
 }
 
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
-async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>) {
+/// The first try is `delay` from now, or sooner when woken.
+async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Duration) {
+    if !delay.is_zero() {
+        let _ = tokio::time::timeout(delay, wake.notified()).await;
+    }
+    // Failed tries in a row (`redial_wait`); any wake-up starts over.
     let mut round = 0u32;
     loop {
         let (addrs, relays, invite, redial) = {
@@ -2119,14 +2323,18 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>) {
             if blocked {
                 std::future::pending().await
             } else {
-                sh.ep().connect(target, meet::ALPN).await
+                let ep = sh.ep();
+                net::wait_relay_if_needed(&ep, !addrs.is_empty(), !relays.is_empty()).await;
+                ep.connect(target, meet::ALPN).await
             }
         }));
         let r = loop {
             tokio::select! {
                 res = &mut dial => break Some(res),
                 _ = wake.notified() => {
-                    if sh.st.lock().unwrap().peers.get(&id).is_some_and(|p| p.redial != redial) {
+                    // Going away: the half-open dial goes now, so the
+                    // endpoint's close need not wait for it.
+                    if sh.is_stopped() || sh.st.lock().unwrap().peers.get(&id).is_some_and(|p| p.redial != redial) {
                         break None;
                     }
                 }
@@ -2143,13 +2351,24 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>) {
                     Ok(Err(e)) => format!("{e:#}"),
                     _ => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
                 };
+                if sh.is_stopped() {
+                    continue;
+                }
+                let wait = redial_wait(round);
+                let forgotten = sh.st.lock().unwrap().store.is_forgotten(&id);
                 if round <= 2 || round.is_multiple_of(20) {
-                    log!("{} not reached ({} addresses, {} relays): {why}", id.fmt_short(), addrs.len(), relays.len());
+                    let next = if forgotten && round >= FORGOTTEN_TRIES {
+                        "deleted here: not tried again this run unless it shows up".to_string()
+                    } else {
+                        format!("next try in {} s", wait.as_secs())
+                    };
+                    log!("{} not reached ({} addresses, {} relays): {why}; {next}", id.fmt_short(), addrs.len(), relays.len());
                 }
                 {
                     let mut st = sh.st.lock().unwrap();
-                    // A deleted device that stays away is told next run, not every 15 s forever.
-                    let give_up = round >= 4 && st.store.is_forgotten(&id);
+                    // A deleted device that stays away is told next run (or
+                    // when it shows up), not tried forever.
+                    let give_up = round >= FORGOTTEN_TRIES && st.store.is_forgotten(&id);
                     if let Some(p) = st.peers.get_mut(&id) {
                         // Its own connection to this computer still shows the card.
                         if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
@@ -2173,13 +2392,12 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>) {
                     } else if round == 1 && st.peers.get(&id).is_some_and(|p| p.met == Some(Met::Code) && p.token.is_some()) {
                         Duration::from_secs(2)
                     } else {
-                        REFIND_EVERY
+                        wait
                     }
                 };
-                if !retry.is_zero() {
-                    let _ = tokio::time::timeout(retry, wake.notified()).await;
-                }
-                if sh.st.lock().unwrap().peers.get(&id).is_some_and(|p| p.redial != redial) {
+                // Woken (another network, seen on the LAN, it called in, a
+                // retry, the lobby window opened): try now, from the start.
+                if retry.is_zero() || tokio::time::timeout(retry, wake.notified()).await.is_ok() {
                     round = 0;
                 }
                 continue;
@@ -2227,20 +2445,35 @@ fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
 async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
+    // When `conn` last answered a hello.
+    let mut answered: Option<Instant> = None;
     loop {
-        let (hi, sent, lan_temp) = {
+        if conn.close_reason().is_some() {
+            return false;
+        }
+        let (hi, sent, lan_temp, probe) = {
             let st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) {
                 return false;
             }
             let (hi, sent) = sh.hello(&st, &id);
-            (hi, sent, is_lan_temp(&st, &id))
+            // It called again since `conn` last answered: it may have given
+            // `conn` up (another network), so this hello waits less, and its
+            // newer connection shows the card if `conn` does not answer.
+            let called = st.peers.get(&id).and_then(|p| p.called);
+            let probe = matches!((answered, called), (Some(a), Some(c)) if c > a);
+            (hi, sent, is_lan_temp(&st, &id), probe)
         };
         let reply = if lan_temp {
             meet::ask_within(conn, &hi, LAN_ASK_WAIT).await
+        } else if probe {
+            meet::ask_within(conn, &hi, RIVAL_ASK_WAIT).await
         } else {
             meet::ask(conn, &hi).await
         };
+        if reply.is_ok() {
+            answered = Some(Instant::now());
+        }
         match reply {
             Ok(Msg::MeetWelcome { name, home, event, platform, .. }) => {
                 let (first, done) = {
@@ -2252,6 +2485,9 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                 if first {
                     let (k, addr, rtt) = net::selected_path(conn);
                     log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), k.label());
+                    if rtt > 240.0 {
+                        spawn_rtt_settle(conn.clone());
+                    }
                 }
                 sh.changed();
                 if done {
@@ -2267,16 +2503,45 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             }
             Ok(_) => return false,
             Err(e) => {
-                log!("hello to {}: {e:#}", id.fmt_short());
+                if conn.close_reason().is_some() || sh.is_stopped() {
+                    // It ended meanwhile: not a hello without an answer.
+                    return false;
+                }
+                let mut st = sh.st.lock().unwrap();
+                let rival = sh.rival(&id, conn);
+                match (rival, st.peers.get_mut(&id)) {
+                    (Some(r), Some(p)) => {
+                        log!("hello to {}: {e:#}; its newer connection shows it", id.fmt_short());
+                        if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id()) {
+                            p.conn = Some(r);
+                            p.rtt_filter.reset();
+                            p.since = Some(Instant::now());
+                        }
+                    }
+                    _ => log!("hello to {}: {e:#}", id.fmt_short()),
+                }
                 return false;
             }
         }
         // Hello again now and then: when only this side can call, the other
         // side's news (a request to remember) comes back in the welcome.
+        // Poll every 500 ms for the first 4 s so initial RTT spikes settle visibly fast.
+        let mut last_settle = Instant::now();
+        let warmup_rounds = 8u32;
         let mut rounds = 0u32;
         loop {
+            let interval = if rounds < warmup_rounds {
+                Duration::from_millis(500)
+            } else {
+                STATUS_EVERY
+            };
             tokio::select! {
-                _ = tokio::time::sleep(STATUS_EVERY) => {
+                _ = tokio::time::sleep(interval) => {
+                    let (_, _, rtt) = net::selected_path(conn);
+                    if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
+                        last_settle = Instant::now();
+                        spawn_rtt_settle(conn.clone());
+                    }
                     let mut st = sh.st.lock().unwrap();
                     if !sh.wanted(&st, &id) {
                         return false;
@@ -2286,7 +2551,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                     drop(st);
                     sh.changed();
                     rounds += 1;
-                    if rounds >= every {
+                    if rounds >= warmup_rounds + (every.saturating_sub(2)) {
                         break;
                     }
                 }
@@ -2302,9 +2567,10 @@ async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
     while let Some(incoming) = ep.accept().await {
         let sh = sh.clone();
         tokio::spawn(async move {
+            let from = sh.incoming_from(&incoming.remote_addr());
             let conn = match incoming.await {
                 Ok(c) => c,
-                Err(e) => return log!("incoming connection failed: {e:#}"),
+                Err(e) => return log!("incoming connection from {from} failed: {e:#}"),
             };
             if conn.alpn() == meet::ALPN {
                 serve_meet(sh, conn).await;
@@ -2327,6 +2593,32 @@ fn departed(conn: &Connection) -> bool {
         if c.error_code.into_inner() == u64::from(net::CLOSE_STOPPED) || &c.reason[..] == b"forgotten")
 }
 
+/// Sends a short burst of 1-byte QUIC datagrams on a meet connection when RTT is
+/// elevated, so `noq`'s RFC 6298 smoothed RTT decays within ~1.5 s instead of ~25 s.
+fn spawn_rtt_settle(conn: Connection) {
+    tokio::spawn(async move {
+        let (_, _, start_rtt) = net::selected_path(&conn);
+        for step in 0..16u8 {
+            if conn.close_reason().is_some() {
+                break;
+            }
+            if conn.send_datagram(bytes::Bytes::from_static(&[0])).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let _ = conn.send_datagram(bytes::Bytes::from_static(&[0]));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let (_, _, rtt) = net::selected_path(&conn);
+            if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
+                break;
+            }
+            if step >= 8 && start_rtt > 0.0 && rtt >= start_rtt * 0.85 {
+                break;
+            }
+        }
+    });
+}
+
 async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
     let from = conn.remote_id();
     if sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2339,6 +2631,16 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
         match meet::next_hi(&conn).await {
             Ok(Some((Msg::MeetHi { name, home, token, event, platform, .. }, send))) => {
                 let forget = event == meet::EVENT_FORGET && token.is_none();
+                // A device met only on the LAN is let in for its LAN path;
+                // when its handshake finished over a relay, that path opens
+                // a moment later.
+                let wait_lan = token.is_none() && net::lan_addr(&conn).is_none() && {
+                    let st = sh.st.lock().unwrap();
+                    !sh.knows(&st, &from) && !st.store.is_forgotten(&from) && st.settings.lan_visible
+                };
+                if wait_lan && net::wait_lan_addr(&conn, Duration::from_millis(1500)).await.is_none() {
+                    log!("{} ({name}) is not on this LAN yet: {}", from.fmt_short(), net::describe_paths(&conn));
+                }
                 let reply = sh.on_hi(from, &conn, name, home, token, event, platform);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
                 if let Err(e) = meet::answer(send, &reply).await {
@@ -2373,32 +2675,82 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
 async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
     let from = conn.remote_id();
     let mine = |p: &Peer| p.conn.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id());
+    if let Some(p) = sh.st.lock().unwrap().peers.get_mut(&from) {
+        p.called = Some(Instant::now());
+        // Shown over this computer's connection: its task checks that one now.
+        if p.conn.as_ref().is_some_and(|c| c.stable_id() != conn.stable_id() && c.close_reason().is_none()) {
+            p.wake.notify_one();
+        }
+    }
+    let mut last_settle = Instant::now();
+    let mut initial_checked = false;
+    let mut warmup_rounds = 0u32;
+    let mut path_logged = false;
+    let attached = Instant::now();
     loop {
         {
             let mut st = sh.st.lock().unwrap();
-            let lan_ok = st.peers.get(&from).is_some_and(|p| p.met == Some(Met::Lan)) && is_lan_conn(&conn);
+            // A LAN device holding a LAN connection here is on the LAN, even
+            // when its discovery answers pause (a phone in the background) and
+            // this computer's own connection to it went over a relay.
+            let lan_ok = is_lan_conn(&conn)
+                && st.peers.get_mut(&from).is_some_and(|p| {
+                    if p.met == Some(Met::Lan)
+                        && let Some(a) = net::lan_addr(&conn)
+                    {
+                        p.lan = Some((a, Instant::now()));
+                    }
+                    p.met == Some(Met::Lan)
+                });
             if sh.is_stopped() || !(sh.knows(&st, &from) || sh.lan_open(&st) && lan_ok) {
                 drop(st);
+                if !sh.is_stopped() {
+                    log!("{} no longer known or on this LAN: closing its connection ({})", from.fmt_short(), net::describe_paths(&conn));
+                }
                 conn.close(0u32.into(), b"forgotten");
                 break;
             }
             if let Some(p) = st.peers.get_mut(&from) {
                 if conn.close_reason().is_none() && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
                     p.conn = Some(conn.clone());
+                    p.rtt_filter.reset();
                     p.since = Some(Instant::now());
+                    path_logged = false;
+                }
+                if mine(p) && !path_logged {
+                    // Logged once a path is selected (a moment after the handshake).
                     let (k, addr, rtt) = net::selected_path(&conn);
-                    log!("{} reached this computer: shown over its connection, {} {addr}, {rtt:.0} ms", from.fmt_short(), k.label());
+                    if k != PathKind::None || attached.elapsed() >= PATH_LOG_WAIT {
+                        path_logged = true;
+                        log!("{} reached this computer: shown over its connection, {} {addr}, {rtt:.0} ms", from.fmt_short(), k.label());
+                        if rtt > 240.0 && !initial_checked {
+                            initial_checked = true;
+                            last_settle = Instant::now();
+                            spawn_rtt_settle(conn.clone());
+                        }
+                    }
                 }
                 if mine(p) {
+                    let (_, _, rtt) = net::selected_path(&conn);
+                    if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
+                        last_settle = Instant::now();
+                        spawn_rtt_settle(conn.clone());
+                    }
                     sh.path_status(&mut st, &from);
                     drop(st);
                     sh.changed();
                 }
             }
         }
+        let interval = if warmup_rounds < 8 {
+            warmup_rounds += 1;
+            Duration::from_millis(500)
+        } else {
+            STATUS_EVERY
+        };
         tokio::select! {
             _ = conn.closed() => break,
-            _ = tokio::time::sleep(STATUS_EVERY) => {}
+            _ = tokio::time::sleep(interval) => {}
         }
     }
     let mut st = sh.st.lock().unwrap();
@@ -2413,6 +2765,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
     if st.peers.get(&from).is_some_and(mine) {
         if let Some(p) = st.peers.get_mut(&from) {
             p.conn = None;
+            p.rtt_filter.reset();
             p.since = None;
             p.status = Status::Offline;
         }
@@ -2454,13 +2807,28 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     };
     log!("{name} ({}) controls this computer now", device.fmt_short());
     sh.changed();
-    let r = host::session(conn, send, recv, hello.0, sh.opts.pipe, sh.opts.service).await;
+    let r = host::session(conn.clone(), send, recv, hello.0, sh.opts.pipe, sh.opts.service).await;
     match r {
         Ok(()) => log!("{name} left"),
         Err(e) => log!("session with {name} ended: {e:#}"),
     }
-    end_use(&mut sh.st.lock().unwrap(), false);
+    // Lost on the way (no close from either side): the viewer comes back
+    // with the same session for a while, and is let in again without asking.
+    let lost = transport_lost(conn.close_reason().as_ref());
+    if lost {
+        log!("the connection to {name} was lost: let in again without asking for {} s", LINGER.as_secs());
+    }
+    end_use(&mut sh.st.lock().unwrap(), lost);
     sh.changed();
+}
+
+/// Whether a session's connection ended without a close from either side
+/// (no packets for the idle timeout, or a stateless reset after the other
+/// side's endpoint went away): not the viewer leaving, nor this computer
+/// ending it (【断开】, stopping, a refusal).
+fn transport_lost(reason: Option<&iroh::endpoint::ConnectionError>) -> bool {
+    use iroh::endpoint::ConnectionError;
+    matches!(reason, Some(ConnectionError::TimedOut | ConnectionError::Reset))
 }
 
 /// A shell, command or copy (`term`): who it is, whether it may (as for a desktop session), then the request.
@@ -2547,6 +2915,15 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             Met::Lan => sh.lan_open(&st),
             Met::Code => sh.lobby_open(&st),
         });
+        // A device asking from the LAN is met on the LAN, as its hello would
+        // be (`on_hi`), even if its lobby connection just went away.
+        let met = met.or_else(|| {
+            let on_lan = st.peers.get(&device).is_some_and(|p| p.on_lan()) || net::lan_addr(conn).is_some();
+            (on_lan && st.settings.lan_visible && !st.store.is_forgotten(&device)).then(|| {
+                st.peers.entry(device).or_insert_with(Peer::new).met = Some(Met::Lan);
+                Met::Lan
+            })
+        });
         let kind = match (&listed, met) {
             (Some(_), _) => Kind::Trusted,
             (None, Some(m)) => Kind::New { via_code: m == Met::Code },
@@ -2609,8 +2986,10 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
     st.hosting = Some(Hosting { id, name: name.to_string(), _bar: bar, uses: 1, idle_since: None, cut });
 }
 
-/// One use of the hosting ended. `linger`: it was a command or a copy, so
-/// the permission stays `LINGER` for the next one.
+/// One use of the hosting ended. `linger`: it was a command or a copy, or a
+/// desktop session whose connection was lost (`transport_lost`), so the
+/// permission stays `LINGER` for the next one (the viewer reconnects with
+/// the same session for up to 45 s). 【断开】 ends it anyway.
 fn end_use(st: &mut St, linger: bool) {
     let Some(h) = st.hosting.as_mut() else { return };
     h.uses = h.uses.saturating_sub(1);
@@ -2964,112 +3343,77 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
     }
 }
 
-/// With own relays the endpoint is at one of them: the chosen one (first in
-/// the list). When the one in use has not been connected for
-/// `FALLBACK_AFTER`, the next own relay that answers stands in; when none
-/// does, the public relays help (if allowed), so devices still meet and find
-/// a direct way; video stays off them as always. Every `FALLBACK_RECHECK`
-/// the chosen relay is asked whether it answers again, and taken back then.
+/// The endpoint stays at every own relay. Every `RELAY_PROBE_EVERY` each one
+/// is asked for its round trip (shown in the lobby; the primary one not
+/// answering is shown as such, with the relay carrying the data meanwhile).
+/// When none answers for `FALLBACK_AFTER`, the public relays help (if
+/// allowed), so devices still meet and find a direct way; video stays off
+/// them as always. They leave again once an own relay answers.
 async fn fallback_loop(sh: Arc<Shared>) {
     use std::sync::atomic::Ordering::SeqCst;
     let mut down_since: Option<Instant> = None;
-    let mut asked: Option<Instant> = None;
-    let mut last: Option<Vec<RelayUrl>> = None;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
         if sh.is_stopped() {
             return;
         }
-        let (groups, public_ok, cur) = {
+        let (groups, public_ok) = {
             let st = sh.st.lock().unwrap();
-            (st.settings.relays.clone(), st.settings.public_relays, current_group(&st.settings, &st.using))
+            (st.settings.relays.clone(), st.settings.public_relays)
         };
-        let Some(cur) = cur else {
+        if groups.is_empty() {
             // No own relay: the public relays are the endpoint's own anyway (`apply_relays`).
             sh.fallback.store(false, SeqCst);
-            (down_since, last) = (None, None);
-            continue;
-        };
-        if last.as_ref() != Some(&cur) {
             down_since = None;
-            last = Some(cur.clone());
+            tokio::time::sleep(RELAY_PROBE_EVERY).await;
+            continue;
         }
-        let chosen = groups[0].clone();
+        let mut probes = tokio::task::JoinSet::new();
+        for g in groups.iter().cloned() {
+            probes.spawn(async move {
+                let rtt = rc_relay::client::ping_rtt(&g, &rc_relay::tls::ca(), RELAY_PROBE_WAIT).await.ok();
+                (g[0].to_string(), rtt.map(|d| d.as_millis().clamp(1, u32::MAX as u128) as u32))
+            });
+        }
+        let mut seen = BTreeMap::new();
+        while let Some(r) = probes.join_next().await {
+            if let Ok((k, v)) = r {
+                seen.insert(k, v);
+            }
+        }
+        let any_up = seen.values().any(Option::is_some);
+        {
+            let mut st = sh.st.lock().unwrap();
+            let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
+            let primary = primary_of(&st.settings).map(|g| g[0].to_string());
+            if let Some(p) = &primary
+                && st.relay_up.get(p).is_some_and(Option::is_some) != seen.get(p).is_some_and(Option::is_some)
+            {
+                let up = seen.get(p).is_some_and(Option::is_some);
+                log!("the primary relay {p} {}", if up { "answers again" } else { "does not answer: connections take the best other relay" });
+            }
+            st.relay_up = seen;
+            if was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() {
+                sh.changed();
+            }
+        }
         let on = sh.fallback.load(SeqCst);
-        if net::connected_to(&sh.ep(), &cur) || (on && !public_ok) {
+        if any_up || (on && !public_ok) {
             down_since = None;
             if on {
-                public_out(&sh, if public_ok { "an own relay is connected again" } else { "public relays turned off" }).await;
+                public_out(&sh, if public_ok { "an own relay answers again" } else { "public relays turned off" }).await;
             }
-            if cur != chosen && asked.is_none_or(|t| t.elapsed() >= FALLBACK_RECHECK) {
-                asked = Some(Instant::now());
-                if first_answering(std::slice::from_ref(&chosen)).await.is_some() {
-                    log!("the chosen relay {} answers again: using it", chosen[0]);
-                    use_group(&sh, None).await;
+        } else if !on && public_ok {
+            let since = *down_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= FALLBACK_AFTER {
+                log!("no own relay answers for {} s: the public relays help meanwhile", since.elapsed().as_secs());
+                for u in net::public_relays() {
+                    sh.ep().insert_relay(u.clone(), Arc::new(RelayConfig::from(u))).await;
                 }
+                sh.fallback.store(true, SeqCst);
+                wake_all(&sh);
             }
-            continue;
         }
-        if on {
-            if asked.is_none_or(|t| t.elapsed() >= FALLBACK_RECHECK) {
-                asked = Some(Instant::now());
-                if let Some(g) = first_answering(&groups).await {
-                    use_group(&sh, Some(g)).await;
-                    public_out(&sh, "an own relay answers again").await;
-                    down_since = None;
-                }
-            }
-            continue;
-        }
-        let since = *down_since.get_or_insert_with(Instant::now);
-        let down = since.elapsed();
-        if down < FALLBACK_AFTER {
-            continue;
-        }
-        // Tried again after another `FALLBACK_AFTER` if nothing answers now.
-        down_since = Some(Instant::now());
-        let others: Vec<Vec<RelayUrl>> = groups.iter().filter(|g| **g != cur).cloned().collect();
-        if let Some(g) = first_answering(&others).await {
-            log!("{} not connected for {} s: {} stands in", cur[0], down.as_secs(), g[0]);
-            use_group(&sh, Some(g)).await;
-            asked = Some(Instant::now());
-            continue;
-        }
-        if public_ok {
-            log!("no own relay connected for {} s: the public relays help meanwhile", down.as_secs());
-            for u in net::public_relays() {
-                sh.ep().insert_relay(u.clone(), Arc::new(RelayConfig::from(u))).await;
-            }
-            sh.fallback.store(true, SeqCst);
-            asked = Some(Instant::now());
-            wake_all(&sh);
-        }
-    }
-}
-
-/// The first of `groups` (own relays) that answers its probe.
-async fn first_answering(groups: &[Vec<RelayUrl>]) -> Option<Vec<RelayUrl>> {
-    for g in groups {
-        if rc_relay::client::ping(g, &rc_relay::tls::ca()).await.is_ok() {
-            return Some(g.clone());
-        }
-    }
-    None
-}
-
-/// The endpoint at the own relay `g` (`None`: the chosen one) from now on.
-async fn use_group(sh: &Arc<Shared>, g: Option<Vec<RelayUrl>>) {
-    let (before, after) = {
-        let mut st = sh.st.lock().unwrap();
-        let before = relays_of(&st.settings, &st.using);
-        let chosen = st.settings.relays.first().cloned();
-        st.using = g.filter(|g| Some(g) != chosen.as_ref());
-        (before, relays_of(&st.settings, &st.using))
-    };
-    if before != after {
-        apply_relays(&sh.ep(), &before, &after).await;
-        wake_all(sh);
-        sh.changed();
+        tokio::time::sleep(RELAY_PROBE_EVERY).await;
     }
 }
 
@@ -3289,14 +3633,14 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
     let relays = {
         let st = sh.st.lock().unwrap();
-        relays_of(&st.settings, &st.using)
+        relays_of(&st.settings)
     };
     // First, so the relay never sees two endpoints with this id. Meet
     // connections end with it; both sides dial again (this one at the
     // addresses it last reached the others at, `Peer::reached_at`).
     let old = sh.ep();
     let _ = tokio::time::timeout(Duration::from_millis(1500), old.close()).await;
-    let ep = net::endpoint(sh.secret.clone(), &relays, true).await?;
+    let ep = net::node_endpoint(sh.secret.clone(), &relays).await?;
     if sh.fallback.load(SeqCst) {
         for u in net::public_relays() {
             ep.insert_relay(u.clone(), Arc::new(RelayConfig::from(u))).await;
@@ -3322,6 +3666,12 @@ fn user_pipe(session: u32) -> String {
     format!(r"\\.\pipe\remote-control-node-s{session}")
 }
 
+/// `RC_NODE_PIPE` (tests): a second node with its own device key next to
+/// the usual one serves, and `ctl` calls, only this pipe.
+fn test_pipe() -> Option<String> {
+    std::env::var("RC_NODE_PIPE").ok().filter(|p| !p.is_empty())
+}
+
 fn my_session() -> u32 {
     let mut s = 0u32;
     unsafe {
@@ -3337,7 +3687,9 @@ fn my_session() -> u32 {
 /// on the helper's session, else this session's to this user only.
 pub fn serve_pipe(node: &Node) {
     let n = node.clone();
-    let (name, access) = if node.sh.opts.service {
+    let (name, access) = if let Some(p) = test_pipe() {
+        (p, crate::pipe::Access::Owner)
+    } else if node.sh.opts.service {
         (PIPE.to_string(), crate::pipe::Access::SessionUser)
     } else {
         (user_pipe(my_session()), crate::pipe::Access::Owner)
@@ -3355,6 +3707,9 @@ pub fn serve_pipe(node: &Node) {
 /// session (or, from a session without a desktop such as ssh, the console's).
 pub fn call(req: &str) -> Result<String> {
     let wait = Duration::from_secs(2);
+    if let Some(p) = test_pipe() {
+        return crate::pipe::call(&p, req, wait);
+    }
     if let Ok(a) = crate::pipe::call(PIPE, req, wait) {
         return Ok(a);
     }
@@ -3377,6 +3732,9 @@ pub fn call(req: &str) -> Result<String> {
 /// else the one in this Windows session, never another session's.
 pub fn call_here(req: &str) -> Result<String> {
     let wait = Duration::from_secs(2);
+    if let Some(p) = test_pipe() {
+        return crate::pipe::call(&p, req, wait);
+    }
     crate::pipe::call(PIPE, req, wait).or_else(|_| crate::pipe::call(&user_pipe(my_session()), req, wait))
 }
 
@@ -3929,6 +4287,40 @@ mod handoff_tests {
     }
 
     #[test]
+    fn redial_wait_doubles_up_to_the_cap() {
+        let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
+        assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
+        assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
+    }
+
+    #[test]
+    fn public_relays_rarely_for_a_self_hosted_home() {
+        let own: Vec<RelayUrl> = vec!["https://relay.example.com:7843/".parse().unwrap()];
+        let public = vec![net::public_relays()[0].clone()];
+        let rounds = |home: &[RelayUrl]| (0..8).filter(|&r| public_round(home, r)).collect::<Vec<u32>>();
+        assert_eq!(rounds(&[]), (0..8).collect::<Vec<u32>>(), "home unknown: always");
+        assert_eq!(rounds(&public), [1, 3, 5, 7], "public home: every other try");
+        assert_eq!(rounds(&own), [3, 7], "self-hosted home: every 4th try");
+    }
+
+    /// A desktop session lost on the way keeps the permission for the
+    /// viewer's reconnect (45 s); one that either side closed does not.
+    #[test]
+    fn only_a_lost_session_keeps_the_permission() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError, VarInt};
+        assert!(LINGER >= Duration::from_secs(45), "covers the viewer's reconnect window");
+        assert!(transport_lost(Some(&ConnectionError::TimedOut)));
+        assert!(transport_lost(Some(&ConnectionError::Reset)));
+        assert!(!transport_lost(None));
+        assert!(!transport_lost(Some(&ConnectionError::LocallyClosed)), "【断开】, stopping, replaced");
+        let viewer_left = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(net::CLOSE_DISCONNECTED),
+            reason: bytes::Bytes::from_static(b"bye"),
+        });
+        assert!(!transport_lost(Some(&viewer_left)));
+    }
+
+    #[test]
     fn round_trip_hosting_peers_and_codes() {
         let dir = temp_dir("rt");
         let path = handoff_path(&dir.join("device.key"));
@@ -3959,7 +4351,7 @@ mod handoff_tests {
         p_code.invite = Some(vec!["https://203.0.113.8:7843/?rc-cert=def".parse().unwrap()]);
         peers.insert(id(12), p_code);
 
-        let codes = vec![
+        let mut codes = vec![
             Issued {
                 token: [1; 8],
                 text: "rc1unused".into(),
@@ -3974,15 +4366,12 @@ mod handoff_tests {
                 expires: 2_000_000_000,
                 by: Some(id(12)),
             },
-            // Expired unused code should NOT be serialized
-            Issued {
-                token: [3; 8],
-                text: "rc1expired".into(),
-                made: Instant::now().checked_sub(CODE_LIFETIME + Duration::from_secs(60)).unwrap_or_else(Instant::now),
-                expires: 1_000,
-                by: None,
-            },
         ];
+        // Expired unused code should NOT be serialized. An `Instant` that far
+        // back needs enough uptime; a freshly booted machine skips this one.
+        if let Some(made) = Instant::now().checked_sub(CODE_LIFETIME + Duration::from_secs(60)) {
+            codes.push(Issued { token: [3; 8], text: "rc1expired".into(), made, expires: 1_000, by: None });
+        }
 
         let now = 1_700_000_000u64;
         write_handoff(&path, Some((id(12), "书房\t控制端")), &peers, &store, &codes, now).unwrap();
@@ -4159,6 +4548,34 @@ mod handoff_tests {
             assert!(st.store.get(&new_phone).unwrap().phone);
         }
         rt.block_on(node.goodbye(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Going away with a dial in flight to a device that never answers:
+    /// done well within the service's 3 s, the dial gone and the endpoint closed.
+    #[test]
+    fn goodbye_does_not_wait_for_a_dial_in_flight() {
+        let dir = temp_dir("goodbye_dial");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut o = host::HostArgs::defaults().node_options(false);
+        o.key = dir.join("device.key");
+        o.lan = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(o)).unwrap();
+        let away = id(60);
+        {
+            let _rt = rt.enter();
+            let mut st = node.sh.st.lock().unwrap();
+            // TEST-NET-1: nothing answers there.
+            st.store.add(away).addrs = vec!["192.0.2.1:9".parse().unwrap()];
+            node.sh.ensure(&mut st, away);
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1500)).await });
+        let t = Instant::now();
+        rt.block_on(node.goodbye(0));
+        let took = t.elapsed();
+        assert!(took < GOODBYE_BUDGET + Duration::from_millis(300), "goodbye took {took:?}");
+        assert!(node.sh.ep().is_closed(), "endpoint closed within the budget");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

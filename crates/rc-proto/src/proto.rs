@@ -43,6 +43,11 @@ pub const CLOSE_NO_DIRECT: u32 = 8;
 pub const CLOSE_DISCONNECTED: u32 = 9;
 pub const CLOSE_HANDOFF: u32 = 10;
 
+/// `Msg::Throttle` value: the viewer is in the background (a phone app left
+/// the screen). No video, no audio, no probing until a `Throttle` with any
+/// other value; the picture then starts with a key frame.
+pub const THROTTLE_AWAY: u8 = 255;
+
 pub const HINT_NONE: u8 = 0;
 pub const HINT_NO_DISPLAY: u8 = 1;
 pub const HINT_UAC: u8 = 2;
@@ -57,6 +62,8 @@ pub struct CursorImage {
     pub height: u16,
     pub hot_x: u16,
     pub hot_y: u16,
+    pub disp_w: u16,
+    pub disp_h: u16,
     pub color: Vec<u8>,
     pub mask: Vec<u8>,
 }
@@ -78,11 +85,21 @@ impl CursorImage {
         }
     }
 
+    pub fn display_size(&self) -> (u16, u16) {
+        let w = if self.disp_w > 0 { self.disp_w } else { self.width };
+        let h = if self.disp_h > 0 { self.disp_h } else { self.height };
+        (w, h)
+    }
+
     pub fn valid(&self) -> bool {
         if self.width == 0
             || self.height == 0
             || self.width > MAX_CURSOR_SIDE
             || self.height > MAX_CURSOR_SIDE
+            || self.hot_x >= self.width
+            || self.hot_y >= self.height
+            || self.disp_w > 2048
+            || self.disp_h > 2048
         {
             return false;
         }
@@ -757,6 +774,10 @@ impl Msg {
                     .u16(i.hot_y);
                 w.u32(i.mask.len() as u32).0.extend_from_slice(&i.mask);
                 w.u32(i.color.len() as u32).0.extend_from_slice(&i.color);
+                let (dw, dh) = i.display_size();
+                if dw != i.width || dh != i.height {
+                    w.u16(dw).u16(dh);
+                }
             }
             Msg::CursorUse { id } => {
                 w.u32(*id);
@@ -945,11 +966,15 @@ impl Msg {
                 let (width, height, hot_x, hot_y) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
                 let mask = r.bytes()?;
                 let color = r.bytes()?;
+                let disp_w = r.u16().ok().filter(|&v| v > 0).unwrap_or(width);
+                let disp_h = r.u16().ok().filter(|&v| v > 0).unwrap_or(height);
                 let image = CursorImage {
                     width,
                     height,
                     hot_x,
                     hot_y,
+                    disp_w,
+                    disp_h,
                     color,
                     mask,
                 };
@@ -1176,6 +1201,19 @@ mod tests {
                 }],
             },
             Msg::SelectMonitor { index: 1 },
+            Msg::CursorShape {
+                id: 3,
+                image: CursorImage {
+                    width: 2,
+                    height: 1,
+                    hot_x: 1,
+                    hot_y: 0,
+                    disp_w: 4,
+                    disp_h: 2,
+                    color: vec![1; 8],
+                    mask: vec![0x40, 0],
+                },
+            },
             Msg::TextInput {
                 text: "你好世界 👋 hello\nline2".into(),
             },
@@ -1227,6 +1265,39 @@ mod tests {
             let dec = Msg::decode(&enc[4..]).unwrap();
             assert_eq!(m, dec);
         }
+
+        // Legacy CursorShape without trailing disp_w/disp_h defaults display size to bitmap size.
+        let legacy_cursor = Msg::CursorShape {
+            id: 9,
+            image: CursorImage {
+                width: 2,
+                height: 1,
+                hot_x: 1,
+                hot_y: 0,
+                disp_w: 2,
+                disp_h: 1,
+                color: vec![1; 8],
+                mask: vec![0x40, 0],
+            },
+        };
+        let scaled_cursor = Msg::CursorShape {
+            id: 9,
+            image: CursorImage {
+                width: 2,
+                height: 1,
+                hot_x: 1,
+                hot_y: 0,
+                disp_w: 4,
+                disp_h: 2,
+                color: vec![1; 8],
+                mask: vec![0x40, 0],
+            },
+        };
+        let enc_legacy = legacy_cursor.encode();
+        let enc_scaled = scaled_cursor.encode();
+        assert_eq!(enc_scaled.len(), enc_legacy.len() + 4);
+        assert_eq!(&enc_scaled[4..enc_legacy.len()], &enc_legacy[4..]);
+        assert_eq!(Msg::decode(&enc_legacy[4..]).unwrap(), legacy_cursor);
     }
 
     fn meets(platform: u8) -> Vec<Msg> {
