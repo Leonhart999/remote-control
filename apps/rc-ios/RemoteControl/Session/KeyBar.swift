@@ -107,7 +107,6 @@ struct KeyBar: View {
         .padding(Self.panelPadding)
         .frame(maxWidth: Theme.Size.panelMaxWidth)
         .floatingGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
-        .environment(\.colorScheme, .dark)
         .animation(Theme.Motion.quick, value: pcKeyboardOpen)
         .onDisappear { focused = false }
     }

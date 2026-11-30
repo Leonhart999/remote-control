@@ -70,7 +70,7 @@ struct SessionToolbar: View {
         .foregroundStyle(.primary)
     }
 
-    /// Before iOS 26: the original single capsule with thin dividers and white symbols.
+    /// Before iOS 26: a single material capsule with thin dividers.
     private var capsuleLayout: some View {
         HStack(spacing: 2) {
             backButton
@@ -86,7 +86,7 @@ struct SessionToolbar: View {
             divider
             moreMenu
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(.primary)
         .padding(.horizontal, Theme.Spacing.xs)
         .floatingGlass(in: Capsule())
     }
@@ -172,6 +172,7 @@ struct SessionToolbar: View {
                         }
                     }
             }
+            .modifier(AppAppearanceModifier())
         }
     }
 
@@ -246,7 +247,7 @@ struct SessionToolbar: View {
 
     private var divider: some View {
         Rectangle()
-            .fill(.white.opacity(0.18))
+            .fill(Color.primary.opacity(0.18))
             .frame(width: 0.5, height: 20)
             .accessibilityHidden(true)
     }

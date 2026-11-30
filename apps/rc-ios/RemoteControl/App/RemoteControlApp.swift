@@ -22,6 +22,7 @@ struct RemoteControlApp: App {
                 }
             }
             .animation(Theme.Motion.fade, value: model.layer)
+            .modifier(AppAppearanceModifier())
             .onAppear { model.start() }
             .onChange(of: model.layer) { layer in
                 if layer == .devices { model.unlockOrientation() }

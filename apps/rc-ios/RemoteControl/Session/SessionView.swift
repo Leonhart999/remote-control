@@ -96,7 +96,6 @@ struct SessionView: View {
             SessionToast(message: model.toast, clearsWheel: isStreaming)
         }
         .ignoresSafeArea(.keyboard)
-        .environment(\.colorScheme, .dark)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .defersSystemGestures(on: .all)

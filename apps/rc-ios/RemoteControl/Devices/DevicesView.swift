@@ -53,8 +53,12 @@ struct DevicesView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showAdd) { AddDeviceSheet(model: model) }
-            .sheet(isPresented: $showSettings) { SettingsSheet(model: model) }
+            .sheet(isPresented: $showAdd) {
+                AddDeviceSheet(model: model).modifier(AppAppearanceModifier())
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsSheet(model: model).modifier(AppAppearanceModifier())
+            }
         }
     }
 

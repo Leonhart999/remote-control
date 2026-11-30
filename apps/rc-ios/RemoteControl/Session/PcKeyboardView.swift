@@ -78,7 +78,7 @@ private struct PcKeyCap: View {
             .font(.system(size: 13, weight: state != .off ? .semibold : .medium))
             .lineLimit(1)
             .minimumScaleFactor(0.6)
-            .foregroundStyle(.white)
+            .foregroundStyle(.primary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(alignment: .bottom) { KeyCap.lockMark(state) }
@@ -119,7 +119,7 @@ private struct PcKeyCap: View {
 
     private var fill: Color {
         if state != .off { return KeyCap.fill(state) }
-        return pressed ? Color.white.opacity(0.24) : Theme.Colors.onGlassFill
+        return pressed ? Color.primary.opacity(0.24) : Theme.Colors.onGlassFill
     }
 }
 

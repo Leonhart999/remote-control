@@ -7,6 +7,7 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var saved = false
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
 
     private var relayOnlyBinding: Binding<Bool> {
         Binding(get: { model.relayOnly }, set: { model.setRelayOnly($0) })
@@ -32,6 +33,16 @@ struct SettingsSheet: View {
                     }
                 } footer: {
                     Text(saved ? "已保存设备名称" : "电脑上看到的这台设备的名称，留空则使用设备型号")
+                }
+
+                Section("外观") {
+                    Picker(selection: $appearance) {
+                        Text("跟随系统").tag(AppAppearance.system)
+                        Text("浅色").tag(AppAppearance.light)
+                        Text("深色").tag(AppAppearance.dark)
+                    } label: {
+                        Label("主题", systemImage: "circle.lefthalf.filled")
+                    }
                 }
 
                 Section {
