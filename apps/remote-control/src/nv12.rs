@@ -139,11 +139,17 @@ float ps_y_down(VsOut i) : SV_Target {
 
 float2 ps_uv_down(VsOut i) : SV_Target {
     float2 base = i.uv + float2(uv_shift_x, 0.0);
+    // UV runs at half the output luma dimensions; 2x the luma tap spacing
+    // (0.5 / out_w, 0.5 / out_h) places the four bilinear taps on pixel midpoints
+    // so a 2x downscale covers 100% of the 4x4 source footprint uniformly with
+    // BT.709 left-sited phase (instead of skipping 75% of source pixels).
+    float uv_step_x = 2.0 * step_x;
+    float uv_step_y = 2.0 * step_y;
     float3 c = 0.25 * (
-        src.Sample(smp, base + float2(-step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2( step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2(-step_x,  step_y)).rgb +
-        src.Sample(smp, base + float2( step_x,  step_y)).rgb
+        src.Sample(smp, base + float2(-uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2(-uv_step_x,  uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x,  uv_step_y)).rgb
     );
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     float u = (c.b - y) / 1.8556;
@@ -174,11 +180,13 @@ float ps_y_down_hdr(VsOut i) : SV_Target {
 
 float2 ps_uv_down_hdr(VsOut i) : SV_Target {
     float2 base = i.uv + float2(uv_shift_x, 0.0);
+    float uv_step_x = 2.0 * step_x;
+    float uv_step_y = 2.0 * step_y;
     float3 c = hdr_to_srgb(0.25 * (
-        src.Sample(smp, base + float2(-step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2( step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2(-step_x,  step_y)).rgb +
-        src.Sample(smp, base + float2( step_x,  step_y)).rgb
+        src.Sample(smp, base + float2(-uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2(-uv_step_x,  uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x,  uv_step_y)).rgb
     ));
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     float u = (c.b - y) / 1.8556;
@@ -472,5 +480,97 @@ mod tests {
         let views_sdr = conv.make_views(&gpu, &src_sdr, &dst).expect("make_views for BGRA");
         assert!(!views_sdr.hdr, "BGRA8 source texture must stay on SDR shader path");
         conv.run(&gpu, &views_sdr);
+    }
+
+    #[test]
+    fn uv_downscale_samples_all_source_pixels_uniformly() {
+        use windows::Win32::Graphics::{
+            Direct3D11::{
+                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            },
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+        };
+
+        let Ok(gpu) = Gpu::default_adapter() else { return };
+        let (src_w, src_h) = (16u32, 16u32);
+        let (out_w, out_h) = (8u32, 8u32);
+        let conv = ToNv12::new_with_hdr(&gpu, (out_w, out_h), 1.0).expect("ToNv12");
+        let dst = crate::pipeline::nv12_texture(&gpu, out_w, out_h).expect("nv12_texture");
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { gpu.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }.expect("staging");
+        let staging = staging.unwrap();
+
+        let run_pattern = |fill: &dyn Fn(u32, u32) -> [u8; 4]| -> (u8, u8) {
+            let mut pixels = vec![0u8; (src_w * src_h * 4) as usize];
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    let off = ((y * src_w + x) * 4) as usize;
+                    pixels[off..off + 4].copy_from_slice(&fill(x, y));
+                }
+            }
+            let src_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_w,
+                Height: src_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr() as *const _,
+                SysMemPitch: src_w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut src: Option<ID3D11Texture2D> = None;
+            unsafe { gpu.device.CreateTexture2D(&src_desc, Some(&init), Some(&mut src)) }.expect("src");
+            let src = src.unwrap();
+            let views = conv.make_views(&gpu, &src, &dst).expect("make_views");
+            assert!(views.downscale);
+            conv.run(&gpu, &views);
+
+            unsafe {
+                gpu.ctx.CopyResource(&staging, &dst);
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).expect("Map");
+                let pitch = map.RowPitch as usize;
+                // Sample interior UV texel (px=1, py=1) from the interleaved UV plane below Y.
+                let uv_base = (map.pData as *const u8).add(out_h as usize * pitch);
+                let row = std::slice::from_raw_parts(uv_base.add(pitch), out_w as usize);
+                let uv = (row[2], row[3]);
+                gpu.ctx.Unmap(&staging, 0);
+                uv
+            }
+        };
+
+        // Pure red on rows {4k+0, 4k+3} (50% of pixels; previously received 0.0 weight).
+        // Expected 50% red average: R=0.5 -> Y=0.1063, V=round((0.5-0.1063)/1.5748*224 + 128)=184.
+        let (_, v_rows) = run_pattern(&|_, y| if y % 4 == 0 || y % 4 == 3 { [0, 0, 255, 255] } else { [0, 0, 0, 255] });
+        assert!(
+            (180..=188).contains(&v_rows),
+            "previously skipped rows (y % 4 == 0 || 3) must contribute 50% chroma (got V={v_rows}, expected ~184)"
+        );
+
+        // Pure red on cols {4k+2, 4k+3} (50% of pixels; previously received 0.0 weight).
+        let (_, v_cols) = run_pattern(&|x, _| if x % 4 == 2 || x % 4 == 3 { [0, 0, 255, 255] } else { [0, 0, 0, 255] });
+        assert!(
+            (180..=188).contains(&v_cols),
+            "previously skipped cols (x % 4 == 2 || 3) must contribute 50% chroma (got V={v_cols}, expected ~184)"
+        );
     }
 }

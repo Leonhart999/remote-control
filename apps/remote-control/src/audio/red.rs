@@ -4,7 +4,10 @@ use bytes::Bytes;
 use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
 
 /// Maximum total datagram size (in bytes) when attaching redundant audio copies.
-pub const MAX_RED_DATAGRAM: usize = 1150;
+///
+/// Fits comfortably inside a single QUIC datagram over the 1380-byte UDP relay ceiling
+/// (`max_datagram_size <= ~1342` bytes) while giving room for bitrate transition frames.
+pub const MAX_RED_DATAGRAM: usize = 1280;
 
 /// Duration (in ms) that a path switch holds redundancy at level 2.
 pub const PATH_BOOST_MS: u64 = 3000;
@@ -55,6 +58,18 @@ impl RedEncoder {
         level: u8,
         now_ms: u64,
     ) -> Vec<u8> {
+        self.encode_with_limit(seq, ch, payload, level, now_ms, MAX_RED_DATAGRAM)
+    }
+
+    pub fn encode_with_limit(
+        &mut self,
+        seq: u16,
+        ch: u8,
+        payload: &[u8],
+        level: u8,
+        now_ms: u64,
+        max_datagram: usize,
+    ) -> Vec<u8> {
         let discontinuity = self.last_seq.is_some_and(|prev| seq != prev.wrapping_add(1))
             || self.last_ms.is_some_and(|prev| now_ms.saturating_sub(prev) > SILENCE_GAP_MS)
             || self.last_ch.is_some_and(|prev| prev != ch);
@@ -72,7 +87,7 @@ impl RedEncoder {
                     break;
                 }
                 let next_len = red_len.saturating_add(2).saturating_add(copy.len());
-                if next_len > MAX_RED_DATAGRAM {
+                if next_len > max_datagram {
                     break;
                 }
                 red_len = next_len;
@@ -539,5 +554,76 @@ mod tests {
         assert_eq!(ctrl.tick(49_499), 2);
         assert_eq!(ctrl.tick(49_500), 1);
         assert_eq!(ctrl.tick(55_500), 0);
+    }
+
+    #[test]
+    fn stereo_opus_dynamic_bitrate_enables_red_copies() {
+        use super::super::codec::{Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, SAMPLE_RATE};
+
+        let mut opus = Encoder::new(2).unwrap();
+        let mut red = RedEncoder::new();
+        let mut out = [0u8; MAX_PACKET_BYTES];
+
+        // Rich stereo audio (different multi-tone frequencies per channel) so Opus uses
+        // its full target bitrate rather than compressing silence.
+        let mut pcm = vec![0.0f32; FRAME_SAMPLES * 2];
+        let fill_frame = |idx: u32, pcm: &mut [f32]| {
+            let base = idx as usize * FRAME_SAMPLES;
+            for i in 0..FRAME_SAMPLES {
+                let t = (base + i) as f32 / SAMPLE_RATE as f32;
+                let l = 0.35 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * 3310.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 9870.0 * t).sin();
+                let r = 0.35 * (2.0 * std::f32::consts::PI * 660.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * 5120.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 12450.0 * t).sin();
+                pcm[2 * i] = l;
+                pcm[2 * i + 1] = r;
+            }
+        };
+
+        // Level 0: full 256 kbps stereo, plain T_AUDIO.
+        assert_eq!(opus.bitrate_bps(), 256_000);
+        for i in 0..5u32 {
+            fill_frame(i, &mut pcm);
+            let n = opus.encode(2, &pcm, &mut out).unwrap();
+            let pkt = red.encode(i as u16, 2, &out[..n], 0, i as u64 * 20);
+            assert_eq!(pkt[0], T_AUDIO);
+        }
+
+        // Level 1: dynamically drops to 160 kbps so primary + 1 redundant copy fits.
+        opus.set_red_level(1);
+        assert_eq!(opus.bitrate_bps(), 160_000);
+        for i in 5..12u32 {
+            fill_frame(i, &mut pcm);
+            let n = opus.encode(2, &pcm, &mut out).unwrap();
+            let pkt = red.encode(i as u16, 2, &out[..n], 1, i as u64 * 20);
+            assert!(pkt.len() <= MAX_RED_DATAGRAM);
+            assert_eq!(pkt[0], T_AUDIO_RED, "frame {i} should carry RED1 copy");
+            let frames = decode_audio_datagram(&Bytes::from(pkt)).unwrap();
+            assert_eq!(frames.len(), 2, "frame {i} must carry primary + 1 redundant copy");
+        }
+
+        // Level 2: dynamically drops to 112 kbps so primary + 2 redundant copies fit
+        // even under a conservative 1150-byte QUIC initial-MTU datagram limit.
+        opus.set_red_level(2);
+        assert_eq!(opus.bitrate_bps(), 112_000);
+        for i in 12..20u32 {
+            fill_frame(i, &mut pcm);
+            let n = opus.encode(2, &pcm, &mut out).unwrap();
+            let pkt = red.encode(i as u16, 2, &out[..n], 2, i as u64 * 20);
+            let pkt_len = pkt.len();
+            assert!(pkt_len <= MAX_RED_DATAGRAM);
+            assert_eq!(pkt[0], T_AUDIO_RED, "frame {i} should carry RED2 copies");
+            let frames = decode_audio_datagram(&Bytes::from(pkt)).unwrap();
+            if i >= 14 {
+                assert!(pkt_len <= 1150, "steady RED2 packet ({pkt_len} B) should fit 1200-MTU floor");
+                assert_eq!(frames.len(), 3, "frame {i} must carry primary + 2 redundant copies");
+            }
+        }
+
+        // Recovery to level 0 restores full 256 kbps stereo.
+        opus.set_red_level(0);
+        assert_eq!(opus.bitrate_bps(), 256_000);
     }
 }
