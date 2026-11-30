@@ -3073,8 +3073,26 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             return Err(net::CLOSE_NOT_MET);
         }
         let name = sh.shown_name(&st, &device);
+        let listed = st.store.get(&device).cloned();
+        let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
+        hosting_over(&mut st);
         match &st.hosting {
-            Some(h) if h.id != device => return Err(net::CLOSE_BUSY),
+            Some(h) if h.id != device => {
+                if !can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
+                    return Err(net::CLOSE_BUSY);
+                }
+                if !st.settings.lock_control && !desktop::user_desktop_shown() {
+                    return Err(net::CLOSE_LOCKED);
+                }
+                log!(
+                    "yielding idle LINGER for {} to auto-accept device {name} ({})",
+                    h.name,
+                    device.fmt_short()
+                );
+                st.hosting = None;
+                start_hosting(sh, &mut st, device, &name);
+                return Ok(name);
+            }
             // Already let in: one more window, shell or command.
             Some(_) => {
                 start_hosting(sh, &mut st, device, &name);
@@ -3089,11 +3107,10 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             return Ok(shown);
         }
-        let listed = st.store.get(&device).cloned();
         if !st.settings.lock_control && !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
         }
-        if listed.as_ref().is_some_and(|d| d.auto_accept) {
+        if auto_accept {
             start_hosting(sh, &mut st, device, &name);
             return Ok(name);
         }
@@ -3155,6 +3172,13 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
     }
     start_hosting(sh, &mut st, device, &name);
     Ok(name)
+}
+
+/// An idle hosting slot (`uses == 0`, only keeping `LINGER` alive after an
+/// `exec`/copy or dropped session) yields immediately when another saved
+/// "my computer" (`auto_accept`) connects instead of returning `CLOSE_BUSY`.
+fn can_yield_idle_hosting(host_id: EndpointId, uses: u32, incoming: EndpointId, auto_accept: bool) -> bool {
+    host_id != incoming && uses == 0 && auto_accept
 }
 
 fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
@@ -4921,5 +4945,19 @@ mod handoff_tests {
         // Override not in group falls back safely to g[0].
         active.insert(v6.to_string(), other);
         assert_eq!(active_url(&group, &active), Some(v6));
+    }
+
+    #[test]
+    fn idle_linger_yields_to_auto_accept_device_only() {
+        let a = id(1);
+        let b = id(2);
+        // Active session (uses > 0) never yields, even to auto-accept.
+        assert!(!can_yield_idle_hosting(a, 1, b, true));
+        // Idle LINGER (uses == 0) does NOT yield to non-auto-accept devices.
+        assert!(!can_yield_idle_hosting(a, 0, b, false));
+        // Idle LINGER (uses == 0) yields immediately to another saved auto-accept device.
+        assert!(can_yield_idle_hosting(a, 0, b, true));
+        // Same device uses the normal re-entry arm rather than yielding.
+        assert!(!can_yield_idle_hosting(a, 0, a, true));
     }
 }
