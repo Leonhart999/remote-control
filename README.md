@@ -19,7 +19,7 @@
 
 - **AI Agent 跨设备控制**：一键安装 Skill（`~/.claude/skills`、`~/.agents/skills`），供 Claude Code / Codex 调用 `devices`、`exec`、`cp` 操作其它 Windows 电脑，直接复用大厅连接与权限。
 - **远程桌面**：GPU 硬件编解码与 DXGI 渲染（最高 144 fps、4:4:4 文字清晰模式、FEC 抗丢包）；支持多显示器切换、剪贴板同步（文字/图片/文件/文件夹）、`Ctrl+Alt+Del` 及锁屏控制。
-- **Android 控制端（约 5.2 MB）**：手机 / 平板控制电脑，连上先看实时桌面预览与运行窗口导播台；支持笔记本式触控板与直触双模式、双指平行滚动（放大状态下同样可用）、左下角移动摇杆与右下角滚轮，以及前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开），见 [Android 使用指南](docs/android.md)。
+- **Android 控制端（约 5.2 MB）**：手机 / 平板控制电脑，连上先看实时桌面预览与运行窗口导播台；支持笔记本式触控板与直触双模式、双指平行滚动（放大状态下同样可用）、左下角移动摇杆与右下角滚轮，以及前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开），见 [Android 使用指南](docs/guides/android.md)。
 - **远程声音**：支持 Opus 与 24-bit PCM 无损两档，可独立调节音量或一键静音被控端扬声器。
 - **远程终端与文件传输**：无需开启桌面画面，直接通过 CLI 进入远程 PowerShell、执行命令或互传文件。
 - **网络自检与多中转容灾（可选）**：内置一键 **网络诊断**（`设置 → 网络诊断` 或 `remote-control doctor`）排查 IPv6 / NAT / 防火墙 / 中转状态；支持单 Docker 镜像部署多台自建中转，走 UDP 快速通道（`7842/UDP`，被屏蔽时自动回退 `7843/TCP`），默认按延迟与丢包自动择优，也可在设置里指定首选中转并在故障时秒级无感切换。
@@ -76,7 +76,7 @@
 从 [Releases](https://github.com/Peteroooooooo/remote-control/releases)（或国内镜像 [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)）下载最新 `remote-control.apk` 安装（约 5.2 MB，Android 10+，arm64）。同一局域网的电脑会自动出现，点一下即可连接；跨网络时点右上角 **+** 粘贴电脑的连接码。
 
 - 连上先进入**电脑导播台**：上方显示实时桌面缩略图，下方列出正在运行的窗口卡片——点一次把窗口切到前台，再点一次全屏进入。
-- 全屏支持笔记本式**触控板 / 直触**双模式、双指平行滚动（放大状态下同样可用）、左下角**移动摇杆**、右下角**滚轮**与**完整电脑键盘**，并带有前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开）；具体手势见 [Android 使用指南](docs/android.md)。
+- 全屏支持笔记本式**触控板 / 直触**双模式、双指平行滚动（放大状态下同样可用）、左下角**移动摇杆**、右下角**滚轮**与**完整电脑键盘**，并带有前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开）；具体手势见 [Android 使用指南](docs/guides/android.md)。
 
 <p align="center">
   <img src="docs/images/android-hub.jpg" width="760" alt="Android 电脑导播台" />
@@ -142,7 +142,7 @@ volumes:
 
    ![中转管理界面](docs/images/relay-tui.png)
 
-不想买云服务器，也可以跑在家里的树莓派、Linux 开发板或小服务器上（**注**：多数公司内网没有 IPv6，这类环境仍需带公网 IPv4 的中转；折腾成本与适用情况见 [家宽自建中转说明](docs/home-relay.md)）。动态 IP 绑定域名、自定义 TLS 证书及更多配置见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
+不想买云服务器，也可以跑在家里的树莓派、Linux 开发板或小服务器上（**注**：多数公司内网没有 IPv6，这类环境仍需带公网 IPv4 的中转；折腾成本与适用情况见 [家宽自建中转说明](docs/guides/home-relay.md)）。动态 IP 绑定域名、自定义 TLS 证书及更多配置见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
 
 ### 6. 命令行配置与批量部署
 

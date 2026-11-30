@@ -28,7 +28,7 @@
 - **后台保活**：连上电脑后，系统通知栏会出现常驻通知「正在控制 X」（展开可直接点「断开」）。切去回微信或看其他 App 时，连接保持在线、电脑端暂停推流省电省流量；3 分钟内切回立刻恢复画面无需重连，离开超过 3 分钟后自动干净断开。回到设备列表后通知消失，不会在后台重连。
 
 <p align="center">
-  <img src="images/android-hub.jpg" width="760" alt="Android 电脑导播台" />
+  <img src="../images/android-hub.jpg" width="760" alt="Android 电脑导播台" />
 </p>
 
 ## 3. 全屏顶部的胶囊
