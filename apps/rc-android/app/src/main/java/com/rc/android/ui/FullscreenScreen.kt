@@ -81,6 +81,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -490,34 +491,45 @@ fun FullscreenScreen(
 
     // Move the picture so the spot being typed into stays between the key bar (under the
     // capsule at the top) and the phone keyboard (at the bottom).
+    // Wrapped in derivedStateOf so cursorNormX/Y, lastTapNormX/Y and viewport states are
+    // never read in FullscreenScreen's root composition scope while the keyboard/bar is closed.
     val liftMarginPx = with(density) { 20.dp.toPx() }
-    val focusNormX = if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX
-    val focusNormY = if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY
     val coveredPx = if (imeVisible) imeBottomPx else 0
     val topCoveredPx = if (inputBarOpen) keyBarBottomPx else 0
-    val rawImeLiftY = remember(coveredPx, topCoveredPx, focusNormX, focusNormY, videoContainerSize, zoomScale, panX, panY) {
-        if ((coveredPx <= 0 && topCoveredPx <= 0) || videoContainerSize.height <= 0) {
-            0f
-        } else {
-            val ch = videoContainerSize.height.toFloat()
-            val curScreen = mapStreamToScreen(
-                nx = focusNormX,
-                ny = focusNormY,
-                cw = videoContainerSize.width.toFloat(),
-                ch = ch,
-                sw = state.streamMeta.width,
-                sh = state.streamMeta.height,
-                scale = zoomScale,
-                px = panX,
-                py = panY,
-            )
-            val visibleTop = topCoveredPx + liftMarginPx
-            val visibleBottom = (ch - coveredPx - liftMarginPx).coerceAtLeast(visibleTop)
-            when {
-                curScreen == null -> 0f
-                curScreen.y > visibleBottom -> -(curScreen.y - visibleBottom).coerceAtMost(coveredPx.toFloat())
-                curScreen.y < visibleTop -> (visibleTop - curScreen.y).coerceAtMost(topCoveredPx.toFloat())
-                else -> 0f
+    val rawImeLiftY by remember(
+        coveredPx,
+        topCoveredPx,
+        liftMarginPx,
+        state.touchMode,
+        state.streamMeta.width,
+        state.streamMeta.height,
+    ) {
+        derivedStateOf {
+            if ((coveredPx <= 0 && topCoveredPx <= 0) || videoContainerSize.height <= 0) {
+                0f
+            } else {
+                val focusNormX = if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX
+                val focusNormY = if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY
+                val ch = videoContainerSize.height.toFloat()
+                val curScreen = mapStreamToScreen(
+                    nx = focusNormX,
+                    ny = focusNormY,
+                    cw = videoContainerSize.width.toFloat(),
+                    ch = ch,
+                    sw = state.streamMeta.width,
+                    sh = state.streamMeta.height,
+                    scale = zoomScale,
+                    px = panX,
+                    py = panY,
+                )
+                val visibleTop = topCoveredPx + liftMarginPx
+                val visibleBottom = (ch - coveredPx - liftMarginPx).coerceAtLeast(visibleTop)
+                when {
+                    curScreen == null -> 0f
+                    curScreen.y > visibleBottom -> -(curScreen.y - visibleBottom).coerceAtMost(coveredPx.toFloat())
+                    curScreen.y < visibleTop -> (visibleTop - curScreen.y).coerceAtMost(topCoveredPx.toFloat())
+                    else -> 0f
+                }
             }
         }
     }
@@ -949,89 +961,113 @@ fun FullscreenScreen(
     }
 
     @Composable
-    fun CursorAndRippleOverlay() {
+    fun CursorOverlay() {
         val showLocalCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
         val showHostCursor = state.hostCursorVisible
         val showCursor = showLocalCursor || showHostCursor
-        val curX = if (showHostCursor) state.hostCursorNormX else cursorNormX
-        val curY = if (showHostCursor) state.hostCursorNormY else cursorNormY
-        val cursorScreenPos = if (showCursor) liveStreamToScreen(curX, curY) else null
-        if (cursorScreenPos != null) {
-            val glyph = state.cursorGlyphs[state.currentCursorId]
-            // Phone px per host desktop px: the cursor image arrives at the size the host shows it,
-            // so drawing it at this scale makes it as large as on the remote screen, zoom included.
-            val hostToScreen = hostDesktopToScreenScale(
-                cw = videoContainerSize.width.toFloat(),
-                ch = videoContainerSize.height.toFloat(),
-                sw = state.streamMeta.width,
-                sh = state.streamMeta.height,
-                monitor = state.monitors.getOrNull(state.currentMonitorIndex),
-                zoom = zoomScale,
+        val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
+        if (!showCursor || !hasContainer) return
+        val glyph = state.cursorGlyphs[state.currentCursorId]
+        // Phone px per host desktop px: the cursor image arrives at the size the host shows it,
+        // so drawing it at this scale makes it as large as on the remote screen, zoom included.
+        val hostToScreen = hostDesktopToScreenScale(
+            cw = videoContainerSize.width.toFloat(),
+            ch = videoContainerSize.height.toFloat(),
+            sw = state.streamMeta.width,
+            sh = state.streamMeta.height,
+            monitor = state.monitors.getOrNull(state.currentMonitorIndex),
+            zoom = zoomScale,
+        )
+        val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
+        if (glyph != null) {
+            // Size depends only on glyph & zoom; read cursor coordinates inside Modifier.offset { ... }
+            // so trackpad motion skips Compose recomposition completely (placement phase only).
+            val baseRect = computeCursorOverlayRect(
+                cursorX = 0f,
+                cursorY = 0f,
+                rawW = glyph.width,
+                rawH = glyph.height,
+                dispW = glyph.displayWidth,
+                dispH = glyph.displayHeight,
+                hotX = glyph.hotX,
+                hotY = glyph.hotY,
+                hostToScreen = hostToScreen,
+                minCursorSidePx = minCursorSidePx,
             )
-            val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
-            if (glyph != null) {
-                val rect = computeCursorOverlayRect(
-                    cursorX = cursorScreenPos.x,
-                    cursorY = cursorScreenPos.y,
-                    rawW = glyph.width,
-                    rawH = glyph.height,
-                    dispW = glyph.displayWidth,
-                    dispH = glyph.displayHeight,
-                    hotX = glyph.hotX,
-                    hotY = glyph.hotY,
-                    hostToScreen = hostToScreen,
-                    minCursorSidePx = minCursorSidePx,
-                )
-                Image(
-                    bitmap = glyph.bitmap,
-                    contentDescription = null,
-                    contentScale = ContentScale.FillBounds,
-                    filterQuality = FilterQuality.Medium,
-                    modifier = Modifier
-                        .offset { IntOffset(rect.offX, rect.offY) }
-                        .size(
-                            width = with(density) { rect.drawW.toDp() },
-                            height = with(density) { rect.drawH.toDp() },
-                        ),
-                )
-            } else {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    // No shape from the host yet: a Windows arrow is ~17 px tall at 100% scale
-                    // (path height is 1.12 × s).
-                    val s = maxOf(17f * hostToScreen, minCursorSidePx * 0.6f) / 1.12f
-                    val path = Path().apply {
-                        moveTo(cursorScreenPos.x, cursorScreenPos.y)
-                        lineTo(cursorScreenPos.x, cursorScreenPos.y + s)
-                        lineTo(cursorScreenPos.x + s * 0.28f, cursorScreenPos.y + s * 0.74f)
-                        lineTo(cursorScreenPos.x + s * 0.50f, cursorScreenPos.y + s * 1.12f)
-                        lineTo(cursorScreenPos.x + s * 0.66f, cursorScreenPos.y + s * 1.04f)
-                        lineTo(cursorScreenPos.x + s * 0.44f, cursorScreenPos.y + s * 0.66f)
-                        lineTo(cursorScreenPos.x + s * 0.76f, cursorScreenPos.y + s * 0.62f)
-                        close()
+            val hotShiftX = glyph.hotX * (baseRect.drawW.toFloat() / glyph.width.coerceAtLeast(1))
+            val hotShiftY = glyph.hotY * (baseRect.drawH.toFloat() / glyph.height.coerceAtLeast(1))
+            Image(
+                bitmap = glyph.bitmap,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                filterQuality = FilterQuality.Medium,
+                modifier = Modifier
+                    .offset {
+                        val st = currentState
+                        val curX = if (st.hostCursorVisible) st.hostCursorNormX else cursorNormX
+                        val curY = if (st.hostCursorVisible) st.hostCursorNormY else cursorNormY
+                        val pos = liveStreamToScreen(curX, curY)
+                        if (pos != null) {
+                            IntOffset(
+                                (pos.x - hotShiftX).roundToInt(),
+                                (pos.y - hotShiftY).roundToInt(),
+                            )
+                        } else {
+                            IntOffset.Zero
+                        }
                     }
-                    drawPath(
-                        path = path,
-                        color = Color(0xCC0D0D12),
-                        style = Stroke(width = 2.6.dp.toPx(), join = StrokeJoin.Round),
-                    )
-                    drawPath(path = path, color = Color.White)
-                }
+                    .size(
+                        width = with(density) { baseRect.drawW.toDp() },
+                        height = with(density) { baseRect.drawH.toDp() },
+                    ),
+            )
+        } else {
+            val arrowPath = remember { Path() }
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val st = currentState
+                val curX = if (st.hostCursorVisible) st.hostCursorNormX else cursorNormX
+                val curY = if (st.hostCursorVisible) st.hostCursorNormY else cursorNormY
+                val pos = liveStreamToScreen(curX, curY) ?: return@Canvas
+                // No shape from the host yet: a Windows arrow is ~17 px tall at 100% scale
+                // (path height is 1.12 × s).
+                val s = maxOf(17f * hostToScreen, minCursorSidePx * 0.6f) / 1.12f
+                arrowPath.reset()
+                arrowPath.moveTo(pos.x, pos.y)
+                arrowPath.lineTo(pos.x, pos.y + s)
+                arrowPath.lineTo(pos.x + s * 0.28f, pos.y + s * 0.74f)
+                arrowPath.lineTo(pos.x + s * 0.50f, pos.y + s * 1.12f)
+                arrowPath.lineTo(pos.x + s * 0.66f, pos.y + s * 1.04f)
+                arrowPath.lineTo(pos.x + s * 0.44f, pos.y + s * 0.66f)
+                arrowPath.lineTo(pos.x + s * 0.76f, pos.y + s * 0.62f)
+                arrowPath.close()
+                drawPath(
+                    path = arrowPath,
+                    color = Color(0xCC0D0D12),
+                    style = Stroke(width = 2.6.dp.toPx(), join = StrokeJoin.Round),
+                )
+                drawPath(path = arrowPath, color = Color.White)
             }
         }
+    }
 
-        val rPos = tapPos
-        val rp = rippleProgress.value
-        if (rPos != null && rp < 1f) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val radius = (6.dp + 16.dp * rp).toPx()
-                val alpha = (1f - rp).coerceIn(0f, 1f)
-                drawCircle(
-                    color = (if (tapIsRight) Color(0xFFFFD60A) else Color.White).copy(alpha = alpha * 0.72f),
-                    radius = radius,
-                    center = rPos,
-                    style = Stroke(width = 1.75.dp.toPx()),
-                )
-            }
+    @Composable
+    fun TapRippleOverlay() {
+        val showRipple by remember {
+            derivedStateOf { tapPos != null && rippleProgress.value < 1f }
+        }
+        if (!showRipple) return
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val rPos = tapPos ?: return@Canvas
+            val rp = rippleProgress.value
+            if (rp >= 1f) return@Canvas
+            val radius = (6.dp + 16.dp * rp).toPx()
+            val alpha = (1f - rp).coerceIn(0f, 1f)
+            drawCircle(
+                color = (if (tapIsRight) Color(0xFFFFD60A) else Color.White).copy(alpha = alpha * 0.72f),
+                radius = radius,
+                center = rPos,
+                style = Stroke(width = 1.75.dp.toPx()),
+            )
         }
     }
 
@@ -1067,7 +1103,8 @@ fun FullscreenScreen(
                         allowDirectMultiTouch = true,
                     ),
             )
-            CursorAndRippleOverlay()
+            CursorOverlay()
+            TapRippleOverlay()
 
             if (state.hintCode == HINT_NO_DISPLAY) {
                 Box(

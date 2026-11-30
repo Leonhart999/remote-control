@@ -18,6 +18,7 @@ pub const CHECK_EVERY: Duration = Duration::from_millis(4);
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 pub const PROBE_DONE: Duration = Duration::from_millis(50);
 const BEHIND_MAX: u32 = 8;
+const KEY_CANDIDATE_MIN_SHARDS: u16 = 4;
 
 pub struct Delivered {
     pub header: FrameHeader,
@@ -41,17 +42,47 @@ pub struct Reorder {
     pub resend: bool,
     behind: BTreeMap<u32, Instant>,
     asked: HashSet<u32>,
+    key_candidates: HashSet<u32>,
+    non_key_frames: HashSet<u32>,
     newest: Option<u32>,
 }
 
 impl Reorder {
     pub fn on_shard(&mut self, frame: u32, now: Instant) {
+        self.on_shard_meta(frame, 0, 1, None, now);
+    }
+
+    pub fn on_shard_meta(
+        &mut self,
+        frame: u32,
+        shard_index: u16,
+        data_shards: u16,
+        key_hint: Option<bool>,
+        now: Instant,
+    ) {
         self.first_seen.get_or_insert(now);
         if self.next.is_some_and(|n| frame < n) || self.pending.contains_key(&frame) {
             return;
         }
-        self.incomplete.insert(frame, now);
+        match key_hint {
+            Some(true) => {
+                self.non_key_frames.remove(&frame);
+                self.key_candidates.insert(frame);
+            }
+            Some(false) => {
+                self.key_candidates.remove(&frame);
+                self.non_key_frames.insert(frame);
+            }
+            None if shard_index > 0 && data_shards >= KEY_CANDIDATE_MIN_SHARDS && !self.non_key_frames.contains(&frame) => {
+                self.key_candidates.insert(frame);
+            }
+            None => {}
+        }
+        if !(self.need_key && self.non_key_frames.contains(&frame)) {
+            self.incomplete.insert(frame, now);
+        }
         if let Some(n) = self.next
+            && !self.need_key
             && self.newest.is_none_or(|m| frame > m)
             && frame - n <= BEHIND_MAX
         {
@@ -67,9 +98,25 @@ impl Reorder {
     }
 
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
-        if !self.resend || self.need_key {
+        if !self.resend {
             self.behind.clear();
             return Vec::new();
+        }
+        if self.need_key {
+            self.behind.clear();
+            let mut out = Vec::new();
+            for (&f, &t) in &self.incomplete {
+                if !self.key_candidates.contains(&f) || self.asked.contains(&f) {
+                    continue;
+                }
+                let newer_arrived = self.newest.is_some_and(|m| m > f);
+                let wait = if newer_arrived { RESEND_AFTER } else { TAIL_WAIT };
+                if now.duration_since(t) >= wait {
+                    out.push(f);
+                }
+            }
+            self.asked.extend(&out);
+            return out;
         }
         if let Some(n) = self.next {
             self.behind.retain(|f, _| *f >= n);
@@ -108,6 +155,8 @@ impl Reorder {
         self.incomplete.remove(&frame);
         self.behind.remove(&frame);
         self.asked.remove(&frame);
+        self.key_candidates.remove(&frame);
+        self.non_key_frames.remove(&frame);
         let mut out = Vec::new();
         let behind = self.next.is_some_and(|n| frame < n);
         if d.header.key && !behind {
@@ -166,6 +215,8 @@ impl Reorder {
             self.incomplete.clear();
             self.behind.clear();
             self.asked.clear();
+            self.key_candidates.clear();
+            self.non_key_frames.clear();
             self.gap_since = None;
         }
         let no_start = self.next.is_none()

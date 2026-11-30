@@ -3953,6 +3953,7 @@ dependencies = [
  "anyhow",
  "iroh",
  "iroh-base",
+ "noq-proto",
  "rc-stream",
  "tokio",
 ]
@@ -3962,6 +3963,7 @@ name = "rc-relay"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "blake3",
  "bs58",
  "bytes",

@@ -608,12 +608,14 @@ impl VideoTx {
                 let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
                 let normal = (rate / 8.0 / self.fps.load(Ordering::Relaxed).max(1) as f64) as usize;
                 // Under one frame queued, a frame is never skipped behind the
-                // padding (`WHOLE_FRAMES`). The padding sent per `PROBE_STEP`
-                // is at most this, so with half a frame a probe could not go
-                // past about 0.8 times the rate at 120 fps, and a rate read
-                // low on a LAN (3.8 Mbps on one carrying 40, 2026-11-24)
-                // never climbed back.
-                let max_queue = (wire_frame_bytes(normal, fec, max, s.rc.min_parity()) * 9 / 10).max(2 * max);
+                // padding (`WHOLE_FRAMES`). At high refresh rates (120-240 fps)
+                // a single frame can be smaller than one 5 ms `PROBE_STEP` of
+                // padding, which would cap probes below `PROBE_GAIN * link`;
+                // ensure at least 1.5 probe steps fit so high-fps links can climb.
+                let min_probe_queue = (pad / 8.0 * PROBE_STEP.as_secs_f64() * 1.5) as usize;
+                let max_queue = (wire_frame_bytes(normal, fec, max, s.rc.min_parity()) * 9 / 10)
+                    .max(min_probe_queue)
+                    .max(2 * max);
                 s.probe_floor = Some((p.bps, now + PROBE_TIME + REPORT_EVERY));
                 let quiet = now + PROBE_TIME + PROBE_QUIET;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(quiet, |t| t.max(quiet)));

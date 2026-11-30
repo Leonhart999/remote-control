@@ -269,12 +269,25 @@ fn builder(secret: SecretKey, alpns: &[&[u8]], transport: QuicTransportConfig) -
 /// network changes (`node::v6_loop`): a laptop started at home behind such
 /// a router has IPv6 of its own on mobile data.
 pub fn ipv6_detour() -> Option<std::net::Ipv6Addr> {
-    let s = std::net::UdpSocket::bind("[::]:0").ok()?;
-    s.connect("[2001:4860:4860::8888]:53").ok()?;
-    match s.local_addr().ok()? {
-        SocketAddr::V6(a) if !is_public_v6(a.ip()) => Some(*a.ip()),
-        _ => None,
+    // Check two distinct global IPv6 destinations (international + domestic) so a
+    // split-tunnel proxy that only routes Google's prefix through a TUN interface
+    // does not falsely disable native public IPv6 direct connections.
+    const PROBES: [&str; 2] = ["[2001:4860:4860::8888]:53", "[2400:3200::1]:53"];
+    let mut detour = None;
+    for target in PROBES {
+        let Ok(s) = std::net::UdpSocket::bind("[::]:0") else { return None };
+        if s.connect(target).is_err() {
+            continue;
+        }
+        match s.local_addr().ok() {
+            Some(SocketAddr::V6(a)) if is_public_v6(a.ip()) => return None,
+            Some(SocketAddr::V6(a)) => {
+                detour.get_or_insert(*a.ip());
+            }
+            _ => continue,
+        }
     }
+    detour
 }
 
 fn is_public_v6(ip: &std::net::Ipv6Addr) -> bool {

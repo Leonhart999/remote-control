@@ -679,6 +679,86 @@ impl ConnTasks {
     }
 }
 
+const FRAME_QUEUE_CAP: usize = 8;
+
+enum FramePush {
+    Queued,
+    DroppedPFrame,
+    Closed,
+}
+
+struct FrameQueueState {
+    frames: VecDeque<Delivered>,
+    closed: bool,
+}
+
+/// Bounded non-blocking video frame queue between the Tokio datagram loop and
+/// the JNI callback thread. Keyframes clear stale backlog instead of blocking
+/// the async network task; dropped P-frames signal immediate keyframe recovery.
+struct FrameQueue {
+    inner: Mutex<FrameQueueState>,
+    cvar: std::sync::Condvar,
+}
+
+impl FrameQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(FrameQueueState {
+                frames: VecDeque::with_capacity(FRAME_QUEUE_CAP),
+                closed: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn push(&self, f: Delivered) -> FramePush {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            return FramePush::Closed;
+        }
+        if f.header.key {
+            g.frames.clear();
+            g.frames.push_back(f);
+            self.cvar.notify_one();
+            return FramePush::Queued;
+        }
+        if g.frames.len() >= FRAME_QUEUE_CAP {
+            return FramePush::DroppedPFrame;
+        }
+        g.frames.push_back(f);
+        self.cvar.notify_one();
+        FramePush::Queued
+    }
+
+    fn pop(&self) -> Option<Delivered> {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            if let Some(f) = g.frames.pop_front() {
+                return Some(f);
+            }
+            if g.closed {
+                return None;
+            }
+            g = self.cvar.wait(g).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        g.frames.clear();
+        self.cvar.notify_all();
+    }
+}
+
+struct FrameQueueCloseGuard(Arc<FrameQueue>);
+
+impl Drop for FrameQueueCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
     conn: &Connection,
@@ -686,7 +766,7 @@ fn spawn_conn_tasks(
     mut recv: RecvStream,
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     host_resends: &Arc<AtomicBool>,
-    frame_tx: &std::sync::mpsc::SyncSender<Delivered>,
+    frame_q: &Arc<FrameQueue>,
     audio_tx: &mpsc::UnboundedSender<crate::audio::AudioPacket>,
     away: &Arc<AtomicBool>,
 ) -> ConnTasks {
@@ -750,7 +830,7 @@ fn spawn_conn_tasks(
         conn.clone(),
         ctrl_tx.clone(),
         host_resends.clone(),
-        frame_tx.clone(),
+        frame_q.clone(),
         audio_tx.clone(),
     ));
 
@@ -829,14 +909,16 @@ async fn run_session(
 
     let host_resends = Arc::new(AtomicBool::new(false));
 
-    // Dedicated sync frame delivery channel so JNI/MediaCodec never stalls QUIC acks.
-    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Delivered>(8);
+    // Dedicated non-blocking frame queue so JNI/MediaCodec never stalls QUIC acks.
+    let frame_q = Arc::new(FrameQueue::new());
+    let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
+    let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
     std::thread::Builder::new()
         .name("rc-frame-cb".into())
         .spawn(move || {
-            while let Ok(d) = frame_rx.recv() {
+            while let Some(d) = frame_q_rx.pop() {
                 if cancel_frame.load(Ordering::Relaxed) {
                     break;
                 }
@@ -869,7 +951,7 @@ async fn run_session(
         recv,
         &ctrl_tx,
         &host_resends,
-        &frame_tx,
+        &frame_q,
         &audio_tx,
         &peer.away,
     );
@@ -994,7 +1076,7 @@ async fn run_session(
                             new_recv,
                             &ctrl_tx,
                             &host_resends,
-                            &frame_tx,
+                            &frame_q,
                             &audio_tx,
                             &peer.away,
                         );
@@ -1232,7 +1314,7 @@ async fn run_session(
                     new_recv,
                     &ctrl_tx,
                     &host_resends,
-                    &frame_tx,
+                    &frame_q,
                     &audio_tx,
                     &peer.away,
                 );
@@ -1353,7 +1435,7 @@ async fn run_video_rx(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
     host_resends: Arc<AtomicBool>,
-    frame_tx: std::sync::mpsc::SyncSender<Delivered>,
+    frame_q: Arc<FrameQueue>,
     audio_tx: mpsc::UnboundedSender<crate::audio::AudioPacket>,
 ) {
     let mut asm = Assembler::new(FRAME_LINGER);
@@ -1365,6 +1447,7 @@ async fn run_video_rx(
     let mut total = 0u64;
     let mut probe: Option<(u16, Instant, u64, Instant, u64)> = None;
     let mut probe_again: Option<ProbeResult> = None;
+    let mut last_drop_rekey: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1403,8 +1486,13 @@ async fn run_video_rx(
                 }
                 total += d.len() as u64;
                 let now = Instant::now();
-                if let Some((h, _)) = ShardHeader::parse(&d) {
-                    ro.on_shard(h.frame, now);
+                if let Some((h, payload)) = ShardHeader::parse(&d) {
+                    let key_hint = if h.index == 0 {
+                        FrameHeader::parse(payload).map(|(fh, _)| fh.key)
+                    } else {
+                        None
+                    };
+                    ro.on_shard_meta(h.frame, h.index, h.data, key_hint, now);
                 }
                 let Some(c) = asm.push(&d, now) else { continue };
                 let mut prev_mask = 0u32;
@@ -1435,15 +1523,15 @@ async fn run_video_rx(
                     frame: c.frame,
                 };
                 for f in ro.push(c.frame, delivered, now) {
-                    let is_key = f.header.key;
-                    match frame_tx.try_send(f) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(f)) => {
-                            if is_key {
-                                let _ = frame_tx.send(f);
+                    match frame_q.push(f) {
+                        FramePush::Queued => {}
+                        FramePush::DroppedPFrame => {
+                            if last_drop_rekey.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
+                                last_drop_rekey = Some(now);
+                                let _ = ctrl.send(Msg::RequestKeyframe);
                             }
                         }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                        FramePush::Closed => return,
                     }
                 }
             }

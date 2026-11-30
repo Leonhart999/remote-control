@@ -18,7 +18,7 @@ use iroh::endpoint::{Connection, SendStream};
 
 use super::{
     codec::{CODEC_OPUS, CODEC_PCM24},
-    red::RedEncoder,
+    red::{MAX_RED_DATAGRAM, RedEncoder},
     wasapi::{CaptureLoop, CaptureState},
 };
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
 
 const CMD_CONFIG: u8 = 1;
 const CMD_STOP: u8 = 2;
+const CMD_RED_LEVEL: u8 = 3;
 
 fn encode_cmd(cmd: u8, cfg: AudioCfg) -> [u8; 9] {
     let mut pkt = [0u8; 9];
@@ -38,6 +39,13 @@ fn encode_cmd(cmd: u8, cfg: AudioCfg) -> [u8; 9] {
     pkt[3] = cfg.mute_host as u8;
     pkt[4] = cfg.lossless as u8;
     pkt[5..9].copy_from_slice(&cfg.max_rate_hz.to_be_bytes());
+    pkt
+}
+
+fn encode_red_cmd(level: u8) -> [u8; 9] {
+    let mut pkt = [0u8; 9];
+    pkt[0] = CMD_RED_LEVEL;
+    pkt[1] = level.min(2);
     pkt
 }
 
@@ -62,6 +70,9 @@ pub fn serve() -> Result<()> {
                             shared.lossless.store(cmd[4] != 0, Ordering::Relaxed);
                             let max_rate = u32::from_be_bytes([cmd[5], cmd[6], cmd[7], cmd[8]]);
                             shared.max_rate_hz.store(max_rate, Ordering::Relaxed);
+                        }
+                        CMD_RED_LEVEL => {
+                            shared.red_level.store(cmd[1].min(2), Ordering::Relaxed);
                         }
                         CMD_STOP => break,
                         _ => {}
@@ -105,7 +116,7 @@ impl AudioHost {
         red_level: Arc<AtomicU8>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(CaptureState::new(false, 2, false, false));
+        let state = Arc::new(CaptureState::new_with_red_level(false, 2, false, false, red_level.clone()));
         let cfg = Arc::new(Mutex::new(AudioCfg {
             enabled: false,
             channels: 2,
@@ -216,7 +227,8 @@ impl AudioSender {
             self.close_stream();
             let level = self.red_level.load(Ordering::Relaxed);
             let now_ms = self.started_at.elapsed().as_millis() as u64;
-            let pkt = self.red_enc.encode(seq, ch, payload, level, now_ms);
+            let max_red = self.conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM);
+            let pkt = self.red_enc.encode_with_limit(seq, ch, payload, level, now_ms, max_red);
             let _ = self.conn.send_datagram(Bytes::from(pkt));
         } else if codec == CODEC_PCM24 {
             self.red_enc.reset();
@@ -305,7 +317,7 @@ fn run_service_agent(
     cfg: Arc<Mutex<AudioCfg>>,
     agent_stdin: Arc<Mutex<Option<File>>>,
 ) {
-    let mut sender = AudioSender::new(conn.clone(), rt, paused, red_level);
+    let mut sender = AudioSender::new(conn.clone(), rt, paused, red_level.clone());
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
         let cur = *cfg.lock().unwrap();
         if !cur.enabled && !cur.mute_host {
@@ -332,7 +344,9 @@ fn run_service_agent(
 
         let latest = *cfg.lock().unwrap();
         let init_pkt = encode_cmd(CMD_CONFIG, latest);
-        if stdin.write_all(&init_pkt).is_err() || stdin.flush().is_err() {
+        let mut last_red = red_level.load(Ordering::Relaxed).min(2);
+        let red_pkt = encode_red_cmd(last_red);
+        if stdin.write_all(&init_pkt).is_err() || stdin.write_all(&red_pkt).is_err() || stdin.flush().is_err() {
             drop(stdin);
             let _ = proc.wait();
             sleep_interruptible(&stop, Duration::from_secs(2));
@@ -353,6 +367,17 @@ fn run_service_agent(
             body.resize(len, 0);
             if stdout.read_exact(&mut body).is_err() {
                 break;
+            }
+            let cur_red = red_level.load(Ordering::Relaxed).min(2);
+            if cur_red != last_red {
+                last_red = cur_red;
+                let mut guard = agent_stdin.lock().unwrap();
+                if let Some(stdin) = guard.as_mut() {
+                    let pkt = encode_red_cmd(cur_red);
+                    if stdin.write_all(&pkt).is_err() || stdin.flush().is_err() {
+                        *guard = None;
+                    }
+                }
             }
             let codec = body[0];
             let seq = u16::from_be_bytes([body[1], body[2]]);

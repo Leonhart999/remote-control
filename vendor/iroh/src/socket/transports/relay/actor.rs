@@ -30,7 +30,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     net::IpAddr,
-    pin::{Pin, pin},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -50,14 +50,14 @@ use iroh_relay::{
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{
     FuturesUnorderedBounded, MaybeFuture, SinkExt, StreamExt,
-    task::{JoinError, JoinSet},
+    task::{self, AbortOnDropHandle, JoinError, JoinSet},
     time::{self, Duration, Instant, MissedTickBehavior},
 };
 use n0_watcher::Watchable;
 use netwatch::interfaces;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
+use tracing::{Instrument, Level, debug, error, event, info, info_span, trace, warn};
 use url::Url;
 
 #[cfg(not(wasm_browser))]
@@ -97,6 +97,10 @@ const UDP_DNS_RETRY: Duration = Duration::from_secs(60);
 /// be sent to the server, e.g. no Ping frames or so.  While the maximum packet size is
 /// rather large, each item can typically be expected to up to 1500 or the max GSO size.
 const SEND_DATAGRAM_BATCH_SIZE: usize = 20;
+
+/// rc patch: maximum number of UDP relay packets drained per actor wake-up.
+#[cfg(not(wasm_browser))]
+const UDP_RECV_BATCH_SIZE: usize = 32;
 
 /// Timeout for establishing the relay connection.
 ///
@@ -664,7 +668,10 @@ impl ActiveRelayActor {
                     }
                 }), if udp_some => {
                     #[cfg(not(wasm_browser))]
-                    self.handle_udp_recv(res.0, res.1, &udp_rx_buf, None);
+                    {
+                        self.handle_udp_recv(res.0, res.1, &udp_rx_buf, None);
+                        self.drain_udp_recv(&mut udp_rx_buf, None);
+                    }
                     #[cfg(wasm_browser)]
                     let _ = res;
                 }
@@ -749,6 +756,45 @@ impl ActiveRelayActor {
         let (mut client_stream, client_sink) = client.split();
         let mut client_sink = client_sink.sink_map_err(|e| e!(RunError::ClientStreamWrite, e));
 
+        // rc patch: decouple TCP WebSocket writes into a dedicated task so a slow
+        // or stalled TCP send/flush (up to SEND_TIMEOUT = 15 s) never freezes the
+        // UDP fast path (READY keepalives, incoming UDP packets, or outgoing UDP).
+        let (tcp_ctrl_tx, mut tcp_ctrl_rx) = mpsc::channel::<ClientToRelayMsg>(16);
+        let (tcp_data_tx, mut tcp_data_rx) = mpsc::channel::<Vec<ClientToRelayMsg>>(2);
+        let mut tcp_writer = AbortOnDropHandle::new(task::spawn(async move {
+            loop {
+                let first_batch = tokio::select! {
+                    biased;
+                    msg = tcp_ctrl_rx.recv() => match msg {
+                        Some(m) => Some(vec![m]),
+                        None => tcp_data_rx.recv().await,
+                    },
+                    batch = tcp_data_rx.recv() => batch,
+                };
+                let Some(batch) = first_batch else {
+                    match time::timeout(SEND_TIMEOUT, client_sink.close()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => debug!("Failed to close client sink gracefully: {err:#}"),
+                        Err(_) => debug!("Timed out closing client sink gracefully"),
+                    }
+                    return Ok::<(), RunError>(());
+                };
+                time::timeout(SEND_TIMEOUT, async {
+                    for msg in batch {
+                        client_sink.feed(msg).await?;
+                    }
+                    while let Ok(ctrl) = tcp_ctrl_rx.try_recv() {
+                        client_sink.feed(ctrl).await?;
+                    }
+                    client_sink.flush().await
+                })
+                .await
+                .map_err(|_| e!(RunError::SendTimeout))??;
+            }
+        }));
+        let mut pending_tcp: Option<Vec<ClientToRelayMsg>> = None;
+        let mut writer_done = false;
+
         let mut state = ConnectedRelayState {
             ping_tracker: PingTracker::default(),
             endpoints_present: BTreeSet::new(),
@@ -769,15 +815,21 @@ impl ActiveRelayActor {
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         let res = loop {
-            if let Some(data) = state.pong_pending.take() {
-                let fut = client_sink.send(ClientToRelayMsg::Pong(data));
-                self.run_sending(fut, &mut state, &mut client_stream)
-                    .await?;
+            if let Some(data) = state.pong_pending.take()
+                && let Err(mpsc::error::TrySendError::Full(ClientToRelayMsg::Pong(data))) =
+                    tcp_ctrl_tx.try_send(ClientToRelayMsg::Pong(data))
+            {
+                state.pong_pending = Some(data);
             }
             #[cfg(not(wasm_browser))]
-            let (udp_some, udp_dns_pending) = (self.udp.is_some(), self.udp_dns.is_some());
+            let (udp_some, udp_active, udp_dns_pending) = (
+                self.udp.is_some(),
+                self.udp.as_ref().is_some_and(|u| u.is_active()),
+                self.udp_dns.is_some(),
+            );
             #[cfg(wasm_browser)]
-            let (udp_some, udp_dns_pending) = (false, false);
+            let (udp_some, udp_active, udp_dns_pending) = (false, false, false);
+            let has_pending_tcp = pending_tcp.is_some();
             #[cfg(not(wasm_browser))]
             if let Some(u) = self.udp.as_ref()
                 && udp_timer.deadline() != u.next_tick
@@ -802,6 +854,14 @@ impl ActiveRelayActor {
                         }
                     }
                 }
+                writer_res = &mut tcp_writer => {
+                    writer_done = true;
+                    match writer_res {
+                        Ok(Ok(())) => break Ok(()),
+                        Ok(Err(err)) => break Err(err),
+                        Err(_) => break Err(e!(RunError::SendTimeout)),
+                    }
+                }
                 _ = state.ping_tracker.timeout() => {
                     break Err(e!(RunError::PingTimeout));
                 }
@@ -812,8 +872,7 @@ impl ActiveRelayActor {
                     // ordinary queueing delay and tears down a healthy connection.
                     let timeout = state.ping_tracker.max_timeout();
                     let data = state.ping_tracker.new_ping_with_timeout(timeout);
-                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                    self.run_sending(fut, &mut state, &mut client_stream).await?;
+                    let _ = tcp_ctrl_tx.try_send(ClientToRelayMsg::Ping(data));
                 }
                 _ = &mut udp_timer, if udp_some => {
                     #[cfg(not(wasm_browser))]
@@ -873,8 +932,7 @@ impl ActiveRelayActor {
                                         u.on_network_change(Instant::now());
                                     }
                                     let data = state.ping_tracker.new_ping();
-                                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                                    self.run_sending(fut, &mut state, &mut client_stream).await?;
+                                    let _ = tcp_ctrl_tx.try_send(ClientToRelayMsg::Ping(data));
                                 }
                                 Some(_) => break Err(e!(RunError::LocalIpInvalid)),
                                 None => break Err(e!(RunError::LocalAddrMissing)),
@@ -889,42 +947,12 @@ impl ActiveRelayActor {
                         ActiveRelayMessage::PingServer(sender) => {
                             let data = rand::random();
                             state.test_pong = Some((data, sender));
-                            let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                            self.run_sending(fut, &mut state, &mut client_stream).await?;
+                            let _ = tcp_ctrl_tx.try_send(ClientToRelayMsg::Ping(data));
                         }
                     }
                 }
-                count = self.relay_datagrams_send.recv_many(
-                    &mut send_datagrams_buf,
-                    SEND_DATAGRAM_BATCH_SIZE,
-                ) => {
-                    if count == 0 {
-                        warn!("Datagram inbox closed, shutdown");
-                        break Ok(());
-                    };
-                    self.reset_inactive_timeout();
-                    // rc patch: datagrams go over the UDP fast path when it is up. Items it
-                    // cannot carry (over MAX_UDP_PAYLOAD, or after a send error) stay in the
-                    // buffer and go over TCP below, matching what the server does.
-                    #[cfg(not(wasm_browser))]
-                    if self.udp.as_ref().is_some_and(|u| u.is_active())
-                        && self.send_udp_batch(&mut send_datagrams_buf) == 0
-                    {
-                        continue;
-                    }
-                    // TODO(frando): can we avoid the clone here?
-                    let metrics = self.metrics.clone();
-                    let packet_iter = send_datagrams_buf.drain(..).map(|item| {
-                        metrics.send_relay.inc_by(item.datagrams.contents.len() as _);
-                        Ok(ClientToRelayMsg::Datagrams {
-                            dst_endpoint_id: item.remote_endpoint,
-                            datagrams: item.datagrams,
-                        })
-                    });
-                    let mut packet_stream = n0_future::stream::iter(packet_iter);
-                    let fut = client_sink.send_all(&mut packet_stream);
-                    self.run_sending(fut, &mut state, &mut client_stream).await?;
-                }
+                // rc patch: poll incoming UDP and TCP before outgoing datagrams so
+                // high-bitrate video sending cannot starve incoming ACKs, input, or PONGs.
                 res = std::future::poll_fn(|cx| {
                     #[cfg(not(wasm_browser))]
                     {
@@ -937,7 +965,10 @@ impl ActiveRelayActor {
                     }
                 }), if udp_some => {
                     #[cfg(not(wasm_browser))]
-                    self.handle_udp_recv(res.0, res.1, &udp_rx_buf, Some(&mut state));
+                    {
+                        self.handle_udp_recv(res.0, res.1, &udp_rx_buf, Some(&mut state));
+                        self.drain_udp_recv(&mut udp_rx_buf, Some(&mut state));
+                    }
                     #[cfg(wasm_browser)]
                     let _ = res;
                 }
@@ -954,6 +985,46 @@ impl ActiveRelayActor {
                         Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
                     }
                 }
+                permit = tcp_data_tx.reserve(), if has_pending_tcp => {
+                    if let Ok(permit) = permit
+                        && let Some(batch) = pending_tcp.take()
+                    {
+                        permit.send(batch);
+                    }
+                }
+                count = self.relay_datagrams_send.recv_many(
+                    &mut send_datagrams_buf,
+                    SEND_DATAGRAM_BATCH_SIZE,
+                ), if udp_active || !has_pending_tcp => {
+                    if count == 0 {
+                        warn!("Datagram inbox closed, shutdown");
+                        break Ok(());
+                    };
+                    self.reset_inactive_timeout();
+                    // rc patch: datagrams go over the UDP fast path when it is up. Items it
+                    // cannot carry (over MAX_UDP_PAYLOAD, or after a send error) stay in the
+                    // buffer and go over TCP below, matching what the server does.
+                    #[cfg(not(wasm_browser))]
+                    if self.udp.as_ref().is_some_and(|u| u.is_active())
+                        && self.send_udp_batch(&mut send_datagrams_buf) == 0
+                    {
+                        continue;
+                    }
+                    let metrics = self.metrics.clone();
+                    let batch: Vec<ClientToRelayMsg> = send_datagrams_buf
+                        .drain(..)
+                        .map(|item| {
+                            metrics.send_relay.inc_by(item.datagrams.contents.len() as _);
+                            ClientToRelayMsg::Datagrams {
+                                dst_endpoint_id: item.remote_endpoint,
+                                datagrams: item.datagrams,
+                            }
+                        })
+                        .collect();
+                    if let Err(mpsc::error::TrySendError::Full(batch)) = tcp_data_tx.try_send(batch) {
+                        pending_tcp = Some(batch);
+                    }
+                }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.kept() => {
                     debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (running).");
                     break Ok(());
@@ -961,10 +1032,10 @@ impl ActiveRelayActor {
             }
         };
 
-        if res.is_ok()
-            && let Err(err) = client_sink.close().await
-        {
-            debug!("Failed to close client sink gracefully: {err:#}");
+        drop(tcp_ctrl_tx);
+        drop(tcp_data_tx);
+        if res.is_ok() && !writer_done {
+            let _ = time::timeout(Duration::from_secs(1), tcp_writer).await;
         }
 
         res.map_err(|err| state.map_err(err))
@@ -1039,78 +1110,6 @@ impl ActiveRelayActor {
                 "got unknown RelayToClientMsg but iroh is released in sync with iroh-relay"
             ),
         }
-    }
-
-    /// Run the actor main loop while sending to the relay server.
-    ///
-    /// While sending the actor should not read any inboxes which will give it more things
-    /// to send to the relay server.
-    ///
-    /// # Returns
-    ///
-    /// On `Err` the relay connection should be disconnected.  An `Ok` return means either
-    /// the actor should shut down, consult the [`ActiveRelayActor::stop_token`] and
-    /// [`ActiveRelayActor::inactive_timeout`] for this, or the send was successful.
-    #[instrument(name = "tx", skip_all)]
-    #[allow(clippy::result_large_err)]
-    async fn run_sending<T>(
-        &mut self,
-        sending_fut: impl Future<Output = Result<T, RunError>>,
-        state: &mut ConnectedRelayState,
-        client_stream: &mut iroh_relay::client::ClientStream,
-    ) -> Result<(), RelayConnectionError> {
-        // we use the same time as for our ping interval
-        let send_timeout = SEND_TIMEOUT;
-
-        let mut timeout = pin!(time::sleep(send_timeout));
-        let mut sending_fut = pin!(sending_fut);
-        let res = loop {
-            tokio::select! {
-                biased;
-                _ = self.stop_token.cancelled() => {
-                    break Ok(());
-                }
-                _ = &mut timeout => {
-                    break Err(e!(RunError::SendTimeout));
-                }
-                msg = self.prio_inbox.recv() => {
-                    let Some(msg) = msg else {
-                        warn!("Priority inbox closed, shutdown.");
-                        break Ok(());
-                    };
-                    match msg {
-                        ActiveRelayPrioMessage::HasEndpointRoute(peer, sender) => {
-                            let has_peer = state.endpoints_present.contains(&peer);
-                            sender.send(has_peer).ok();
-                        }
-                    }
-                }
-                res = &mut sending_fut => {
-                    match res {
-                        Ok(_) => break Ok(()),
-                        Err(err) => break Err(err),
-                    }
-                }
-                _ = state.ping_tracker.timeout() => {
-                    break Err(e!(RunError::PingTimeout));
-                }
-                // No need to read the inbox or datagrams to send.
-                msg = client_stream.next() => {
-                    let Some(msg) = msg else {
-                        break Err(e!(RunError::StreamClosedServer));
-                    };
-                    match msg {
-                        Ok(msg) => self.handle_relay_msg(msg, state),
-                        Err(err) => break Err(e!(RunError::ClientStreamRead, err)),
-                    }
-                }
-                _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.kept() => {
-                    debug!("Inactive for {RELAY_INACTIVE_CLEANUP_TIME:?}, exiting (sending).");
-                    break Ok(());
-                }
-            }
-        };
-        res.map_err(|err| state.map_err(err))
     }
 }
 
@@ -1274,6 +1273,42 @@ impl ActiveRelayActor {
         }
         items.len()
     }
+
+    /// Drains up to [`UDP_RECV_BATCH_SIZE`] - 1 additional immediately available UDP
+    /// packets after a wakeup from [`poll_udp_recv`], stopping early if the receive
+    /// channel is full so OS socket buffers absorb backpressure instead of dropping.
+    fn drain_udp_recv(&mut self, buf: &mut [u8], mut state: Option<&mut ConnectedRelayState>) {
+        for _ in 1..UDP_RECV_BATCH_SIZE {
+            if self.relay_datagrams_recv.capacity() == 0 {
+                break;
+            }
+            let Some((idx, res)) = try_udp_recv(self.udp.as_ref(), buf) else {
+                break;
+            };
+            self.handle_udp_recv(idx, res, buf, state.as_deref_mut());
+        }
+    }
+}
+
+/// Non-blocking sibling of [`poll_udp_recv`] used to batch-drain ready UDP packets.
+#[cfg(not(wasm_browser))]
+fn try_udp_recv(
+    udp: Option<&UdpFastPath>,
+    buf: &mut [u8],
+) -> Option<(usize, std::io::Result<usize>)> {
+    let u = udp?;
+    let cur = u.cur;
+    let order = (0..u.cands.len())
+        .filter(|&i| Some(i) != cur)
+        .chain(cur.into_iter().filter(|&i| i < u.cands.len()));
+    for i in order {
+        match u.cands[i].socket.try_recv(buf) {
+            Ok(len) => return Some((i, Ok(len))),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => return Some((i, Err(err))),
+        }
+    }
+    None
 }
 
 /// Polls every UDP fast path socket for one received packet.
@@ -1349,9 +1384,6 @@ fn redact_relay_error(url: &RelayUrl, err: &dyn std::fmt::Display) -> String {
 }
 
 /// Shared state when the [`ActiveRelayActor`] is connected to a relay server.
-///
-/// Common state between [`ActiveRelayActor::run_connected`] and
-/// [`ActiveRelayActor::run_sending`].
 #[derive(Debug)]
 struct ConnectedRelayState {
     /// Tracks pings we have sent, awaits pong replies.

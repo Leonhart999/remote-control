@@ -1359,8 +1359,10 @@ impl QsvEncoder {
             let len = bs.data_length as usize;
             let end = (start + len).min(self.bs_buf.len());
             let mut data = self.bs_buf[start..end].to_vec();
-            let padding = data.iter().rev().take_while(|&&b| b == 0).count();
-            data.truncate(data.len() - padding);
+            let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
+            data.truncate(data.len() - trailing_zeros);
+            let filler = crate::mf::strip_filler_nalus(&mut data, self.format);
+            let padding = trailing_zeros + filler;
             let key = (bs.frame_type & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0;
             let after_change = std::mem::take(&mut self.rate_changed);
             if key && !asked_key && after_change && !*rekeys_on_rate_change {

@@ -908,14 +908,29 @@ async fn udp_fast_path_fails_over_quickly_and_survives_tcp_resets() {
     .expect("connect");
     assert!(echo(&conn, Duration::from_secs(5)).await, "first round trip");
 
-    // 1. The UDP fast path comes up and carries data.
+    // 1. The UDP fast path comes up and carries data, including full-size QUIC datagrams.
     let sends = mb.sends();
     traffic_until(&conn, Duration::from_secs(5), "UDP fast path up", || mb.sends() > sends + 2).await;
-    // Packets above what UDP carries go over TCP instead of being dropped, so QUIC's path
-    // MTU discovery gets past the UDP limit.
+    // PLPMTUD climbs above the 1200-byte initial floor, but stays capped at MAX_UDP_PAYLOAD
+    // (1380 B) so max-size datagrams (video shards / probes) stay on UDP instead of silently
+    // spilling onto TCP WebSocket.
     let max_udp = iroh_relay::udp_relay::MAX_UDP_PAYLOAD;
-    traffic_until(&conn, Duration::from_secs(10), "path MTU above the UDP limit", || {
-        conn.max_datagram_size().is_some_and(|n| n > max_udp)
+    traffic_until(&conn, Duration::from_secs(10), "path MTU climbed on UDP", || {
+        conn.max_datagram_size().is_some_and(|n| n > 1250)
+    })
+    .await;
+    let max_dg = conn.max_datagram_size().expect("datagrams enabled");
+    assert!(
+        max_dg <= max_udp,
+        "max_datagram_size ({max_dg}) must stay <= MAX_UDP_PAYLOAD ({max_udp}) to stay on UDP"
+    );
+    let sends_before_dg = mb.sends();
+    let payload = bytes::Bytes::from(vec![0x5au8; max_dg]);
+    for _ in 0..10 {
+        conn.send_datagram(payload.clone()).expect("send max-size datagram");
+    }
+    traffic_until(&conn, Duration::from_secs(5), "max-size datagrams on UDP", || {
+        mb.sends() >= sends_before_dg + 10
     })
     .await;
 

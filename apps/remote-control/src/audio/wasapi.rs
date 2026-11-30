@@ -402,10 +402,21 @@ pub struct CaptureState {
     pub mute_host: AtomicBool,
     pub lossless: AtomicBool,
     pub max_rate_hz: AtomicU32,
+    pub red_level: Arc<AtomicU8>,
 }
 
 impl CaptureState {
     pub fn new(enabled: bool, channels: u8, mute_host: bool, lossless: bool) -> Self {
+        Self::new_with_red_level(enabled, channels, mute_host, lossless, Arc::new(AtomicU8::new(0)))
+    }
+
+    pub fn new_with_red_level(
+        enabled: bool,
+        channels: u8,
+        mute_host: bool,
+        lossless: bool,
+        red_level: Arc<AtomicU8>,
+    ) -> Self {
         Self {
             stop: AtomicBool::new(false),
             enabled: AtomicBool::new(enabled),
@@ -413,6 +424,7 @@ impl CaptureState {
             mute_host: AtomicBool::new(mute_host),
             lossless: AtomicBool::new(lossless),
             max_rate_hz: AtomicU32::new(0),
+            red_level,
         }
     }
 }
@@ -571,12 +583,15 @@ impl CaptureLoop {
                                 return Ok(());
                             }
                             seq = seq.wrapping_add(1);
-                        } else if let Ok(len) = encoder.encode(ch, frame, &mut opus_buf) {
-                            if !emit(CODEC_OPUS, seq, ch, SAMPLE_RATE, &opus_buf[..len]) {
-                                let _ = unsafe { audio_client.Stop() };
-                                return Ok(());
+                        } else {
+                            encoder.set_red_level(shared.red_level.load(Ordering::Relaxed));
+                            if let Ok(len) = encoder.encode(ch, frame, &mut opus_buf) {
+                                if !emit(CODEC_OPUS, seq, ch, SAMPLE_RATE, &opus_buf[..len]) {
+                                    let _ = unsafe { audio_client.Stop() };
+                                    return Ok(());
+                                }
+                                seq = seq.wrapping_add(1);
                             }
-                            seq = seq.wrapping_add(1);
                         }
                     }
                     consumed += frame_floats;

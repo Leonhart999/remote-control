@@ -581,11 +581,12 @@ impl MfEncoder {
                 crate::log!("encoder starts a key frame on every bitrate change; changing the bitrate rarely from now on");
             }
             let mut data = mf::bytes_from_sample(&sample)?;
-            // Intel's CBR pads every frame with zero bytes up to its share of
-            // the bitrate (trailing_zero_8bits after the last NAL unit). They
-            // carry nothing, and no NAL unit ends in a zero byte.
-            let padding = data.iter().rev().take_while(|&&b| b == 0).count();
-            data.truncate(data.len() - padding);
+            // CBR encoders may pad frames with trailing zero bytes or filler data
+            // NAL units (H.264 type 12 / HEVC type 38); decoders ignore both.
+            let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
+            data.truncate(data.len() - trailing_zeros);
+            let filler = mf::strip_filler_nalus(&mut data, self.format);
+            let padding = trailing_zeros + filler;
             let has_header = mf::nal_types(&data, self.format).iter().any(|&t| self.format.is_stream_header(t));
             if key && !has_header && !self.seq_header.is_empty() {
                 let mut v = self.seq_header.clone();

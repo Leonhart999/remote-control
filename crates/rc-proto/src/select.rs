@@ -25,8 +25,13 @@ use iroh::{
 const LOSS_WEIGHT: f64 = 10.0;
 /// Loss is measured over this much recent time.
 const WINDOW: Duration = Duration::from_secs(4);
-/// Fewer packets than this in the window say nothing about loss yet.
+/// Fewer packets than this in the window say nothing about fresh loss yet.
 const WINDOW_SAMPLE: u64 = 20;
+/// Half-life for decaying a path's last measured loss once traffic moves away
+/// and only sparse keepalive pings remain (`d_sent < WINDOW_SAMPLE`). Prevents
+/// 5-second ping-pong oscillation back onto a lossy path.
+const LOSS_DECAY_HALF_LIFE_SECS: f64 = 15.0;
+const LOSS_FLOOR: f64 = 0.001;
 /// A path that received nothing for this long is dead in all likelihood (each
 /// path is pinged every few seconds): it is only taken when nothing else is open.
 const STALE_AFTER: Duration = Duration::from_secs(8);
@@ -143,9 +148,94 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
 struct Track {
     /// (time, packets sent, packets lost) over the last `WINDOW`.
     samples: VecDeque<(Instant, u64, u64)>,
+    /// Last loss rate measured with at least `WINDOW_SAMPLE` packets, decayed
+    /// while the path carries only sparse pings so we do not flap back every 5 s.
+    last_loss: f64,
+    last_loss_at: Option<Instant>,
     rx: u64,
     rx_at: Instant,
     seen: Instant,
+}
+
+impl Track {
+    fn new(now: Instant, rx: u64) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            last_loss: 0.0,
+            last_loss_at: None,
+            rx,
+            rx_at: now,
+            seen: now,
+        }
+    }
+
+    /// Updates packet counters and returns `(effective_loss, d_sent)`.
+    fn record(&mut self, now: Instant, sent: u64, lost: u64, rx: u64) -> (f64, u64) {
+        self.seen = now;
+        if rx != self.rx {
+            self.rx = rx;
+            self.rx_at = now;
+        }
+        self.samples.push_back((now, sent, lost));
+        while self.samples.len() > 2 && self.samples.front().is_some_and(|f| now.duration_since(f.0) > WINDOW) {
+            self.samples.pop_front();
+        }
+        let (_, sent0, lost0) = *self.samples.front().expect("just pushed");
+        let d_sent = sent.saturating_sub(sent0);
+        let d_lost = lost.saturating_sub(lost0);
+        let loss = if d_sent >= WINDOW_SAMPLE {
+            let measured = d_lost as f64 / d_sent as f64;
+            self.last_loss = measured;
+            self.last_loss_at = Some(now);
+            measured
+        } else {
+            let decayed = match self.last_loss_at {
+                Some(at) if self.last_loss > 0.0 => {
+                    let age = now.saturating_duration_since(at).as_secs_f64();
+                    let v = self.last_loss * 0.5f64.powf(age / LOSS_DECAY_HALF_LIFE_SECS);
+                    if v < LOSS_FLOOR { 0.0 } else { v }
+                }
+                _ => 0.0,
+            };
+            if d_sent >= 4 && d_lost > 0 {
+                decayed.max(d_lost as f64 / d_sent as f64)
+            } else {
+                decayed
+            }
+        };
+        (loss, d_sent)
+    }
+}
+
+/// Merges two candidates that refer to the exact same physical `FourTuple`
+/// (e.g. Android Auto mode sharing one Endpoint between idle `rc/meet/1` and
+/// active `rc/desktop/3`). Prefers the fast-failover session's metrics and
+/// never lets an idle duplicate mask real loss or staleness.
+fn merge_duplicate(
+    a: Candidate,
+    a_fast: bool,
+    a_sent: u64,
+    b: Candidate,
+    b_fast: bool,
+    b_sent: u64,
+) -> (Candidate, bool, u64) {
+    let pick_b = match (a_fast, b_fast) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => b_sent > a_sent || (b_sent == a_sent && b.score > a.score),
+    };
+    let (mut win, other, fast, sent) = if pick_b {
+        (b, a, b_fast, b_sent)
+    } else {
+        (a, b, a_fast, a_sent)
+    };
+    win.current = win.current || other.current;
+    win.primary = win.primary || other.primary;
+    if a_fast == b_fast {
+        win.healthy = win.healthy && other.healthy;
+        win.score = win.score.max(other.score);
+    }
+    (win, fast, sent)
 }
 
 /// The path selector set on every endpoint; see the module docs.
@@ -176,6 +266,7 @@ impl PathSelector for Prefer {
         let mut tracks = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
         let mut paths = Vec::new();
         let mut cands: Vec<Candidate> = Vec::new();
+        let mut meta: Vec<(bool, u64)> = Vec::new();
         let mut remote = None;
         for psd in ctx.paths() {
             let Some(s) = psd.stats() else { continue };
@@ -194,28 +285,13 @@ impl PathSelector for Prefer {
             let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
             let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
             let rx = s.udp_rx.datagrams;
-            let t = tracks.entry(psd.path_key()).or_insert_with(|| Track {
-                samples: VecDeque::new(),
-                rx,
-                rx_at: now,
-                seen: now,
-            });
-            t.seen = now;
-            if rx != t.rx {
-                t.rx = rx;
-                t.rx_at = now;
-            }
-            t.samples.push_back((now, sent, lost));
-            while t.samples.len() > 2 && t.samples.front().is_some_and(|f| now.duration_since(f.0) > WINDOW) {
-                t.samples.pop_front();
-            }
-            let (_, sent0, lost0) = *t.samples.front().expect("just pushed");
-            let d_sent = sent.saturating_sub(sent0);
-            let loss = if d_sent >= WINDOW_SAMPLE { lost.saturating_sub(lost0) as f64 / d_sent as f64 } else { 0.0 };
-            let stale_after = if psd.fast_failover() { STALE_AFTER_SESSION } else { STALE_AFTER };
+            let t = tracks.entry(psd.path_key()).or_insert_with(|| Track::new(now, rx));
+            let (loss, d_sent) = t.record(now, sent, lost, rx);
+            let fast = psd.fast_failover();
+            let stale_after = if fast { STALE_AFTER_SESSION } else { STALE_AFTER };
             let stale = now.duration_since(t.rx_at) >= stale_after;
             let healthy = !stale && loss < PRIMARY_BAD_LOSS;
-            cands.push(Candidate {
+            let cand = Candidate {
                 way,
                 score: s.rtt.as_secs_f64() * (1.0 + LOSS_WEIGHT * loss),
                 current: Some(psd.network_path()) == current,
@@ -223,8 +299,22 @@ impl PathSelector for Prefer {
                 primary: is_primary,
                 healthy,
                 settled: true,
-            });
-            paths.push(psd);
+            };
+            if let Some(pos) = paths.iter().position(|p: &iroh::endpoint::transports::PathSelectionData<'_>| {
+                p.network_path() == psd.network_path()
+            }) {
+                let (a_fast, a_sent) = meta[pos];
+                let (merged, m_fast, m_sent) = merge_duplicate(cands[pos], a_fast, a_sent, cand, fast, d_sent);
+                cands[pos] = merged;
+                meta[pos] = (m_fast, m_sent);
+                if fast && !a_fast {
+                    paths[pos] = psd;
+                }
+            } else {
+                cands.push(cand);
+                paths.push(psd);
+                meta.push((fast, d_sent));
+            }
         }
         tracks.retain(|_, t| now.duration_since(t.seen) < FORGET_AFTER);
         drop(tracks);
@@ -333,5 +423,46 @@ mod tests {
         assert_eq!(choose(&v), Some(1), "a direct path still wins");
         let v = [p(200.0, true, false, false)];
         assert_eq!(choose(&v), Some(0), "a failed primary that is all there is");
+    }
+
+    #[test]
+    fn sparse_pings_decay_loss_instead_of_ping_ponging_at_5s() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut tr = super::Track::new(t0, 0);
+        // Active traffic observes 25% loss over 100 packets.
+        tr.record(t0, 0, 0, 0);
+        let (loss, _) = tr.record(t0 + Duration::from_secs(1), 100, 25, 75);
+        assert!((loss - 0.25).abs() < 1e-6);
+
+        // Traffic switches away; path only sends 2 pings/s (< 20 packets in 4 s).
+        let mut sent = 100;
+        let mut rx = 75;
+        for sec in 2..=6 {
+            sent += 2;
+            rx += 2;
+            let (l, _) = tr.record(t0 + Duration::from_secs(sec), sent, 25, rx);
+            if sec == 6 {
+                // 5 s after leaving the lossy path, remembered loss must still be substantial
+                // (~0.25 * 0.5^(5/15) ≈ 0.198), NOT snapped to 0.0.
+                assert!(l > 0.15, "loss decayed too fast after 5 s: {l}");
+            }
+        }
+        // After 45 s of clean pings (3 half-lives), loss has decayed below 4%.
+        let (later, _) = tr.record(t0 + Duration::from_secs(46), sent + 2, 25, rx + 2);
+        assert!(later < 0.04, "loss should eventually decay to let recovered path retry: {later}");
+    }
+
+    #[test]
+    fn duplicate_four_tuple_prefers_active_session_over_idle_lobby() {
+        let idle_lobby = Candidate { way: Way::Direct, score: 0.040, current: false, stale: false, primary: false, healthy: true, settled: true };
+        let lossy_session = Candidate { way: Way::Direct, score: 0.160, current: true, stale: false, primary: false, healthy: false, settled: true };
+        let (merged, fast, sent) = super::merge_duplicate(idle_lobby, false, 2, lossy_session, true, 500);
+        assert!(fast);
+        assert_eq!(sent, 500);
+        assert!((merged.score - 0.160).abs() < 1e-6);
+        assert!(!merged.healthy);
+        assert!(merged.current);
     }
 }

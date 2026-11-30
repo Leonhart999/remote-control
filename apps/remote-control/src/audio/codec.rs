@@ -41,27 +41,61 @@ pub fn decode_pcm24(bytes: &[u8], out: &mut Vec<f32>) {
     }
 }
 
+/// Target Opus bitrate (bps) for the given channel count and RED redundancy level.
+///
+/// Stereo at 256 kbps averages ~693 bytes per 20 ms frame, which causes even RED level 1
+/// (primary + 1 copy = ~1395 bytes) to exceed `MAX_RED_DATAGRAM` and degrade to 0 copies.
+/// Scaling down while RED is active keeps all redundant copies inside a single datagram
+/// (even at the 1200-byte QUIC initial MTU floor) and restores full bitrate when clean.
+pub fn target_bitrate_bps(channels: u8, red_level: u8) -> i32 {
+    match (channels.clamp(1, 2), red_level) {
+        (1, 0) => 128_000,
+        (1, 1) => 96_000,
+        (1, _) => 80_000,
+        (_, 0) => 256_000,
+        (_, 1) => 160_000,
+        (_, _) => 112_000,
+    }
+}
+
 pub struct Encoder {
     enc: OpusEncoder,
     channels: u8,
+    red_level: u8,
 }
 
 impl Encoder {
     pub fn new(channels: u8) -> Result<Self> {
         let channels = channels.clamp(1, 2);
         let mut enc = OpusEncoder::new(SAMPLE_RATE as i32, channels as usize, Application::Audio)?;
-        enc.bitrate_bps = if channels == 1 { 128_000 } else { 256_000 };
+        enc.bitrate_bps = target_bitrate_bps(channels, 0);
         enc.complexity = 10;
         enc.max_bandwidth = Bandwidth::Fullband;
         enc.force_bandwidth = Some(Bandwidth::Fullband);
         enc.signal_type = Some(SignalType::Music);
-        Ok(Self { enc, channels })
+        Ok(Self { enc, channels, red_level: 0 })
+    }
+
+    /// Adjusts Opus target bitrate to match the active RED redundancy level (`0..=2`).
+    pub fn set_red_level(&mut self, level: u8) {
+        let level = level.min(2);
+        if self.red_level != level {
+            self.red_level = level;
+            self.enc.bitrate_bps = target_bitrate_bps(self.channels, level);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn bitrate_bps(&self) -> i32 {
+        self.enc.bitrate_bps
     }
 
     pub fn encode(&mut self, channels: u8, pcm: &[f32], out: &mut [u8]) -> Result<usize> {
         let channels = channels.clamp(1, 2);
         if self.channels != channels {
+            let level = self.red_level;
             *self = Self::new(channels)?;
+            self.set_red_level(level);
         }
         let need = FRAME_SAMPLES * channels as usize;
         if pcm.len() < need {
