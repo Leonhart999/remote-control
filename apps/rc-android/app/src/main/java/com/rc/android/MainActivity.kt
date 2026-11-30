@@ -10,6 +10,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -475,12 +476,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (vm.ui.value.layer == AppLayer.Fullscreen &&
-            event.device != null &&
-            !event.device.isVirtual &&
-            event.keyCode != KeyEvent.KEYCODE_BACK &&
-            event.keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
-            event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN
+        val device = event.device
+        if (com.rc.android.ui.shouldForwardHardwareKeyToRemote(
+                isFullscreen = vm.ui.value.layer == AppLayer.Fullscreen,
+                editTextFocused = currentFocus is EditText,
+                deviceId = event.deviceId,
+                hasDevice = device != null,
+                isVirtualDevice = device?.isVirtual ?: true,
+                isKeyboardSource = event.isFromSource(InputDevice.SOURCE_KEYBOARD),
+                flags = event.flags,
+                keyCode = event.keyCode,
+            )
         ) {
             val scan = androidKeyToWindowsScan(event.keyCode)
             if (scan != 0) {
