@@ -30,7 +30,7 @@ You land on the PC's home page (hub): the top bar shows the PC name with connect
 - **Background keep-alive**: while connected, a foreground notification ("正在控制 X", with a 断开 / Disconnect action when expanded) keeps the session alive when you switch to another app while the PC pauses video. Returning within 3 minutes resumes immediately without reconnecting; staying away for more than 3 minutes disconnects cleanly. On the device list there is no notification and no background redialing.
 
 <p align="center">
-  <img src="images/android-hub.jpg" width="760" alt="Android PC Hub" />
+  <img src="../images/android-hub.jpg" width="760" alt="Android PC Hub" />
 </p>
 
 ## 3. The capsule at the top of full screen

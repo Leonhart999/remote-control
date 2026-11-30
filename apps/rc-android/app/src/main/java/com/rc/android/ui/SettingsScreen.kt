@@ -1,10 +1,13 @@
 package com.rc.android.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -296,6 +299,13 @@ private fun NetworkCheckGroup(
     onCopy: () -> Unit,
 ) {
     val c = RcThemeColors.current
+    var collapsed by remember { mutableStateOf(false) }
+    LaunchedEffect(phase) {
+        if (phase is NetworkCheckPhase.Running) {
+            collapsed = false
+        }
+    }
+    val hasItems = phase is NetworkCheckPhase.Done && phase.report.checks.isNotEmpty()
     val desc = when (phase) {
         NetworkCheckPhase.Idle -> "检测当前网络、IPv6、NAT 与中转连通性"
         NetworkCheckPhase.Running -> "正在检测，约 3~5 秒…"
@@ -314,6 +324,9 @@ private fun NetworkCheckGroup(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(
+                if (hasItems) Modifier.clickable { collapsed = !collapsed } else Modifier,
+            )
             .heightIn(min = 64.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -333,7 +346,9 @@ private fun NetworkCheckGroup(
                 NetworkCheckPhase.Idle -> PillButton("开始检测", onClick = onRun)
                 NetworkCheckPhase.Running -> PillButton("检测中…", enabled = false, onClick = {})
                 is NetworkCheckPhase.Done -> {
-                    PillButton("复制报告", onClick = onCopy)
+                    if (hasItems) {
+                        PillButton(if (collapsed) "展开 ▾" else "收起 ▴", onClick = { collapsed = !collapsed })
+                    }
                     PillButton("重测", onClick = onRun)
                 }
                 is NetworkCheckPhase.Failed -> PillButton("重试", onClick = onRun)
@@ -341,8 +356,23 @@ private fun NetworkCheckGroup(
         }
     }
 
-    if (phase is NetworkCheckPhase.Done && phase.report.checks.isNotEmpty()) {
-        phase.report.checks.forEach { item ->
+    AnimatedVisibility(
+        visible = hasItems && !collapsed,
+        enter = expandVertically(animationSpec = tween(200)) + fadeIn(animationSpec = tween(160)),
+        exit = shrinkVertically(animationSpec = tween(180)) + fadeOut(animationSpec = tween(120)),
+    ) {
+        val checks = (phase as? NetworkCheckPhase.Done)?.report?.checks.orEmpty()
+        Column(modifier = Modifier.fillMaxWidth()) {
+            checks.forEach { item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp)
+                        .height(0.5.dp)
+                        .background(c.separator),
+                )
+                NetworkCheckItemRow(item)
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -350,7 +380,15 @@ private fun NetworkCheckGroup(
                     .height(0.5.dp)
                     .background(c.separator),
             )
-            NetworkCheckItemRow(item)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PillButton("复制诊断报告", onClick = onCopy)
+            }
         }
     }
 }

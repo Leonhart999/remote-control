@@ -19,7 +19,7 @@
 
 - **Cross-Device Control for AI Agents**: One-click Skill install (`~/.claude/skills`, `~/.agents/skills`) lets Claude Code and Codex call `devices`, `exec`, and `cp` on your other Windows PCs, reusing the lobby's connections and device permissions.
 - **Remote Desktop**: GPU hardware encoding/decoding and DXGI rendering (up to 144 fps, 4:4:4 crisp text mode, FEC packet-loss recovery); supports multi-monitor switching, clipboard sync (text, images, files, folders), `Ctrl+Alt+Del`, and lock-screen control.
-- **Android Controller (~5.2 MB)**: Control your PCs from a phone or tablet via a live desktop & running-windows hub; offers laptop-style trackpad and direct-touch modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan joystick, a bottom-right scroll wheel, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/android.en.md).
+- **Android Controller (~5.2 MB)**: Control your PCs from a phone or tablet via a live desktop & running-windows hub; offers laptop-style trackpad and direct-touch modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan joystick, a bottom-right scroll wheel, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/guides/android.en.md).
 - **Remote Audio**: Supports Opus and lossless 24-bit PCM modes with independent volume control and one-click remote speaker mute.
 - **Remote Terminal & File Transfer**: Drop straight into remote PowerShell, run commands, or transfer files/folders via CLI without starting a desktop stream.
 - **Network Doctor & Multi-Relay Failover (Optional)**: Built-in **Network Diagnostics** (`Settings → Network Diagnostics` or `remote-control doctor`) checks IPv6, NAT, firewall, and relay health with one-click fixes; self-host one or more Docker relays using a low-latency UDP fast path (`7842/UDP`, automatic `7843/TCP` fallback when UDP is blocked), with automatic RTT/loss path selection or an optional primary relay with fast failover.
@@ -76,7 +76,7 @@ Run `remote-control.exe` on both PCs:
 Install the latest `remote-control.apk` (~5.2 MB, Android 10+, arm64) from [Releases](https://github.com/Peteroooooooo/remote-control/releases) (or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)). PCs on the same LAN appear automatically; tap one to connect. Across networks, tap **+** and paste the PC's connection code.
 
 - After connecting, you land on the **PC Hub**: live desktop preview at the top and running window cards below — tap once to bring a window to the front, tap again to open full screen.
-- Full screen offers laptop-style **Trackpad / Direct-Touch** modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan **joystick**, a bottom-right **scroll wheel**, a **full PC keyboard**, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/android.en.md) for gestures.
+- Full screen offers laptop-style **Trackpad / Direct-Touch** modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan **joystick**, a bottom-right **scroll wheel**, a **full PC keyboard**, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/guides/android.en.md) for gestures.
 
 <p align="center">
   <img src="docs/images/android-hub.jpg" width="760" alt="Android PC Hub" />
@@ -142,7 +142,7 @@ volumes:
 
    ![Relay TUI](docs/images/relay-tui.png)
 
-If you don't want to rent a cloud VPS, you can run `rc-relay` on a home Raspberry Pi, Linux SBC, or mini server (note: most corporate LANs lack IPv6 and still need a public IPv4 relay; see [Home Broadband Relay Guide](docs/home-relay.en.md) for trade-offs and setup). See [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md) for custom domains, TLS certificates, and advanced options.
+If you don't want to rent a cloud VPS, you can run `rc-relay` on a home Raspberry Pi, Linux SBC, or mini server (note: most corporate LANs lack IPv6 and still need a public IPv4 relay; see [Home Broadband Relay Guide](docs/guides/home-relay.en.md) for trade-offs and setup). See [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md) for custom domains, TLS certificates, and advanced options.
 
 ### 6. Command-Line Setup & Batch Deployment
 

@@ -53,6 +53,16 @@ const KEEP_CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// After this long in the background a control session ends (as if the user
 /// left it); until then the host only pauses the picture.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(180);
+/// Stuck on a public relay without a direct path for this long: `Unreachable`
+/// (matching Windows `node::UNREACHABLE_AFTER`).
+const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
+/// Cooldown before closing a public-only lobby connection to redial over a
+/// newly available self-hosted relay.
+const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
+/// Own relays down for this long before temporarily adding public relays.
+const FALLBACK_AFTER: Duration = Duration::from_secs(10);
+const FALLBACK_EVERY: Duration = Duration::from_secs(5);
+const GUESTS_RETRY: Duration = Duration::from_secs(30);
 
 /// Hot-swappable callback proxy so recreated Android ViewModels seamlessly take over
 /// notifications from the long-lived native Engine singleton.
@@ -197,6 +207,7 @@ impl Ask {
 enum PeerStatus {
     Checking,
     Online { rtt_ms: i32, path: PathKind },
+    Unreachable,
     Offline,
     Refused(String),
 }
@@ -217,6 +228,10 @@ struct PeerState {
     status: PeerStatus,
     rtt_filter: net_util::FastRtt,
     conn: Option<Connection>,
+    /// When `conn` (current `stable_id`) first came up, for `UNREACHABLE_AFTER`.
+    conn_since: Option<Instant>,
+    /// Last time we closed a public-only lobby connection to upgrade to a self-hosted relay.
+    last_relay_upgrade: Option<Instant>,
     wake: Arc<Notify>,
     running: bool,
     /// Failed dials in a row; sets the redial wait (`net_util::redial_backoff`).
@@ -266,6 +281,8 @@ impl PeerState {
             status: PeerStatus::Checking,
             rtt_filter: net_util::FastRtt::default(),
             conn: None,
+            conn_since: None,
+            last_relay_upgrade: None,
             wake: Arc::new(Notify::new()),
             running: false,
             fails: 0,
@@ -324,17 +341,46 @@ impl PeerState {
         out
     }
 
-    /// The relays for a redial. When the computer has a self-hosted relay, the
-    /// public ones are only tried every 4th attempt (they carry no video, and
-    /// where they are blocked each try is a DNS or dial timeout), as on Windows.
-    fn dial_relays(&self) -> Vec<RelayUrl> {
-        let all = self.candidate_relays();
-        if self.fails % 4 == 3 || all.iter().all(|u| net_util::public_index(u).is_some()) {
-            return all;
+    /// Whether this peer is an unlisted LAN-only temporary computer: stay on LAN,
+    /// never dial it via relays (matching Windows `node::dial_plan`).
+    fn is_lan_only_temp(&self) -> bool {
+        !self.remembered
+            && self.token.is_none()
+            && self.invite_relays.is_empty()
+            && self.lan_addr().is_some()
+    }
+
+    /// The relays for a lobby dial, aligned with Windows `node::dial_plan`:
+    /// peer's home/invite relays + this phone's own self-hosted relays (`own`),
+    /// preferring self-hosted relays and only appending public relays on
+    /// `net_util::public_round`.
+    fn dial_relays(&self, own: &[RelayUrl]) -> Vec<RelayUrl> {
+        if self.is_lan_only_temp() {
+            return Vec::new();
         }
-        all.into_iter()
-            .filter(|u| net_util::public_index(u).is_none())
-            .collect()
+        let home = self.candidate_relays();
+        let has_self_hosted = net_util::has_self_hosted_relay(own, &home);
+        let include_public = net_util::public_round(&home, own, self.fails);
+        let mut out = Vec::new();
+        let mut push = |u: &RelayUrl| {
+            if !out.iter().any(|x| net_util::same_relay(x, u)) {
+                out.push(u.clone());
+            }
+        };
+        for u in &home {
+            if !has_self_hosted || include_public || net_util::public_index(u).is_none() {
+                push(u);
+            }
+        }
+        for u in own {
+            push(u);
+        }
+        if include_public {
+            for u in net_util::public_relays() {
+                push(&u);
+            }
+        }
+        out
     }
 }
 
@@ -395,6 +441,7 @@ struct Inner {
     /// nothing).
     in_background: AtomicBool,
     background_gen: AtomicU64,
+    guests_wake: Arc<Notify>,
 }
 
 pub struct Engine {
@@ -422,7 +469,7 @@ impl Engine {
 
         let (secret, store) = Store::load(&files_dir)?;
         let me = secret.public();
-        let own_relays = store.own_relay_urls();
+        let own_relays = store.own_relay_map_urls();
         rc_proto::select::set_primary(store.primary_group().unwrap_or_default());
 
         let mut initial_peers = BTreeMap::new();
@@ -440,22 +487,17 @@ impl Engine {
                     .iter()
                     .filter_map(|s| s.parse::<RelayUrl>().ok())
                     .collect();
+                rc_relay::tls::learn_all(&ps.home_relays);
                 ps.remembered = d.remembered;
                 ps.tell_remember = d.tell_remember;
                 initial_peers.insert(id, ps);
             }
         }
 
-        let extra_relays: Vec<RelayUrl> = initial_peers
-            .values()
-            .flat_map(|p| p.home_relays.iter().cloned())
-            .collect();
-
         let detoured = net_util::ipv6_detour().is_some();
         let ep = rt.block_on(net_util::create_endpoint(
             secret.clone(),
             &own_relays,
-            &extra_relays,
             detoured,
         ))?;
 
@@ -472,6 +514,7 @@ impl Engine {
             detoured: AtomicBool::new(detoured),
             in_background: AtomicBool::new(false),
             background_gen: AtomicU64::new(0),
+            guests_wake: Arc::new(Notify::new()),
         });
 
         spawn_accept_loop(&rt, inner.clone(), ep);
@@ -482,12 +525,14 @@ impl Engine {
             ensure_peer_loop(&rt, inner.clone(), id);
         }
 
-        // Start background LAN discovery loop.
+        // Start background LAN discovery, keeper, guest-sync, and fallback loops.
         let lan_inner = inner.clone();
         rt.spawn(async move {
             lan_discovery_loop(lan_inner).await;
         });
         rt.spawn(keep_loop(inner.clone()));
+        rt.spawn(guests_loop(inner.clone()));
+        rt.spawn(fallback_loop(inner.clone()));
 
         emit_devices(&inner);
 
@@ -521,6 +566,7 @@ impl Engine {
         };
         tracing::info!("primary relay: {}", group.as_ref().and_then(|g| g.first()).map_or_else(|| "none (best relay per connection)".to_string(), ToString::to_string));
         rc_proto::select::set_primary(group.unwrap_or_default());
+        redial_all(&self.inner);
         emit_devices(&self.inner);
     }
 
@@ -530,6 +576,13 @@ impl Engine {
     pub fn network_changed(&self) {
         let inner = self.inner.clone();
         self.rt.spawn(async move {
+            // Clear stale LAN addresses from the previous network (matching Windows `on_addr_change`).
+            {
+                let mut peers = inner.peers.lock().unwrap();
+                for p in peers.values_mut() {
+                    p.lan = None;
+                }
+            }
             // The session may be redialing, or on 只走中转 with an endpoint of its own.
             if let Some(s) = inner.session.lock().unwrap().as_ref() {
                 s.network_change();
@@ -542,6 +595,7 @@ impl Engine {
                 }
                 redial_all(&inner);
             }
+            inner.guests_wake.notify_one();
             scan_once(&inner).await;
         });
     }
@@ -553,17 +607,26 @@ impl Engine {
     pub fn on_foreground(&self) {
         let was_background = self.inner.in_background.swap(false, Ordering::SeqCst);
         self.inner.background_gen.fetch_add(1, Ordering::SeqCst);
-        if was_background && let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            // The picture goes on, starting with a key frame.
-            s.send(Msg::Throttle { fps: 0 });
-            s.send(Msg::RequestKeyframe);
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            if was_background {
+                // The picture goes on, starting with a key frame.
+                s.send(Msg::Throttle { fps: 0 });
+                s.send(Msg::RequestKeyframe);
+            }
+            s.check_relays();
         }
-        let ep = self.inner.endpoint.lock().unwrap().clone();
-        if let Some(ep) = ep {
-            self.rt.spawn(async move { ep.check_relays().await });
-        }
-        redial_all(&self.inner);
-        self.trigger_scan();
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            if !recheck_v6(&inner).await {
+                let ep = inner.endpoint.lock().unwrap().clone();
+                if let Some(ep) = ep {
+                    ep.check_relays().await;
+                }
+                redial_all(&inner);
+            }
+            inner.guests_wake.notify_one();
+            scan_once(&inner).await;
+        });
     }
 
     /// The app left the screen (or the screen went off): the host pauses the
@@ -625,6 +688,7 @@ impl Engine {
                     st.add_own_relay(&urls);
                 }
                 rebuild_endpoint(&inner).await?;
+                inner.guests_wake.notify_one();
                 sync_own_relay_guests(&inner).await;
                 emit_devices(&inner);
                 Ok::<usize, anyhow::Error>(urls.len())
@@ -709,9 +773,6 @@ impl Engine {
                     p.wake.clone()
                 };
 
-                if !invite_relays.is_empty() {
-                    let _ = rebuild_endpoint(&inner).await;
-                }
                 {
                     let mut st = inner.store.lock().unwrap();
                     st.upsert_device(
@@ -722,6 +783,7 @@ impl Engine {
                         None,
                     );
                 }
+                inner.guests_wake.notify_one();
                 emit_devices(&inner);
                 wake.notify_one();
                 Ok::<(), anyhow::Error>(())
@@ -770,14 +832,14 @@ impl Engine {
             .map_err(|_| anyhow!("无效的设备 ID"))?;
         self.disconnect();
 
-        let own_relays = self.inner.store.lock().unwrap().own_relay_urls();
+        let own_relays = self.inner.store.lock().unwrap().own_relay_map_urls();
         let (addrs, extra_relays) = {
             let mut peers = self.inner.peers.lock().unwrap();
             match peers.get_mut(&target) {
                 Some(p) => {
                     // A tap is a manual retry: the card should not sit out a long backoff.
                     p.fails = 0;
-                    if matches!(p.status, PeerStatus::Offline) {
+                    if matches!(p.status, PeerStatus::Offline | PeerStatus::Unreachable) {
                         p.wake.notify_one();
                     }
                     (p.candidate_addrs(), p.candidate_relays())
@@ -1166,28 +1228,23 @@ impl Engine {
         if let Some(w) = wake {
             w.notify_one();
         }
+        self.inner.guests_wake.notify_one();
         emit_devices(&self.inner);
     }
 }
 
 async fn rebuild_endpoint(inner: &Arc<Inner>) -> Result<()> {
-    let own = inner.store.lock().unwrap().own_relay_urls();
-    let extra: Vec<RelayUrl> = inner
-        .peers
-        .lock()
-        .unwrap()
-        .values()
-        .flat_map(|p| p.candidate_relays())
-        .collect();
+    let own = inner.store.lock().unwrap().own_relay_map_urls();
     let detoured = inner.detoured.load(Ordering::SeqCst);
-    let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, &extra, detoured).await?;
-    let ep_for_accept = new_ep.clone();
-    let old = inner.endpoint.lock().unwrap().replace(new_ep);
+    // Close the old endpoint BEFORE binding the new one (matching Windows `renew`)
+    // so the relay never sees two endpoints with the same device key at once.
+    let old = inner.endpoint.lock().unwrap().take();
     if let Some(ep) = old {
-        tokio::spawn(async move {
-            ep.close().await;
-        });
+        let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
     }
+    let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured).await?;
+    let ep_for_accept = new_ep.clone();
+    *inner.endpoint.lock().unwrap() = Some(new_ep);
     let inner_accept = inner.clone();
     tokio::spawn(async move {
         accept_loop(inner_accept, ep_for_accept).await;
@@ -1198,7 +1255,9 @@ async fn rebuild_endpoint(inner: &Arc<Inner>) -> Result<()> {
         .unwrap()
         .values_mut()
         .map(|p| {
-            // Keepers ran on the old endpoint.
+            // Connections and keepers ran on the old endpoint.
+            p.conn = None;
+            p.conn_since = None;
             p.keeper = None;
             p.keep_after = None;
             p.keep_wait = KEEP_WAIT;
@@ -1413,34 +1472,147 @@ async fn keep_dial(inner: Arc<Inner>, ep: Endpoint, id: EndpointId, relay: Vec<R
     }
 }
 
-async fn sync_own_relay_guests(inner: &Arc<Inner>) {
+/// Pushes the device list to all own self-hosted relays, returns `true` when
+/// every relay accepted it. Kicked guests returned by a relay are forgotten.
+async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
     let (relay_groups, guests) = {
         let st = inner.store.lock().unwrap();
-        let groups: Vec<Vec<RelayUrl>> = st
-            .data
-            .own_relays
-            .iter()
-            .map(|g| {
-                g.iter()
-                    .filter_map(|s| s.parse::<RelayUrl>().ok())
-                    .collect()
-            })
-            .filter(|g: &Vec<RelayUrl>| !g.is_empty())
-            .collect();
+        let groups = st.own_relay_groups();
         let guests: Vec<Guest> = st
             .data
             .devices
             .iter()
             .filter_map(|d| {
                 let id = d.id.parse::<EndpointId>().ok()?;
-                Some(Guest::new(id, d.name.clone(), GuestKind::Trusted))
+                let kind = if d.remembered {
+                    GuestKind::Trusted
+                } else {
+                    GuestKind::Temp
+                };
+                Some(Guest::new(id, d.name.clone(), kind))
             })
             .collect();
         (groups, guests)
     };
+    if relay_groups.is_empty() {
+        return true;
+    }
     let ca = rc_relay::tls::ca();
+    let mut all_ok = true;
+    let mut dropped_any = Vec::new();
     for g in relay_groups {
-        let _ = rc_relay::client::set_guests(&g, &inner.secret, &ca, &guests).await;
+        match rc_relay::client::set_guests(&g, &inner.secret, &ca, &guests).await {
+            Ok(dropped) => dropped_any.extend(dropped),
+            Err(e) => {
+                tracing::info!("sync guests to {} failed: {e:#}", g[0]);
+                all_ok = false;
+            }
+        }
+    }
+    if !dropped_any.is_empty() {
+        for id in dropped_any {
+            let name = shown_name(inner, &id);
+            forget_peer_local(inner, &id, Some(format!("中转服务器已移除了「{name}」")));
+        }
+        emit_devices(inner);
+    }
+    all_ok
+}
+
+/// Keeps own self-hosted relays' guest rosters in sync: runs on startup,
+/// whenever the device list or network changes, and retries every `GUESTS_RETRY`
+/// while any relay failed (matching Windows `guests_loop`).
+async fn guests_loop(inner: Arc<Inner>) {
+    loop {
+        if inner.in_background.load(Ordering::SeqCst) {
+            inner.guests_wake.notified().await;
+            continue;
+        }
+        let ok = sync_own_relay_guests(&inner).await;
+        if ok {
+            inner.guests_wake.notified().await;
+        } else {
+            tokio::select! {
+                _ = inner.guests_wake.notified() => {}
+                _ = tokio::time::sleep(GUESTS_RETRY) => {}
+            }
+        }
+    }
+}
+
+/// Temporarily adds public relays to the lobby endpoint when all own relays
+/// have been unreachable for `FALLBACK_AFTER`, and removes them once any own
+/// relay answers again (matching Windows `fallback_loop`).
+async fn fallback_loop(inner: Arc<Inner>) {
+    let mut down_since: Option<Instant> = None;
+    let mut fallback = false;
+    loop {
+        tokio::time::sleep(FALLBACK_EVERY).await;
+        if inner.in_background.load(Ordering::SeqCst) {
+            continue;
+        }
+        let (groups, own_urls) = {
+            let st = inner.store.lock().unwrap();
+            (st.own_relay_groups(), st.own_relay_map_urls())
+        };
+        if groups.is_empty() {
+            down_since = None;
+            fallback = false;
+            continue;
+        }
+        let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
+            continue;
+        };
+        if !fallback {
+            let on_own = ep
+                .addr()
+                .relay_urls()
+                .any(|h| own_urls.iter().any(|o| net_util::same_relay(o, h)));
+            if on_own {
+                down_since = None;
+            } else {
+                let since = *down_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= FALLBACK_AFTER {
+                    tracing::info!(
+                        "no own relay connected for {} s: temporarily adding public relays",
+                        since.elapsed().as_secs()
+                    );
+                    for u in net_util::public_relays() {
+                        ep.insert_relay(u.clone(), Arc::new(iroh::RelayConfig::from(u))).await;
+                    }
+                    fallback = true;
+                    redial_all(&inner);
+                }
+            }
+        } else {
+            let ca = rc_relay::tls::ca();
+            let mut probes = tokio::task::JoinSet::new();
+            for g in groups {
+                let ca = ca.clone();
+                probes.spawn(async move {
+                    rc_relay::client::ping_rtt(&g, &ca, Duration::from_secs(3))
+                        .await
+                        .is_ok()
+                });
+            }
+            let mut any_up = false;
+            while let Some(res) = probes.join_next().await {
+                if matches!(res, Ok(true)) {
+                    any_up = true;
+                    probes.abort_all();
+                    break;
+                }
+            }
+            if any_up {
+                tracing::info!("an own relay answers again: removing temporary public relays");
+                for u in net_util::public_relays() {
+                    ep.remove_relay(&u).await;
+                }
+                fallback = false;
+                down_since = None;
+                redial_all(&inner);
+            }
+        }
     }
 }
 
@@ -1660,6 +1832,7 @@ fn befriend(inner: &Arc<Inner>, id: EndpointId, tell: bool) {
     if let Some(w) = inner.peers.lock().unwrap().get(&id).map(|p| p.wake.clone()) {
         w.notify_one();
     }
+    inner.guests_wake.notify_one();
 }
 
 fn forget_peer_local(inner: &Arc<Inner>, id: &EndpointId, notice: Option<String>) {
@@ -1684,10 +1857,12 @@ fn forget_peer_local(inner: &Arc<Inner>, id: &EndpointId, notice: Option<String>
                 if let Some(c) = p.conn.take() {
                     c.close(0u32.into(), b"forgotten");
                 }
+                p.conn_since = None;
                 peers.remove(id);
             }
         }
     }
+    inner.guests_wake.notify_one();
     if let Some(msg) = notice {
         inner.cb.on_notice(&msg);
     }
@@ -1817,7 +1992,6 @@ fn on_hi(
             p.name = name;
         }
         rc_relay::tls::learn_all(&parsed_home);
-        rc_relay::tls::learn_all(&parsed_home);
         if !parsed_home.is_empty() {
             p.home_relays = parsed_home;
         }
@@ -1827,6 +2001,7 @@ fn on_hi(
         p.fails = 0;
         if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
             p.conn = Some(conn.clone());
+            p.conn_since = Some(Instant::now());
             p.rtt_filter.reset();
             let shown_rtt = p.rtt_filter.push(rtt).round() as i32;
             p.status = PeerStatus::Online {
@@ -1902,12 +2077,13 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             continue;
         };
 
+        let own_relays = inner.store.lock().unwrap().own_relay_map_urls();
         let (addrs, relays, token, existing_conn) = {
             let peers = inner.peers.lock().unwrap();
             let Some(p) = peers.get(&id) else { return };
             (
                 p.candidate_addrs(),
-                p.dial_relays(),
+                p.dial_relays(&own_relays),
                 p.token,
                 p.conn
                     .as_ref()
@@ -2036,7 +2212,6 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                             p.name = name.clone();
                         }
                         rc_relay::tls::learn_all(&parsed_home);
-                        rc_relay::tls::learn_all(&parsed_home);
                         if !parsed_home.is_empty() {
                             p.home_relays = parsed_home.clone();
                         }
@@ -2053,13 +2228,22 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                         }
                         if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
                             p.rtt_filter.reset();
+                            p.conn_since = Some(Instant::now());
                         }
                         p.fails = 0;
                         p.conn = Some(conn.clone());
+                        let has_direct = net_util::has_direct_path(&conn);
+                        let stuck = path_kind == PathKind::Public
+                            && !has_direct
+                            && p.conn_since.is_some_and(|t| t.elapsed() >= UNREACHABLE_AFTER);
                         let shown_rtt = p.rtt_filter.push(rtt_ms).round() as i32;
-                        p.status = PeerStatus::Online {
-                            rtt_ms: shown_rtt,
-                            path: path_kind,
+                        p.status = if stuck {
+                            PeerStatus::Unreachable
+                        } else {
+                            PeerStatus::Online {
+                                rtt_ms: shown_rtt,
+                                path: path_kind,
+                            }
                         };
                         is_remembered = p.remembered;
                         has_lan = p.lan_addr().is_some();
@@ -2121,18 +2305,62 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                         }
                         _ = tokio::time::sleep(interval) => {
                             let (kind, rtt) = net_util::selected_path(&conn);
+                            let has_direct = net_util::has_direct_path(&conn);
+                            let direct_now = net_util::direct_addr(&conn);
                             if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                                 last_settle = Instant::now();
                                 spawn_rtt_settle(conn.clone());
                             }
+                            let own_now = inner.store.lock().unwrap().own_relay_map_urls();
                             let mut changed = false;
+                            let mut upgrade_relay = false;
+                            let mut save_direct: Option<SocketAddr> = None;
                             if let Some(p) = inner.peers.lock().unwrap().get_mut(&id) {
-                                let shown_rtt = p.rtt_filter.push(rtt).round() as i32;
-                                let next = PeerStatus::Online { rtt_ms: shown_rtt, path: kind };
-                                if p.status != next {
-                                    p.status = next;
-                                    changed = true;
+                                if let Some(a) = direct_now
+                                    && p.reached_at != Some(a)
+                                {
+                                    p.reached_at = Some(a);
+                                    if p.remembered {
+                                        save_direct = Some(a);
+                                    }
                                 }
+                                let stuck = kind == PathKind::Public
+                                    && !has_direct
+                                    && p.conn_since.is_some_and(|t| t.elapsed() >= UNREACHABLE_AFTER);
+                                if stuck
+                                    && net_util::has_self_hosted_relay(&own_now, &p.candidate_relays())
+                                    && p.last_relay_upgrade
+                                        .is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN)
+                                {
+                                    p.last_relay_upgrade = Some(Instant::now());
+                                    p.conn = None;
+                                    p.conn_since = None;
+                                    p.fails = 0;
+                                    upgrade_relay = true;
+                                } else {
+                                    let shown_rtt = p.rtt_filter.push(rtt).round() as i32;
+                                    let next = if stuck {
+                                        PeerStatus::Unreachable
+                                    } else {
+                                        PeerStatus::Online { rtt_ms: shown_rtt, path: kind }
+                                    };
+                                    if p.status != next {
+                                        p.status = next;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if let Some(a) = save_direct {
+                                let mut st = inner.store.lock().unwrap();
+                                st.upsert_device(&id, None, Some(a), &[], None);
+                            }
+                            if upgrade_relay {
+                                tracing::info!(
+                                    "{} stuck on public relay while self-hosted relay exists: redialing",
+                                    id.fmt_short()
+                                );
+                                conn.close(0u32.into(), b"upgrade_relay");
+                                break;
                             }
                             if changed {
                                 emit_devices(&inner);
@@ -2245,16 +2473,21 @@ fn spawn_rtt_settle(conn: Connection) {
 fn emit_devices(inner: &Arc<Inner>) {
     let (own_relay_count, own_relays, relay_list) = {
         let st = inner.store.lock().unwrap();
-        let primary = st.data.primary_relay.clone();
         let relay_list = st
             .data
             .own_relays
             .iter()
-            .filter_map(|g| g.first())
-            .map(|u| OwnRelayJson {
-                url: u.clone(),
-                host: u.parse::<RelayUrl>().ok().and_then(|r| r.host_str().map(|h| h.trim_end_matches('.').to_string())).unwrap_or_else(|| u.clone()),
-                primary: primary.as_ref() == Some(u),
+            .filter_map(|g| {
+                let u = g.first()?;
+                Some(OwnRelayJson {
+                    url: u.clone(),
+                    host: u
+                        .parse::<RelayUrl>()
+                        .ok()
+                        .and_then(|r| r.host_str().map(|h| h.trim_end_matches('.').to_string()))
+                        .unwrap_or_else(|| u.clone()),
+                    primary: st.is_primary_group(g),
+                })
             })
             .collect::<Vec<_>>();
         (st.data.own_relays.len(), st.own_relay_urls(), relay_list)
@@ -2272,6 +2505,7 @@ fn emit_devices(inner: &Arc<Inner>) {
                 PeerStatus::Online { rtt_ms, path } => {
                     ("online".into(), *rtt_ms, path.as_str().into(), String::new())
                 }
+                PeerStatus::Unreachable => ("unreachable".into(), 0, "none".into(), String::new()),
                 PeerStatus::Offline => ("offline".into(), 0, "none".into(), String::new()),
                 PeerStatus::Refused(e) => ("refused".into(), 0, "none".into(), e.clone()),
             };
@@ -2299,17 +2533,19 @@ fn emit_devices(inner: &Arc<Inner>) {
             });
         }
     }
-    // Incoming asks first, then online, then LAN, then alphabetical.
+    // Incoming asks first, then online, then checking, then unreachable/offline.
     list.sort_by(|a, b| {
         let ask_rank = |x: &str| if x == "in" { 0 } else { 1 };
-        let rank = |s: &str| match s {
-            "online" => 0,
-            "checking" => 1,
-            _ => 2,
+        let rank = |s: &str, p: &str| match (s, p) {
+            ("online", "public") => 1,
+            ("online", _) => 0,
+            ("checking", _) => 1,
+            ("unreachable", _) => 2,
+            _ => 3,
         };
         ask_rank(&a.ask)
             .cmp(&ask_rank(&b.ask))
-            .then_with(|| rank(&a.status).cmp(&rank(&b.status)))
+            .then_with(|| rank(&a.status, &a.path).cmp(&rank(&b.status, &b.path)))
             .then_with(|| b.on_lan.cmp(&a.on_lan))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -2370,5 +2606,38 @@ mod keep_tests {
             seen.push(w.as_secs());
         }
         assert_eq!(seen, [15, 30, 60, 120, 240, 300, 300]);
+    }
+
+    #[test]
+    fn dial_relays_includes_own_and_public_fallback_like_windows() {
+        let own = vec![url("https://sg-relay.example.com:7843/")];
+        let pub_u = url("https://use1-1.relay.n0.iroh.link./");
+        let mut p = PeerState::new();
+        p.remembered = true;
+        p.home_relays = vec![pub_u.clone()];
+
+        // Rounds 0..2: own self-hosted relay only, no public relay.
+        for fails in 0..3 {
+            p.fails = fails;
+            assert_eq!(p.dial_relays(&own), own);
+        }
+        // Round 3: self-hosted + public fallback.
+        p.fails = 3;
+        let r3 = p.dial_relays(&own);
+        assert!(r3.iter().any(|u| net_util::same_relay(u, &own[0])));
+        assert!(r3.iter().any(|u| net_util::same_relay(u, &pub_u)));
+        assert!(r3.len() >= 5);
+
+        // No self-hosted on either side: round 0 uses peer home, round 1 adds all public relays.
+        p.fails = 0;
+        assert_eq!(p.dial_relays(&[]), vec![pub_u.clone()]);
+        p.fails = 1;
+        assert_eq!(p.dial_relays(&[]).len(), net_util::PUBLIC_RELAYS.len());
+
+        // LAN-only temporary peer: never dialed over relays.
+        let mut lan_temp = PeerState::new();
+        lan_temp.lan = Some(("192.168.1.50:1234".parse().unwrap(), Instant::now()));
+        lan_temp.home_relays = vec![pub_u];
+        assert!(lan_temp.dial_relays(&own).is_empty());
     }
 }

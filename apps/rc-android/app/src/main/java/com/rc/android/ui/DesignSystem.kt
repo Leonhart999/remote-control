@@ -575,7 +575,8 @@ val QualityMbpsPresets = listOf(
 /** User-facing name of the live connection path reported by the engine. */
 fun pathKindLabel(kind: String): String = when (kind) {
     "direct" -> "直连"
-    "relay", "public" -> "中转"
+    "relay" -> "中转"
+    "public" -> "等待直连"
     else -> ""
 }
 

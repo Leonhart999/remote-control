@@ -181,16 +181,19 @@ pub fn self_hosted_relays(own: &[RelayUrl], extra: &[RelayUrl]) -> Vec<RelayUrl>
     if only.is_empty() { out } else { only }
 }
 
-pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl]) -> RelayMap {
+pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
     let mut configs: Vec<RelayConfig> = Vec::new();
     if !own.is_empty() {
-        configs.extend(own.iter().cloned().map(RelayConfig::from));
+        configs.extend(own.iter().cloned().map(|u| {
+            let c = RelayConfig::from(u);
+            if keep_own { c.keep_connected() } else { c }
+        }));
     } else {
         configs.extend(public_relays().into_iter().map(RelayConfig::from));
     }
     for u in extra {
-        if public_index(u).is_none() && !own.contains(u) {
+        if public_index(u).is_none() && !own.iter().any(|o| same_relay(o, u)) {
             configs.push(RelayConfig::from(u.clone()));
         }
     }
@@ -198,6 +201,20 @@ pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl]) -> RelayMap {
         RelayMap::empty()
     } else {
         RelayMap::from_iter(configs)
+    }
+}
+
+/// Whether `round` (0-based) should also include the public relays as fallback,
+/// matching Windows `node::public_round`.
+pub fn public_round(home: &[RelayUrl], own: &[RelayUrl], round: u32) -> bool {
+    if home.is_empty() && own.is_empty() {
+        return true;
+    }
+    let has_self_hosted = !own.is_empty() || home.iter().any(|u| public_index(u).is_none());
+    if has_self_hosted {
+        round % 4 == 3
+    } else {
+        round % 2 == 1
     }
 }
 
@@ -318,13 +335,14 @@ pub fn redial_backoff(fails: u32) -> Duration {
 }
 
 /// Lobby endpoint. `detoured` from [`ipv6_detour`]: no IPv6 for direct paths.
+/// Own relays stay connected (`keep_connected`), and peers' relays are never
+/// placed in the lobby `RelayMap` (matching Windows `node::relays_of`).
 pub async fn create_endpoint(
     secret: SecretKey,
     own_relays: &[RelayUrl],
-    extra_relays: &[RelayUrl],
     detoured: bool,
 ) -> Result<Endpoint> {
-    let map = build_relay_map(own_relays, extra_relays);
+    let map = build_relay_map(own_relays, &[], true);
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(vec![ALPN.to_vec(), MEET_ALPN.to_vec()])
@@ -372,6 +390,7 @@ pub fn endpoint_addr(
     addrs: &[SocketAddr],
     relays: &[RelayUrl],
 ) -> EndpointAddr {
+    rc_relay::tls::learn_all(relays);
     let mut ea = EndpointAddr::new(id);
     for &a in addrs {
         ea = ea.with_ip_addr(a);
@@ -398,9 +417,19 @@ pub fn selected_path(conn: &Connection) -> (PathKind, f64) {
     (PathKind::None, 0.0)
 }
 
+/// Whether the connection has any direct (IP) path open at all (matching Windows `net::has_direct_path`).
+pub fn has_direct_path(conn: &Connection) -> bool {
+    conn.paths()
+        .iter()
+        .any(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))
+}
+
+/// The selected direct IP address, if the connection currently runs direct (matching Windows `net::direct_addr`).
 pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
     for p in conn.paths().iter() {
-        if let TransportAddr::Ip(sa) = p.remote_addr() {
+        if p.is_selected()
+            && let TransportAddr::Ip(sa) = p.remote_addr()
+        {
             return Some(*sa);
         }
     }
