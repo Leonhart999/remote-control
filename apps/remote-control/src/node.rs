@@ -256,6 +256,11 @@ struct St {
     /// (`relay_watch_loop`): its round trip in ms, None when it did not answer.
     /// Missing: not probed yet.
     relay_up: BTreeMap<String, Option<u32>>,
+    /// Active reachable address for each multi-address own relay group (keyed
+    /// by `g[0].to_string()`), so when `g[0]` (e.g. IPv6) fails we fail over to
+    /// a working alternate address (e.g. `g[1]` IPv4) while keeping one
+    /// endpoint connection per relay.
+    relay_active: BTreeMap<String, RelayUrl>,
     /// Active hosting authorization carried across service handoff.
     handoff_host: Option<(EndpointId, String, Instant)>,
 }
@@ -416,11 +421,23 @@ fn first_of(group: &[RelayUrl], first: &RelayUrl) -> Vec<RelayUrl> {
     v
 }
 
-/// The own relays the endpoint stays connected to: every one, at its first
-/// address (one connection per relay: a second one from the same key would
-/// push the first off). Others reach this computer through any of them.
-fn own_map(s: &Settings) -> Option<Vec<RelayUrl>> {
-    let v: Vec<RelayUrl> = s.relays.iter().filter_map(|g| g.first().cloned()).collect();
+/// The address currently used for relay group `g`: the last reachable
+/// override from `relay_watch_loop` if still in `g`, else `g[0]`.
+fn active_url(g: &[RelayUrl], active: &BTreeMap<String, RelayUrl>) -> Option<RelayUrl> {
+    let key = g.first()?.to_string();
+    if let Some(u) = active.get(&key)
+        && g.contains(u)
+    {
+        return Some(u.clone());
+    }
+    g.first().cloned()
+}
+
+/// The own relays the endpoint stays connected to: every one, at its active
+/// reachable address (one connection per relay: a second one from the same key
+/// would push the first off). Others reach this computer through any of them.
+fn own_map(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> Option<Vec<RelayUrl>> {
+    let v: Vec<RelayUrl> = s.relays.iter().filter_map(|g| active_url(g, active)).collect();
     (!v.is_empty()).then_some(v)
 }
 
@@ -431,8 +448,8 @@ fn primary_of(s: &Settings) -> Option<&Vec<RelayUrl>> {
 
 /// Every own relay gets the guest list (`guests_loop`), and the endpoint is
 /// at all of them.
-fn relays_of(s: &Settings) -> net::Relays {
-    net::Relays { own: own_map(s).unwrap_or_default(), public: s.public_relays, theirs: Vec::new(), token: None, keep: true }
+fn relays_of(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> net::Relays {
+    net::Relays { own: own_map(s, active).unwrap_or_default(), public: s.public_relays, theirs: Vec::new(), token: None, keep: true }
 }
 
 /// The relays in the endpoint's map for `r` (public fallback aside).
@@ -657,7 +674,8 @@ impl Shared {
         for p in st.peers.values() {
             p.wake.notify_one();
         }
-        let after = relays_of(&st.settings);
+        st.relay_active.retain(|k, u| st.settings.relays.iter().any(|g| g.first().is_some_and(|f| f.to_string() == *k) && g.contains(u)));
+        let after = relays_of(&st.settings, &st.relay_active);
         net::set_primary(primary_of(&st.settings).cloned().unwrap_or_default());
         let (old, new) = (map_urls(&before), map_urls(&after));
         if old.iter().any(|u| !new.contains(u)) {
@@ -903,7 +921,7 @@ impl Shared {
             None => d.map(|d| d.relays.clone()).unwrap_or_default(),
         };
         relays.extend(home.iter().filter(|h| public_ok || net::public_index(h).is_none()).cloned());
-        relays.extend(own_map(&st.settings).unwrap_or_default());
+        relays.extend(own_map(&st.settings, &st.relay_active).unwrap_or_default());
         if public_ok && public_round(&home, round) {
             relays.extend(net::public_relays());
         }
@@ -1522,7 +1540,7 @@ impl Node {
         let handoff = load_handoff(&handoff_path(&opts.key));
         let detoured = net::ipv6_detour().is_some();
         net::set_primary(primary_of(&settings).cloned().unwrap_or_default());
-        let ep = net::node_endpoint(secret.clone(), &relays_of(&settings)).await?;
+        let ep = net::node_endpoint(secret.clone(), &relays_of(&settings, &BTreeMap::new())).await?;
         let me = ep.id();
         log!("node: device id {me}{}", if opts.service { " (service)" } else { "" });
         for a in ep.bound_sockets() {
@@ -1571,6 +1589,7 @@ impl Node {
             suggest: None,
             relay_ok: BTreeMap::new(),
             relay_up: BTreeMap::new(),
+            relay_active: BTreeMap::new(),
             handoff_host,
         };
         let vdisplay = opts.manage_vdisplays.then(|| {
@@ -2186,7 +2205,7 @@ impl Node {
     /// addresses gives way to it.
     fn put_relay(&self, relay: Vec<RelayUrl>, primary: bool) {
         let mut st = self.sh.st.lock().unwrap();
-        let before = relays_of(&st.settings);
+        let before = relays_of(&st.settings, &st.relay_active);
         let at = st.settings.relays.iter().position(|g| *g == relay || g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
         st.settings.relays.retain(|g| *g != relay && !g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
         if primary {
@@ -2299,7 +2318,7 @@ impl Node {
             relays.retain(|r| net::public_index(r).is_none());
         }
         let own_relays: Vec<String> =
-            own_map(&st.settings).unwrap_or_default().iter().map(|r| r.to_string()).collect();
+            own_map(&st.settings, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
         format!(
             "{}\t{}\t{}\t{}\t{}",
             list(addrs.iter().map(|a| a.to_string()).collect()),
@@ -2312,7 +2331,7 @@ impl Node {
 
     fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
         let mut st = self.sh.st.lock().unwrap();
-        let before = relays_of(&st.settings);
+        let before = relays_of(&st.settings, &st.relay_active);
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
@@ -3522,36 +3541,71 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
 async fn fallback_loop(sh: Arc<Shared>) {
     use std::sync::atomic::Ordering::SeqCst;
     let mut down_since: Option<Instant> = None;
+    let mut pending_switch: BTreeMap<String, RelayUrl> = BTreeMap::new();
     loop {
         if sh.is_stopped() {
             return;
         }
-        let (groups, public_ok) = {
+        let (groups, public_ok, cur_active, prev_up) = {
             let st = sh.st.lock().unwrap();
-            (st.settings.relays.clone(), st.settings.public_relays)
+            (
+                st.settings.relays.clone(),
+                st.settings.public_relays,
+                st.relay_active.clone(),
+                st.relay_up.clone(),
+            )
         };
         if groups.is_empty() {
             // No own relay: the public relays are the endpoint's own anyway (`apply_relays`).
             sh.fallback.store(false, SeqCst);
             down_since = None;
+            pending_switch.clear();
             tokio::time::sleep(RELAY_PROBE_EVERY).await;
             continue;
         }
         let mut probes = tokio::task::JoinSet::new();
         for g in groups.iter().cloned() {
+            let key = g[0].to_string();
+            let cur = active_url(&g, &cur_active).unwrap_or_else(|| g[0].clone());
+            let was_up = prev_up.get(&key).copied().flatten().is_some();
             probes.spawn(async move {
-                let rtt = rc_relay::client::ping_rtt(&g, &rc_relay::tls::ca(), RELAY_PROBE_WAIT).await.ok();
-                (g[0].to_string(), rtt.map(|d| d.as_millis().clamp(1, u32::MAX as u128) as u32))
+                let res = rc_relay::client::ping_rtt_url(&g, &rc_relay::tls::ca(), RELAY_PROBE_WAIT).await.ok();
+                let switch = if g.len() > 1
+                    && let Some((winner, _)) = &res
+                    && *winner != cur
+                {
+                    let cur_dead = !was_up
+                        || rc_relay::client::ping_rtt(&[cur.clone()], &rc_relay::tls::ca(), Duration::from_secs(2))
+                            .await
+                            .is_err();
+                    Some((cur, winner.clone(), cur_dead))
+                } else {
+                    None
+                };
+                let ms = res.map(|(_, d)| d.as_millis().clamp(1, u32::MAX as u128) as u32);
+                (key, ms, switch)
             });
         }
         let mut seen = BTreeMap::new();
+        let mut switches = Vec::new();
         while let Some(r) = probes.join_next().await {
-            if let Ok((k, v)) = r {
-                seen.insert(k, v);
+            if let Ok((k, v, sw)) = r {
+                seen.insert(k.clone(), v);
+                if let Some((cur, winner, cur_dead)) = sw {
+                    if cur_dead || pending_switch.get(&k) == Some(&winner) {
+                        pending_switch.remove(&k);
+                        switches.push((k, cur, winner));
+                    } else {
+                        pending_switch.insert(k, winner);
+                    }
+                } else {
+                    pending_switch.remove(&k);
+                }
             }
         }
+        pending_switch.retain(|k, _| seen.contains_key(k));
         let any_up = seen.values().any(Option::is_some);
-        {
+        let relay_swap = {
             let mut st = sh.st.lock().unwrap();
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
             let primary = primary_of(&st.settings).map(|g| g[0].to_string());
@@ -3562,9 +3616,34 @@ async fn fallback_loop(sh: Arc<Shared>) {
                 log!("the primary relay {p} {}", if up { "answers again" } else { "does not answer: connections take the best other relay" });
             }
             st.relay_up = seen;
-            if was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() {
+            let swap = if !switches.is_empty() {
+                let before = relays_of(&st.settings, &st.relay_active);
+                let mut changed = false;
+                for (key, cur, winner) in switches {
+                    let still_in_group = st
+                        .settings
+                        .relays
+                        .iter()
+                        .any(|g| g.first().is_some_and(|f| f.to_string() == key) && g.contains(&winner));
+                    if still_in_group {
+                        log!("relay {key}: switching endpoint address {cur} -> {winner}");
+                        st.relay_active.insert(key, winner);
+                        changed = true;
+                    }
+                }
+                let after = relays_of(&st.settings, &st.relay_active);
+                (changed && before != after).then_some((before, after))
+            } else {
+                None
+            };
+            if was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() || swap.is_some() {
                 sh.changed();
             }
+            swap
+        };
+        if let Some((before, after)) = relay_swap {
+            apply_relays(&sh.ep(), &before, &after).await;
+            wake_all(&sh);
         }
         let on = sh.fallback.load(SeqCst);
         if any_up || (on && !public_ok) {
@@ -3803,7 +3882,7 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
     let relays = {
         let st = sh.st.lock().unwrap();
-        relays_of(&st.settings)
+        relays_of(&st.settings, &st.relay_active)
     };
     // First, so the relay never sees two endpoints with this id. Meet
     // connections end with it; both sides dial again (this one at the
@@ -4827,5 +4906,20 @@ mod handoff_tests {
             nb.goodbye(0).await;
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_url_honors_failover_override_and_ignores_stale_entries() {
+        let v6: RelayUrl = "https://[2001:db8::1]:7843/".parse().unwrap();
+        let v4: RelayUrl = "https://203.0.113.1:7843/".parse().unwrap();
+        let other: RelayUrl = "https://198.51.100.9:7843/".parse().unwrap();
+        let group = vec![v6.clone(), v4.clone()];
+        let mut active = BTreeMap::new();
+        assert_eq!(active_url(&group, &active), Some(v6.clone()));
+        active.insert(v6.to_string(), v4.clone());
+        assert_eq!(active_url(&group, &active), Some(v4.clone()));
+        // Override not in group falls back safely to g[0].
+        active.insert(v6.to_string(), other);
+        assert_eq!(active_url(&group, &active), Some(v6));
     }
 }

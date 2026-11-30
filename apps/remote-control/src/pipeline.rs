@@ -101,6 +101,9 @@ pub struct PipeShared {
     /// so `cursor::watch` can distinguish host-local mouse motion from controller-driven moves.
     pub session_epoch: Instant,
     pub last_inject_ms: AtomicU64,
+    /// On-demand window-watcher mode (`proto::WIN_WATCH_*`), woken immediately on change/stop.
+    pub win_watch_mode: AtomicU8,
+    pub win_watch_wake: (Mutex<u64>, std::sync::Condvar),
 }
 
 impl Default for PipeShared {
@@ -119,6 +122,8 @@ impl Default for PipeShared {
             target_window_changed: AtomicBool::new(false),
             session_epoch: Instant::now(),
             last_inject_ms: AtomicU64::new(0),
+            win_watch_mode: AtomicU8::new(crate::proto::WIN_WATCH_FULL),
+            win_watch_wake: (Mutex::new(0), std::sync::Condvar::new()),
         }
     }
 }
@@ -127,6 +132,18 @@ impl PipeShared {
     pub fn mark_pointer_inject(&self) {
         let ms = self.session_epoch.elapsed().as_millis() as u64;
         self.last_inject_ms.store(ms.max(1), Ordering::Relaxed);
+    }
+
+    pub fn set_win_watch_mode(&self, mode: u8) {
+        self.win_watch_mode.store(mode, Ordering::Relaxed);
+        self.wake_win_watch();
+    }
+
+    pub fn wake_win_watch(&self) {
+        let (lock, cv) = &self.win_watch_wake;
+        let mut seq = lock.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
     }
 
     pub fn ms_since_pointer_inject(&self) -> u64 {

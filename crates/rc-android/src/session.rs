@@ -20,7 +20,7 @@ use rc_proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE,
-        HINT_UAC, Msg, Quality, THROTTLE_AWAY, VdisplayHello, read_msg,
+        HINT_UAC, Msg, Quality, THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL, read_msg,
     },
     reorder::{
         CHECK_EVERY, Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder,
@@ -128,6 +128,7 @@ struct SessionViewState {
     quality: Quality,
     monitor_index: Option<u8>,
     focus_window: Option<(u64, u16, u16)>,
+    watch_windows: u8,
 }
 
 pub struct ActiveSession {
@@ -180,6 +181,7 @@ impl ActiveSession {
             },
             monitor_index: None,
             focus_window: None,
+            watch_windows: WIN_WATCH_FULL,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
@@ -268,6 +270,9 @@ impl ActiveSession {
                     } else {
                         Some((*hwnd, *vw, *vh))
                     };
+                }
+                Msg::WatchWindows { mode } => {
+                    st.watch_windows = *mode;
                 }
                 _ => {}
             }
@@ -539,6 +544,11 @@ impl Peer {
         if let Some((hwnd, vw, vh)) = vs.focus_window {
             let _ = send
                 .write_all(&Msg::FocusWindow { hwnd, vw, vh }.encode())
+                .await;
+        }
+        if vs.watch_windows != WIN_WATCH_FULL {
+            let _ = send
+                .write_all(&Msg::WatchWindows { mode: vs.watch_windows }.encode())
                 .await;
         }
         if self.away.load(Ordering::Relaxed) {
@@ -1620,7 +1630,12 @@ mod tests {
             addrs: Vec::new(),
             own_relays: Vec::new(),
             extra_relays: Vec::new(),
-            view_state: Arc::new(Mutex::new(SessionViewState { quality, monitor_index: None, focus_window: None })),
+            view_state: Arc::new(Mutex::new(SessionViewState {
+                quality,
+                monitor_index: None,
+                focus_window: None,
+                watch_windows: WIN_WATCH_FULL,
+            })),
             lobby,
             vdisplay: VdisplayHook {
                 build_hello: Arc::new(VdisplayHello::default),

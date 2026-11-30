@@ -35,6 +35,14 @@ const F_444: u8 = 4;
 pub const CAN_HEVC: u8 = 1;
 /// HEVC Main 4:4:4, decoded to AYUV and drawn (文字清晰).
 pub const CAN_HEVC444: u8 = 2;
+/// Viewer never consumes host window list/thumbnails (desktop PC viewer);
+/// host skips spawning `watch_windows` entirely.
+pub const CAN_NO_WINDOWS: u8 = 4;
+
+/// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
+pub const WIN_WATCH_OFF: u8 = 0;
+pub const WIN_WATCH_LIST: u8 = 1;
+pub const WIN_WATCH_FULL: u8 = 2;
 
 /// What the viewer wants the picture to be (its 画面 menu). The host picks
 /// the largest picture within every limit set, never larger than its display.
@@ -386,6 +394,9 @@ pub enum Msg {
     /// `>0` = cap pacing to this fps without rebuilding the encoder, e.g. 5 fps
     /// while the viewer window is minimized). Older hosts ignore unknown tags.
     Throttle { fps: u8 },
+    /// Viewer -> host: on-demand window list / thumbnail capture mode (`WIN_WATCH_*`).
+    /// Older hosts ignore unknown tags cleanly.
+    WatchWindows { mode: u8 },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -608,6 +619,7 @@ impl Msg {
             Msg::Throttle { .. } => 19,
             Msg::Audio(_) => 80,
             Msg::VirtualDisplayError { .. } => 81,
+            Msg::WatchWindows { .. } => 82,
         }
     }
 
@@ -795,6 +807,9 @@ impl Msg {
             }
             Msg::Throttle { fps } => {
                 w.u8(*fps);
+            }
+            Msg::WatchWindows { mode } => {
+                w.u8(*mode);
             }
         }
         let len = (w.0.len() - 4) as u32;
@@ -988,6 +1003,7 @@ impl Msg {
                 max_rate_hz: r.u32().unwrap_or(0),
             }),
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
+            82 => Msg::WatchWindows { mode: r.u8()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1114,6 +1130,9 @@ mod tests {
             Msg::InputTick { ms: 0xDEAD_BEEF },
             Msg::Throttle { fps: 5 },
             Msg::Throttle { fps: 0 },
+            Msg::WatchWindows { mode: WIN_WATCH_OFF },
+            Msg::WatchWindows { mode: WIN_WATCH_LIST },
+            Msg::WatchWindows { mode: WIN_WATCH_FULL },
         ];
         for m in all {
             let e = m.encode();

@@ -1276,6 +1276,12 @@ impl Engine {
         }
     }
 
+    pub fn set_watch_windows(&self, mode: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::WatchWindows { mode });
+        }
+    }
+
     pub fn send_text(&self, text: &str) {
         if text.is_empty() {
             return;

@@ -379,7 +379,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
                 0
             }
             Err(_) => 0,
-        };
+        } | crate::proto::CAN_NO_WINDOWS;
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {

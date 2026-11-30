@@ -76,7 +76,12 @@ object RcNative {
     )
     external fun nativeCloseVirtualDisplay(id: String)
     external fun nativeInstallVirtualDisplayDriver()
+    const val WIN_WATCH_OFF = 0
+    const val WIN_WATCH_LIST = 1
+    const val WIN_WATCH_FULL = 2
+
     external fun nativeRequestKeyframe()
+    external fun nativeSetWatchWindows(mode: Int)
     external fun nativeSetQuality(
         fitW: Int,
         fitH: Int,

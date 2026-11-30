@@ -19,6 +19,14 @@ const F_444: u8 = 4;
 
 pub const CAN_HEVC: u8 = 1;
 pub const CAN_HEVC444: u8 = 2;
+/// Viewer never displays host window cards/thumbnails (e.g. desktop PC viewer);
+/// host skips spawning `watch_windows` entirely.
+pub const CAN_NO_WINDOWS: u8 = 4;
+
+/// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
+pub const WIN_WATCH_OFF: u8 = 0;
+pub const WIN_WATCH_LIST: u8 = 1;
+pub const WIN_WATCH_FULL: u8 = 2;
 
 pub const EVENT_NONE: u8 = 0;
 pub const EVENT_REMEMBER: u8 = 1;
@@ -525,6 +533,10 @@ pub enum Msg {
     Throttle {
         fps: u8,
     },
+    /// Viewer -> host: on-demand window list / thumbnail capture mode (`WIN_WATCH_*`).
+    WatchWindows {
+        mode: u8,
+    },
 }
 
 struct W(Vec<u8>);
@@ -711,6 +723,7 @@ impl Msg {
             Msg::VirtualDisplayDriverStatus { .. } => 79,
             Msg::Audio(_) => 80,
             Msg::VirtualDisplayError { .. } => 81,
+            Msg::WatchWindows { .. } => 82,
         }
     }
 
@@ -976,6 +989,9 @@ impl Msg {
             }
             Msg::Throttle { fps } => {
                 w.u8(*fps);
+            }
+            Msg::WatchWindows { mode } => {
+                w.u8(*mode);
             }
         }
         let len = (w.0.len() - 4) as u32;
@@ -1283,6 +1299,7 @@ impl Msg {
             81 => Msg::VirtualDisplayError {
                 message: r.long_str()?,
             },
+            82 => Msg::WatchWindows { mode: r.u8()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1389,6 +1406,8 @@ mod tests {
             Msg::VirtualDisplayDriverInstall,
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error: "install error".into() },
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
+            Msg::WatchWindows { mode: WIN_WATCH_OFF },
+            Msg::WatchWindows { mode: WIN_WATCH_FULL },
             Msg::CursorShape {
                 id: 3,
                 image: CursorImage {

@@ -490,8 +490,11 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun enterFullscreen() {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
-            if (st.activeWindow != null) {
-                ioExecutor.execute { RcNative.nativeFocusWindow(0L, 0, 0) }
+            ioExecutor.execute {
+                if (st.activeWindow != null) {
+                    RcNative.nativeFocusWindow(0L, 0, 0)
+                }
+                RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_OFF)
             }
             _ui.update {
                 it.copy(
@@ -512,6 +515,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 if (needRestore) {
                     RcNative.nativeFocusWindow(0L, 0, 0)
                 }
+                RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_FULL)
             }
             _ui.update {
                 it.copy(
@@ -687,6 +691,9 @@ class RcViewModel : ViewModel(), NativeCallback {
                 currentMonitorIndex = nextMonitor,
                 layer = nextLayer,
             )
+        }
+        if (_ui.value.layer == AppLayer.Fullscreen) {
+            ioExecutor.execute { RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_OFF) }
         }
         syncHostQuality()
     }

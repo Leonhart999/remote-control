@@ -351,9 +351,13 @@ async fn stream(
         let (out, sh) = (wtx.clone(), sh.clone());
         std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(out, sh))?;
     }
-    let win_watch = {
+    let want_windows = (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
+    let win_watch = if want_windows {
         let (out, sh) = (wtx.clone(), sh.clone());
-        std::thread::Builder::new().name("windows".into()).spawn(move || watch_windows(out, sh))?
+        Some(std::thread::Builder::new().name("windows".into()).spawn(move || watch_windows(out, sh))?)
+    } else {
+        sh.win_watch_mode.store(crate::proto::WIN_WATCH_OFF, Ordering::Relaxed);
+        None
     };
     let clip = match ClipSync::start_clip(conn, wtx.clone(), true, service) {
         Ok(c) => Some(c),
@@ -399,9 +403,12 @@ async fn stream(
     .await;
     let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
     sh.stop.store(true, Ordering::Relaxed);
+    sh.wake_win_watch();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = pipe.join();
-        let _ = win_watch.join();
+        if let Some(h) = win_watch {
+            let _ = h.join();
+        }
     }).await;
     conn.close(0u32.into(), b"bye");
     result
@@ -419,6 +426,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     let mut thumb_hashes: HashMap<u64, u64> = HashMap::new();
     let mut waited_for_monitors = 0u32;
     let mut cycle: u32 = 0;
+    let mut prev_mode: u8 = crate::proto::WIN_WATCH_OFF;
 
     fn fnv64(data: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -429,11 +437,29 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         h
     }
 
+    let wait_or_wake = |sh: &PipeShared, dur: Duration| {
+        let (lock, cv) = &sh.win_watch_wake;
+        let guard = lock.lock().unwrap();
+        let seq = *guard;
+        if !sh.stop.load(Ordering::Relaxed) {
+            let _ = cv.wait_timeout_while(guard, dur, |s| *s == seq && !sh.stop.load(Ordering::Relaxed));
+        }
+    };
+
     while !sh.stop.load(Ordering::Relaxed) {
+        let mode = sh.win_watch_mode.load(Ordering::Relaxed);
+        if mode == crate::proto::WIN_WATCH_OFF || sh.viewer_away.load(Ordering::Relaxed) {
+            prev_mode = crate::proto::WIN_WATCH_OFF;
+            wait_or_wake(&sh, Duration::from_millis(500));
+            continue;
+        }
+        let resumed_full = mode >= crate::proto::WIN_WATCH_FULL && prev_mode < crate::proto::WIN_WATCH_FULL;
+        prev_mode = mode;
+
         let mons = crate::monitors::snapshot(&sh.monitors);
         if mons.is_empty() && waited_for_monitors < 10 {
             waited_for_monitors += 1;
-            std::thread::sleep(Duration::from_millis(80));
+            wait_or_wake(&sh, Duration::from_millis(80));
             continue;
         }
         let list = crate::winlist::enumerate(&mons);
@@ -460,14 +486,22 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
             }
         }
 
-        // Capture real live window thumbnails on first sight, list change, or every 2nd cycle (~2.5 s).
-        // Skip while in single-window mode to keep zero extra CPU load.
+        // Capture real live window thumbnails only in WIN_WATCH_FULL mode, on first sight,
+        // list change, immediate resume to Hub, or every 2nd cycle (~2.5 s).
+        // Skip while in single-window mode or when viewer paused window watching (e.g. Fullscreen).
         let in_focused_stream = sh.target_window.load(Ordering::Relaxed) != 0;
-        if !in_focused_stream && (list_changed || cycle % 2 == 0) {
+        if mode >= crate::proto::WIN_WATCH_FULL
+            && !in_focused_stream
+            && (resumed_full || list_changed || cycle % 2 == 0)
+        {
             let live_hwnds: HashSet<u64> = list.iter().map(|w| w.hwnd).collect();
             thumb_hashes.retain(|h, _| live_hwnds.contains(h));
             for win in list.iter().take(24) {
-                if sh.stop.load(Ordering::Relaxed) || sh.target_window.load(Ordering::Relaxed) != 0 {
+                if sh.stop.load(Ordering::Relaxed)
+                    || sh.target_window.load(Ordering::Relaxed) != 0
+                    || sh.win_watch_mode.load(Ordering::Relaxed) < crate::proto::WIN_WATCH_FULL
+                    || sh.viewer_away.load(Ordering::Relaxed)
+                {
                     break;
                 }
                 if win.minimized {
@@ -486,12 +520,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         }
 
         cycle = cycle.wrapping_add(1);
-        for _ in 0..12 {
-            if sh.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        wait_or_wake(&sh, Duration::from_millis(1200));
     }
 }
 
@@ -962,6 +991,7 @@ async fn control_loop(
             }
             Msg::Throttle { fps } => {
                 if sh.viewer_away.swap(false, Ordering::Relaxed) {
+                    sh.wake_win_watch();
                     log!("viewer is back: picture goes on");
                 }
                 let prev = sh.throttle_fps.swap(fps, Ordering::Relaxed);
@@ -972,6 +1002,9 @@ async fn control_loop(
                         log!("viewer restored: resuming full frame rate");
                     }
                 }
+            }
+            Msg::WatchWindows { mode } => {
+                sh.set_win_watch_mode(mode);
             }
             Msg::RequestKeyframe => sh.want_key.store(true, Ordering::Relaxed),
             Msg::Quality(q) => {
