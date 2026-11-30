@@ -31,6 +31,7 @@ struct SessionView: View {
                 RemoteScreen(
                     model: model,
                     controller: screen,
+                    active: model.layer == .fullscreen,
                     topCoveredInset: keyBarOpen ? max(0, topControlsBottom - geo.frame(in: .global).minY) : 0,
                     keyboardFrame: keyBarOpen ? keyboardFrame : nil,
                     onToggleKeyboard: { toggleKeyBar() },

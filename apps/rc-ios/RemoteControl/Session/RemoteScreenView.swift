@@ -58,10 +58,12 @@ final class RemoteScreenView: UIView {
     var topCoveredInset: CGFloat = 0 { didSet { if topCoveredInset != oldValue { setNeedsLayout() } } }
     /// Keyboard frame in the screen's coordinate space.
     var keyboardFrame: CGRect? { didSet { if keyboardFrame != oldValue { setNeedsLayout() } } }
+    var isActive = false
     weak var controller: ScreenController?
 
     private let bridge = RcBridge.shared
-    private let videoLayer: CALayer
+    private let video: VideoPipeline
+    private weak var model: AppModel?
     private let cursorLayer = CALayer()
 
     // Local view of the picture.
@@ -122,12 +124,12 @@ final class RemoteScreenView: UIView {
     private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
     private let selectionHaptic = UISelectionFeedbackGenerator()
 
-    init(videoLayer: CALayer) {
-        self.videoLayer = videoLayer
+    init(video: VideoPipeline, model: AppModel) {
+        self.video = video
+        self.model = model
         super.init(frame: .zero)
         backgroundColor = .black
         isMultipleTouchEnabled = true
-        layer.addSublayer(videoLayer)
 
         cursorLayer.magnificationFilter = .linear
         cursorLayer.isHidden = true
@@ -203,14 +205,16 @@ final class RemoteScreenView: UIView {
         drawPan = CGPoint(x: pan.x, y: pan.y + lift)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // The hub preview shares the video layer; take it back when this view shows.
-        if videoLayer.superlayer !== layer {
-            layer.insertSublayer(videoLayer, at: 0)
+        if isActive, model?.layer == .fullscreen, video.isHost(self) {
+            // The hub preview shares the video layer; take it back only while fullscreen is active.
+            if video.displayLayer.superlayer !== layer {
+                layer.insertSublayer(video.displayLayer, at: 0)
+            }
+            if let f = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan) {
+                video.displayLayer.frame = f
+            }
+            video.displayLayer.cornerRadius = 0
         }
-        if let f = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan) {
-            videoLayer.frame = f
-        }
-        videoLayer.cornerRadius = 0
         CATransaction.commit()
         updateCursor()
         let z = zoom > 1.02
@@ -835,7 +839,13 @@ final class RemoteScreenView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            _ = becomeFirstResponder()
+            if isActive && model?.layer == .fullscreen {
+                video.claimHost(self)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window != nil, self.isActive, self.model?.layer == .fullscreen else { return }
+                    _ = self.becomeFirstResponder()
+                }
+            }
             setNeedsLayout()
         } else {
             cancelInput()
@@ -996,6 +1006,7 @@ extension RemoteScreenView: UIPencilInteractionDelegate {
 struct RemoteScreen: UIViewRepresentable {
     @ObservedObject var model: AppModel
     let controller: ScreenController
+    let active: Bool
     let topCoveredInset: CGFloat
     let keyboardFrame: CGRect?
     let onToggleKeyboard: () -> Void
@@ -1004,13 +1015,21 @@ struct RemoteScreen: UIViewRepresentable {
     let latchedModifier: (Int) -> Bool
 
     func makeUIView(context: Context) -> RemoteScreenView {
-        let v = RemoteScreenView(videoLayer: RcBridge.shared.video.displayLayer)
+        let v = RemoteScreenView(video: RcBridge.shared.video, model: model)
         v.controller = controller
+        v.isActive = active
         controller.view = v
+        if active && model.layer == .fullscreen {
+            RcBridge.shared.video.claimHost(v)
+        }
         return v
     }
 
     func updateUIView(_ v: RemoteScreenView, context: Context) {
+        v.isActive = active
+        if active && model.layer == .fullscreen {
+            RcBridge.shared.video.claimHost(v)
+        }
         v.toggleKeyboardHandler = onToggleKeyboard
         v.releaseModifiersHandler = onReleaseModifiers
         v.onScreenInteraction = onScreenInteraction
@@ -1031,5 +1050,11 @@ struct RemoteScreen: UIViewRepresentable {
         if v.cursorGlyph?.image !== model.cursor?.image {
             v.cursorGlyph = model.cursor
         }
+    }
+
+    static func dismantleUIView(_ v: RemoteScreenView, coordinator: ()) {
+        v.isActive = false
+        v.cancelInput()
+        RcBridge.shared.video.releaseHost(v)
     }
 }

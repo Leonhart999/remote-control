@@ -15,38 +15,97 @@ final class VideoPipeline {
     /// Main queue: the picture size in pixels changed.
     var onSizeChange: (CGSize) -> Void = { _ in }
 
+    /// The UIKit view currently owning `displayLayer` (main queue only). Only this view may
+    /// attach or position the layer, preventing fading-out views from stealing it during transitions.
+    private(set) weak var currentHost: UIView?
+
     private let queue = DispatchQueue(label: "rc.video", qos: .userInteractive)
+    // Decoder state (used only on `queue`).
     private var format: CMVideoFormatDescription?
     private var formatHevc = false
     private var formatSets: [Data] = []
-    private var waitingForKey = true
-    private var firstFrameReported = false
-    private var lastSize = CGSize.zero
+    private var decodeWaitingForKey = true
+    private var decodeGeneration: UInt64 = 0
     private var lastKeyRequest = Date.distantPast
+    // Layer state (used only on the main queue, along with `displayLayer` itself).
+    private var mainGeneration: UInt64 = 0
+    private var mainWaitingForKey = true
+    private var mainFirstFrameReported = false
+    private var mainLastSize = CGSize.zero
 
     init() {
         displayLayer.videoGravity = .resize
         displayLayer.backgroundColor = UIColor.black.cgColor
     }
 
+    /// Hands `displayLayer` ownership to `host` on the main queue.
+    func claimHost(_ host: UIView) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard currentHost !== host else { return }
+        currentHost = host
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if displayLayer.superlayer !== host.layer {
+            host.layer.insertSublayer(displayLayer, at: 0)
+        }
+        CATransaction.commit()
+        host.setNeedsLayout()
+    }
+
+    /// Releases `displayLayer` only if `host` is still the active owner.
+    func releaseHost(_ host: UIView) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard currentHost === host else { return }
+        currentHost = nil
+        if displayLayer.superlayer === host.layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            displayLayer.removeFromSuperlayer()
+            CATransaction.commit()
+        }
+    }
+
+    func isHost(_ host: UIView) -> Bool {
+        currentHost === host
+    }
+
+    private func onMain(_ body: @escaping () -> Void) {
+        if Thread.isMainThread {
+            body()
+        } else {
+            DispatchQueue.main.async(execute: body)
+        }
+    }
+
     /// New session: forget the old stream's format and wait for a keyframe.
     func reset() {
-        queue.async {
-            self.format = nil
-            self.formatSets = []
-            self.waitingForKey = true
-            self.firstFrameReported = false
-            self.lastSize = .zero
-            DispatchQueue.main.async { self.displayLayer.flushAndRemoveImage() }
+        onMain {
+            self.mainGeneration &+= 1
+            let gen = self.mainGeneration
+            self.mainWaitingForKey = true
+            self.mainFirstFrameReported = false
+            self.mainLastSize = .zero
+            self.displayLayer.flushAndRemoveImage()
+            self.queue.async {
+                self.decodeGeneration = gen
+                self.format = nil
+                self.formatSets = []
+                self.decodeWaitingForKey = true
+            }
         }
     }
 
     /// The layer stops decoding while the app is in the background; resume with a keyframe.
     func recover() {
-        queue.async {
+        onMain {
+            let gen = self.mainGeneration
+            self.mainWaitingForKey = true
             self.displayLayer.flush()
-            self.waitingForKey = true
-            self.askKeyframe(force: true)
+            self.queue.async {
+                guard self.decodeGeneration == gen else { return }
+                self.decodeWaitingForKey = true
+                self.askKeyframe(force: true)
+            }
         }
     }
 
@@ -55,12 +114,7 @@ final class VideoPipeline {
     }
 
     private func decode(hevc: Bool, key: Bool, width: Int, height: Int, data: Data) {
-        if displayLayer.status == .failed {
-            displayLayer.flush()
-            waitingForKey = true
-            askKeyframe(force: false)
-        }
-        if waitingForKey && !key {
+        if decodeWaitingForKey && !key {
             askKeyframe(force: false)
             return
         }
@@ -80,20 +134,54 @@ final class VideoPipeline {
             return
         }
         guard let sample = Self.makeSample(split.sample, format: format, key: key) else { return }
-        displayLayer.enqueue(sample)
-        waitingForKey = false
+        decodeWaitingForKey = false
 
         let dims = CMVideoFormatDescriptionGetDimensions(format)
         let size = width > 0 && height > 0
             ? CGSize(width: width, height: height)
             : CGSize(width: Int(dims.width), height: Int(dims.height))
-        if size != lastSize {
-            lastSize = size
-            DispatchQueue.main.async { self.onSizeChange(size) }
+        let gen = decodeGeneration
+        DispatchQueue.main.async { [weak self] in
+            self?.enqueueOnMain(sample: sample, key: key, size: size, generation: gen)
         }
-        if !firstFrameReported {
-            firstFrameReported = true
-            DispatchQueue.main.async { self.onFirstFrame() }
+    }
+
+    /// Enqueues onto `displayLayer` strictly on the main queue so layer rendering never races
+    /// with UIKit / CoreAnimation layer tree moves between hub and fullscreen.
+    private func enqueueOnMain(sample: CMSampleBuffer, key: Bool, size: CGSize, generation: UInt64) {
+        guard generation == mainGeneration else { return }
+        if displayLayer.status == .failed {
+            displayLayer.flush()
+            mainWaitingForKey = true
+        }
+        if mainWaitingForKey && !key {
+            queue.async { [weak self] in
+                guard let self, self.decodeGeneration == generation else { return }
+                self.decodeWaitingForKey = true
+                self.askKeyframe(force: false)
+            }
+            return
+        }
+        displayLayer.enqueue(sample)
+        if displayLayer.status == .failed {
+            displayLayer.flush()
+            mainWaitingForKey = true
+            queue.async { [weak self] in
+                guard let self, self.decodeGeneration == generation else { return }
+                self.decodeWaitingForKey = true
+                self.askKeyframe(force: false)
+            }
+            return
+        }
+        mainWaitingForKey = false
+
+        if size != mainLastSize {
+            mainLastSize = size
+            onSizeChange(size)
+        }
+        if !mainFirstFrameReported {
+            mainFirstFrameReported = true
+            onFirstFrame()
         }
     }
 

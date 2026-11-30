@@ -291,7 +291,7 @@ struct HubDesktopTile: View {
     var body: some View {
         // The overlay has its own buttons (取消, 重新连接), so the picture is not a Button itself.
         ZStack {
-            HubPreview(streamSize: model.streamSize)
+            HubPreview(model: model, streamSize: model.streamSize, active: model.layer == .hub)
                 .accessibilityHidden(true)
             // Taps land on a SwiftUI layer above the UIKit preview.
             Color.clear

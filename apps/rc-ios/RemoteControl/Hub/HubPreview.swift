@@ -1,14 +1,17 @@
 import SwiftUI
 import UIKit
 
-/// The hub's live desktop preview. It borrows the session's video layer (the fullscreen view
-/// takes it back when it shows), fitted into the frame with the picture's aspect.
+/// The hub's live desktop preview. It borrows the session's video layer only while the hub is
+/// active (fullscreen takes ownership when it shows), fitted into the frame with the picture's aspect.
 final class HubPreviewView: UIView {
     var streamSize = CGSize(width: 1920, height: 1080) { didSet { if streamSize != oldValue { setNeedsLayout() } } }
-    private let videoLayer: CALayer
+    var isActive = false
+    private let video: VideoPipeline
+    private weak var model: AppModel?
 
-    init(videoLayer: CALayer) {
-        self.videoLayer = videoLayer
+    init(video: VideoPipeline, model: AppModel) {
+        self.video = video
+        self.model = model
         super.init(frame: .zero)
         backgroundColor = UIColor(red: 0.067, green: 0.071, blue: 0.082, alpha: 1)
         layer.masksToBounds = true
@@ -20,32 +23,53 @@ final class HubPreviewView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil { setNeedsLayout() }
+        if window != nil && isActive && model?.layer == .hub {
+            video.claimHost(self)
+            setNeedsLayout()
+        }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        guard isActive, model?.layer == .hub, video.isHost(self) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if videoLayer.superlayer !== layer {
-            layer.insertSublayer(videoLayer, at: 0)
+        if video.displayLayer.superlayer !== layer {
+            layer.insertSublayer(video.displayLayer, at: 0)
         }
         if let f = ViewMapping.videoFrame(container: bounds.size, stream: streamSize, scale: 1, pan: .zero) {
-            videoLayer.frame = f
+            video.displayLayer.frame = f
         }
         CATransaction.commit()
     }
 }
 
 struct HubPreview: UIViewRepresentable {
+    let model: AppModel
     let streamSize: CGSize
+    let active: Bool
 
     func makeUIView(context: Context) -> HubPreviewView {
-        HubPreviewView(videoLayer: RcBridge.shared.video.displayLayer)
+        let v = HubPreviewView(video: RcBridge.shared.video, model: model)
+        v.isActive = active
+        v.streamSize = streamSize
+        if active && model.layer == .hub {
+            RcBridge.shared.video.claimHost(v)
+        }
+        return v
     }
 
     func updateUIView(_ v: HubPreviewView, context: Context) {
+        v.isActive = active
         v.streamSize = streamSize
+        if active && model.layer == .hub {
+            RcBridge.shared.video.claimHost(v)
+        }
+    }
+
+    static func dismantleUIView(_ v: HubPreviewView, coordinator: ()) {
+        v.isActive = false
+        RcBridge.shared.video.releaseHost(v)
     }
 }
 
