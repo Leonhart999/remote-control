@@ -806,6 +806,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
+        decoder.onStreamInfo()
         _ui.update { st ->
             // Once video is live, let VideoDecoder.onOutputSizeChanged drive rendered width/height
             // atomically when the new monitor's decoded frame hits SurfaceTexture (prevents

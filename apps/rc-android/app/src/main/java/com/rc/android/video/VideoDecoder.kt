@@ -9,8 +9,10 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -80,7 +82,7 @@ class VideoDecoder(
     private val onOutputSizeChanged: (Int, Int) -> Unit = { _, _ -> },
     private val onDecodeError: (String) -> Unit = {},
 ) {
-    private val executor = Executors.newSingleThreadExecutor { r ->
+    private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-video-decoder").apply { priority = Thread.MAX_PRIORITY }
     }
     private val queuedFrames = AtomicInteger(0)
@@ -120,11 +122,61 @@ class VideoDecoder(
     private var lastDropRekeyMs: Long = 0L
     private var minDecoderTier: Int = 0 // 0=full HW, 1=bare HW, 2=fallback/SW
     private var activeDecoderTier: Int = 0
-    private var configuredAtMs: Long = 0L
-    private var submittedSinceConfig: Int = 0
+    @Volatile private var inputStartedMs: Long = 0L
+    private val inputsWithoutOutput = AtomicInteger(0)
+
+    // Recovery timer lives strictly on `executor`; `recoveryPtsUs` and `recoveryGen`
+    // let `rc-video-out` cancel the exact matching generation once the recovery IDR renders.
+    private var retry: ScheduledFuture<*>? = null
+    private val recoveryPtsUs = AtomicLong(Long.MAX_VALUE)
+    private val recoveryGen = AtomicLong(0L)
+    private var clearedRecoveryGen: Long = 0L
 
     init {
         outputThread.start()
+    }
+
+    private fun waitForKeyframe() {
+        val wasAwaitingOutput = recoveryPtsUs.getAndSet(Long.MAX_VALUE) != Long.MAX_VALUE
+        waitingForKeyframe = true
+        if (wasAwaitingOutput || retry == null) {
+            recoveryGen.incrementAndGet()
+        }
+        if (retry != null || activeSurface?.isValid != true || executor.isShutdown) return
+        onRequestKeyframe()
+        retry = executor.scheduleWithFixedDelay({
+            if (activeSurface?.isValid != true) {
+                stopRecovery()
+            } else if (retry != null) {
+                onRequestKeyframe()
+            }
+        }, RECOVERY_RETRY_MS, RECOVERY_RETRY_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopRecovery() {
+        retry?.cancel(false)
+        retry = null
+        recoveryPtsUs.set(Long.MAX_VALUE)
+    }
+
+    fun onStreamInfo() {
+        runCatching {
+            executor.execute { if (waitingForKeyframe) waitForKeyframe() }
+        }
+    }
+
+    private fun prepareFrameQueuedLocked(key: Boolean, framePtsUs: Long) {
+        if (key && waitingForKeyframe && retry != null) {
+            recoveryPtsUs.set(framePtsUs)
+        }
+        waitingForKeyframe = false
+    }
+
+    private fun finishFrameQueuedLocked() {
+        if (inputsWithoutOutput.getAndIncrement() == 0) {
+            inputStartedMs = SystemClock.uptimeMillis()
+        }
+        notifyFrameQueuedLocked()
     }
 
     /**
@@ -136,7 +188,7 @@ class VideoDecoder(
         executor.execute {
             expectedWide = targetWide
             expectedWideDeadlineMs = SystemClock.uptimeMillis() + 750L
-            waitingForKeyframe = true
+            waitForKeyframe()
         }
     }
 
@@ -157,15 +209,14 @@ class VideoDecoder(
                     pauseOutputLocked()
                     c.setOutputSurface(surface)
                     resumeOutputLocked(c)
-                    onRequestKeyframe()
+                    waitForKeyframe()
                     return@execute
                 } catch (e: Throwable) {
                     Log.w(TAG, "setOutputSurface failed, will recreate decoder: ${e.message}")
                     releaseCodecLocked()
                 }
             }
-            waitingForKeyframe = true
-            onRequestKeyframe()
+            waitForKeyframe()
         }
     }
 
@@ -173,6 +224,7 @@ class VideoDecoder(
         executor.execute {
             if (activeSurface === surface) {
                 activeSurface = null
+                stopRecovery()
                 // Release codec so it never renders to a destroyed Surface on OEM ROMs.
                 releaseCodecLocked()
             }
@@ -181,6 +233,7 @@ class VideoDecoder(
 
     fun resetSession() {
         executor.execute {
+            stopRecovery()
             releaseCodecLocked()
             DecodedFrameSizeLedger.clear()
             firstFrameReported = false
@@ -195,8 +248,8 @@ class VideoDecoder(
             minInputSizeBytes = 1_572_864
             minDecoderTier = 0
             activeDecoderTier = 0
-            configuredAtMs = 0L
-            submittedSinceConfig = 0
+            inputStartedMs = 0L
+            inputsWithoutOutput.set(0)
         }
     }
 
@@ -206,12 +259,7 @@ class VideoDecoder(
             if (now - lastDropRekeyMs >= 300L) {
                 lastDropRekeyMs = now
                 runCatching {
-                    executor.execute {
-                        if (!waitingForKeyframe) {
-                            waitingForKeyframe = true
-                            onRequestKeyframe()
-                        }
-                    }
+                    executor.execute { waitForKeyframe() }
                 }
             }
             return
@@ -270,13 +318,11 @@ class VideoDecoder(
 
         if (needReconfig) {
             if (!key) {
-                if (!waitingForKeyframe) {
-                    waitingForKeyframe = true
-                    onRequestKeyframe()
-                }
+                waitForKeyframe()
                 return
             }
             if (!createCodecLocked(codecType, width, height, surface)) {
+                waitForKeyframe()
                 return
             }
         } else if (sizeChanged && key) {
@@ -290,6 +336,7 @@ class VideoDecoder(
                     if (flushed) {
                         resumeOutputLocked(cur)
                     } else if (!createCodecLocked(codecType, width, height, surface)) {
+                        waitForKeyframe()
                         return
                     }
                 }
@@ -297,14 +344,12 @@ class VideoDecoder(
             configuredWidth = width
             configuredHeight = height
         } else if (sizeChanged && !key) {
-            if (!waitingForKeyframe) {
-                waitingForKeyframe = true
-                onRequestKeyframe()
-            }
+            waitForKeyframe()
             return
         }
 
         if (waitingForKeyframe && !key) {
+            waitForKeyframe()
             return
         }
 
@@ -313,15 +358,11 @@ class VideoDecoder(
             val inIdx = c.dequeueInputBuffer(8_000L)
             if (inIdx < 0) {
                 // Input buffers saturated: dropping a P-frame breaks reference chain,
-                // so ask the host for a fresh keyframe immediately instead of corrupting
-                // up to a 60 s GOP.
-                if (!waitingForKeyframe) {
-                    waitingForKeyframe = true
-                    onRequestKeyframe()
-                }
+                // so enter periodic keyframe recovery instead of corrupting up to a 60 s GOP.
+                waitForKeyframe()
                 return
             }
-            val inBuf = c.getInputBuffer(inIdx) ?: return
+            val inBuf = checkNotNull(c.getInputBuffer(inIdx))
             inBuf.clear()
             if (inBuf.capacity() < data.size) {
                 Log.w(TAG, "Input buffer (${inBuf.capacity()}) smaller than frame (${data.size}); recreating decoder")
@@ -337,46 +378,41 @@ class VideoDecoder(
                             inBuf2.put(data)
                             ptsUs += 16_666L
                             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
+                            prepareFrameQueuedLocked(true, ptsUs)
                             c2.queueInputBuffer(inIdx2, 0, data.size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
-                            waitingForKeyframe = false
-                            notifyFrameQueuedLocked()
+                            finishFrameQueuedLocked()
                             return
                         }
                         c2.queueInputBuffer(inIdx2, 0, 0, 0L, 0)
                     }
                 }
-                waitingForKeyframe = true
-                onRequestKeyframe()
+                waitForKeyframe()
                 return
             }
             inBuf.put(data)
             ptsUs += 16_666L
             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
             val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            prepareFrameQueuedLocked(key, ptsUs)
             c.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
-            waitingForKeyframe = false
-            submittedSinceConfig += 1
-            notifyFrameQueuedLocked()
+            finishFrameQueuedLocked()
 
-            // First-frame stall watchdog: if an OEM hardware decoder accepts configure() and
-            // input frames but never emits a single output frame after 1.5s & >=15 frames,
-            // automatically step down to the next compatibility tier (bare HW -> software).
-            if (!firstFrameReported &&
-                activeDecoderTier < 2 &&
-                submittedSinceConfig >= 15 &&
-                SystemClock.uptimeMillis() - configuredAtMs >= 1_500L
+            // Count only inputs since the last output so a decoder that stalls after
+            // a resolution change gets the same fallback as one that stalls at startup.
+            val stalledInputs = inputsWithoutOutput.get()
+            if (activeDecoderTier < 2 &&
+                stalledInputs >= 15 &&
+                SystemClock.uptimeMillis() - inputStartedMs >= 1_500L
             ) {
                 minDecoderTier = activeDecoderTier + 1
-                Log.w(TAG, "No output after $submittedSinceConfig frames on tier $activeDecoderTier; escalating to tier $minDecoderTier")
+                Log.w(TAG, "No output after $stalledInputs frames on tier $activeDecoderTier; escalating to tier $minDecoderTier")
                 releaseCodecLocked()
-                waitingForKeyframe = true
-                onRequestKeyframe()
+                waitForKeyframe()
             }
         } catch (e: Throwable) {
             Log.w(TAG, "Decode error, resetting codec: ${e.message}")
             releaseCodecLocked()
-            waitingForKeyframe = true
-            onRequestKeyframe()
+            waitForKeyframe()
         }
     }
 
@@ -537,8 +573,8 @@ class VideoDecoder(
             maxConfiguredWidth = maxW
             maxConfiguredHeight = maxH
             activeDecoderTier = tier
-            configuredAtMs = SystemClock.uptimeMillis()
-            submittedSinceConfig = 0
+            inputStartedMs = SystemClock.uptimeMillis()
+            inputsWithoutOutput.set(0)
             waitingForKeyframe = true
             resumeOutputLocked(mc)
             true
@@ -616,8 +652,7 @@ class VideoDecoder(
                     executor.execute {
                         if (codec === c) {
                             releaseCodecLocked()
-                            waitingForKeyframe = true
-                            onRequestKeyframe()
+                            waitForKeyframe()
                         }
                     }
                 }
@@ -682,6 +717,22 @@ class VideoDecoder(
                         DecodedFrameSizeLedger.record(ptsNs, frameW, frameH)
                     }
                     c.releaseOutputBuffer(outIdx, true)
+                    inputsWithoutOutput.set(0)
+                    val gen = recoveryGen.get()
+                    val targetPts = recoveryPtsUs.get()
+                    if (gen != clearedRecoveryGen &&
+                        targetPts != Long.MAX_VALUE &&
+                        outBufferInfo.presentationTimeUs >= targetPts
+                    ) {
+                        clearedRecoveryGen = gen
+                        runCatching {
+                            executor.execute {
+                                if (recoveryGen.get() == gen) {
+                                    stopRecovery()
+                                }
+                            }
+                        }
+                    }
 
                     if (frameW > 0 && frameH > 0 &&
                         (frameW != lastReportedWidth || frameH != lastReportedHeight)
@@ -753,6 +804,7 @@ class VideoDecoder(
     fun destroy() {
         executor.execute {
             activeSurface = null
+            stopRecovery()
             releaseCodecLocked()
             outputLock.withLock {
                 outputDestroyed = true
@@ -767,5 +819,6 @@ class VideoDecoder(
         private const val MAX_QUEUED_FRAMES = 4
         private const val OUTPUT_POLL_TIMEOUT_US = 8_000L
         private const val OUTPUT_IDLE_TIMEOUT_MS = 250L
+        private const val RECOVERY_RETRY_MS = 1_500L
     }
 }
