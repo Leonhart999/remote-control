@@ -107,9 +107,26 @@ struct MfEncoder {
     inputs: std::collections::VecDeque<(bool, bool)>,
 }
 
+/// Synchronous CPU software H.264 Media Foundation encoder (Windows built-in
+/// `H264 Encoder MFT`), used only as a last-resort fallback when no hardware
+/// encoder works on any GPU adapter.
+struct SwMfEncoder {
+    mft: IMFTransform,
+    codec: Option<ICodecAPI>,
+    seq_header: Vec<u8>,
+    provides_samples: bool,
+    out_buf_size: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    index: i64,
+    key_next: bool,
+}
+
 enum Backend {
     Mf(MfEncoder),
     Qsv(Box<crate::qsv::QsvEncoder>),
+    SwMf(SwMfEncoder),
 }
 
 pub struct Encoder {
@@ -136,12 +153,24 @@ fn find_encoders(luid: LUID, codec: Codec) -> Result<Vec<IMFActivate>> {
     )
 }
 
+/// Synchronous software H.264 encoders (Windows built-in Microsoft H264 Encoder MFT).
+fn find_software_h264_encoders() -> Result<Vec<IMFActivate>> {
+    mf::find_mfts(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        MFVideoFormat_NV12,
+        MFVideoFormat_H264,
+        None,
+    )
+}
+
 /// The name of the hardware encoder for `codec` on that adapter, if it has one.
 pub fn encoder_name(luid: LUID, codec: Codec) -> Option<String> {
-    let mf_name = find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)?;
     if crate::qsv::is_available(luid) {
         return Some(format!("Intel QSV {} (oneVPL)", codec.name()));
     }
+    let _ = mf::init_thread();
+    let mf_name = find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)?;
     Some(mf_name)
 }
 
@@ -393,6 +422,79 @@ impl Encoder {
         }
     }
 
+    /// Software H.264 encoder using Windows' built-in synchronous Media Foundation
+    /// H.264 MFT (no D3D11 device required; takes tightly-packed NV12 CPU bytes).
+    pub fn new_software(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Encoder> {
+        mf::init_thread()?;
+        let list = find_software_h264_encoders()?;
+        let act = list.first().context("no software H.264 encoder available")?;
+        let name = format!("{} (software)", mf::friendly_name(act));
+        unsafe {
+            let mft: IMFTransform = act.ActivateObject().context("ActivateObject (software H.264)")?;
+            let codec: Option<ICodecAPI> = mft.cast().ok();
+            if let Some(c) = codec.as_ref() {
+                let _ = mf::set_u32(c, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
+                let _ = mf::set_bool(c, &CODECAPI_AVLowLatencyMode, true);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncMPVGOPSize, fps.max(1) * 60);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
+            }
+
+            let out = MFCreateMediaType()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            out.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps.max(1), 1))?;
+            out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            mft.SetOutputType(0, &out, 0).context("SetOutputType (software H.264)")?;
+
+            let input = (0..)
+                .map_while(|i| mft.GetInputAvailableType(0, i).ok())
+                .find(|t| mf::subtype(t) == Some(MFVideoFormat_NV12))
+                .context("software H.264 encoder does not accept NV12")?;
+            input.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            input.SetUINT64(&MF_MT_FRAME_RATE, pack(fps.max(1), 1))?;
+            input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            let _ = input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+            mft.SetInputType(0, &input, 0).context("SetInputType (software H.264)")?;
+
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+
+            let info = mft.GetOutputStreamInfo(0).context("GetOutputStreamInfo (software H.264)")?;
+            let provides_samples = (info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                != 0;
+            let out_buf_size = info.cbSize.max(512 * 1024);
+            let seq_header = sequence_header(&mft);
+
+            Ok(Encoder {
+                backend: Backend::SwMf(SwMfEncoder {
+                    mft,
+                    codec,
+                    seq_header,
+                    provides_samples,
+                    out_buf_size,
+                    width,
+                    height,
+                    fps: fps.max(1),
+                    index: 0,
+                    key_next: true,
+                }),
+                name,
+                format: Codec::H264,
+                yuv444: false,
+                bitrate,
+                rekeys_on_rate_change: false,
+            })
+        }
+    }
+
     /// Takes effect from the next frame (if the encoder honours it; see P1-2).
     pub fn set_bitrate(&mut self, bps: u32) {
         match &mut self.backend {
@@ -406,6 +508,13 @@ impl Encoder {
                     m.rate_changed = true;
                 }
             }
+            Backend::SwMf(s) => {
+                if let Some(c) = s.codec.as_ref()
+                    && mf::set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, bps).is_ok()
+                {
+                    self.bitrate = bps;
+                }
+            }
         }
     }
 
@@ -413,6 +522,7 @@ impl Encoder {
         match &mut self.backend {
             Backend::Qsv(q) => q.request_key(),
             Backend::Mf(m) => m.key_next = true,
+            Backend::SwMf(s) => s.key_next = true,
         }
     }
 
@@ -420,6 +530,7 @@ impl Encoder {
     pub fn codec_api(&self) -> Option<&ICodecAPI> {
         match &self.backend {
             Backend::Mf(m) => Some(&m.codec),
+            Backend::SwMf(s) => s.codec.as_ref(),
             Backend::Qsv(_) => None,
         }
     }
@@ -429,7 +540,7 @@ impl Encoder {
     pub fn max_bitrate(&self) -> Option<u32> {
         match &self.backend {
             Backend::Qsv(q) => q.max_bitrate(),
-            Backend::Mf(_) => None,
+            Backend::Mf(_) | Backend::SwMf(_) => None,
         }
     }
 
@@ -437,7 +548,7 @@ impl Encoder {
     pub fn preferred_input_size(&self) -> Option<(u32, u32)> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.aligned_size()),
-            Backend::Mf(_) => None,
+            Backend::Mf(_) | Backend::SwMf(_) => None,
         }
     }
 
@@ -448,6 +559,16 @@ impl Encoder {
         match &mut self.backend {
             Backend::Qsv(q) => q.encode(nv12, timeout, qp, &mut self.rekeys_on_rate_change),
             Backend::Mf(m) => m.encode(nv12, timeout, qp, &mut self.rekeys_on_rate_change),
+            Backend::SwMf(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
+        }
+    }
+
+    /// Encodes one tightly-packed NV12 CPU frame (`width * height * 3 / 2` bytes)
+    /// using the synchronous software H.264 encoder backend.
+    pub fn encode_nv12(&mut self, nv12_packed: &[u8]) -> Result<Option<Encoded>> {
+        match &mut self.backend {
+            Backend::SwMf(s) => s.encode(nv12_packed),
+            _ => bail!("encode_nv12 is only supported on the software H.264 backend"),
         }
     }
 }
@@ -607,6 +728,105 @@ impl MfEncoder {
     }
 }
 
+impl SwMfEncoder {
+    fn encode(&mut self, nv12_packed: &[u8]) -> Result<Option<Encoded>> {
+        let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
+        if nv12_packed.len() < expected {
+            bail!("NV12 buffer too small: got {}, need {expected}", nv12_packed.len());
+        }
+        if std::mem::take(&mut self.key_next)
+            && let Some(c) = self.codec.as_ref()
+        {
+            let _ = mf::set_u32(c, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+        }
+        let dur = 10_000_000 / self.fps as i64;
+        let sample = mf::sample_from_bytes(&nv12_packed[..expected], self.index * dur)?;
+        unsafe {
+            sample.SetSampleDuration(dur)?;
+        }
+        self.index += 1;
+
+        match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
+            Ok(()) => {}
+            Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                let first = self.pull()?;
+                unsafe { self.mft.ProcessInput(0, &sample, 0) }.context("ProcessInput (software H.264)")?;
+                if first.is_some() {
+                    return Ok(first);
+                }
+            }
+            Err(e) => return Err(e).context("ProcessInput (software H.264)"),
+        }
+        self.pull()
+    }
+
+    fn pull(&mut self) -> Result<Option<Encoded>> {
+        loop {
+            unsafe {
+                let alloc_sample = if self.provides_samples {
+                    None
+                } else {
+                    let s = MFCreateSample()?;
+                    let b = MFCreateMemoryBuffer(self.out_buf_size)?;
+                    s.AddBuffer(&b)?;
+                    Some(s)
+                };
+                let mut buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(alloc_sample),
+                    ..Default::default()
+                }];
+                let mut status = 0u32;
+                let r = self.mft.ProcessOutput(0, &mut buf, &mut status);
+                let sample = std::mem::ManuallyDrop::take(&mut buf[0].pSample);
+                drop(std::mem::ManuallyDrop::take(&mut buf[0].pEvents));
+                match r {
+                    Ok(()) => {
+                        let sample = sample.context("software H.264 encoder gave no sample")?;
+                        let mut data = mf::bytes_from_sample(&sample)?;
+                        let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
+                        data.truncate(data.len() - trailing_zeros);
+                        let filler = mf::strip_filler_nalus(&mut data, Codec::H264);
+                        let padding = trailing_zeros + filler;
+                        let nals = mf::nal_types(&data, Codec::H264);
+                        let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0
+                            || nals.contains(&5);
+                        let has_header = nals.iter().any(|&t| Codec::H264.is_stream_header(t));
+                        if key && !has_header && !self.seq_header.is_empty() {
+                            let mut v = self.seq_header.clone();
+                            v.append(&mut data);
+                            data = v;
+                        }
+                        return Ok(Some(Encoded { data, key, qp: None, padding }));
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        let t = self.mft.GetOutputAvailableType(0, 0)?;
+                        self.mft.SetOutputType(0, &t, 0)?;
+                        self.seq_header = sequence_header(&self.mft);
+                        let info = self.mft.GetOutputStreamInfo(0)?;
+                        self.out_buf_size = self.out_buf_size.max(info.cbSize);
+                        continue;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(e) => return Err(e).context("ProcessOutput (software H.264)"),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SwMfEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(s) = self.mft.cast::<IMFShutdown>() {
+                let _ = s.Shutdown();
+            }
+        }
+    }
+}
+
 impl Drop for MfEncoder {
     fn drop(&mut self) {
         unsafe {
@@ -662,5 +882,32 @@ mod tests {
         assert_eq!(vbv_bits(10_000_000, 30, default_vbv_frames(intel, 30), true), 5_000_000);
         // Explicit override or non-Intel stays unfloored.
         assert_eq!(vbv_bits(10_000_000, 30, 1.0, false), 333_333);
+    }
+
+    #[test]
+    fn software_h264_encoder_produces_valid_annex_b_frames() {
+        let mut enc = super::Encoder::new_software(320, 180, 30, 1_000_000)
+            .expect("Windows built-in software H.264 MFT should initialize");
+        assert_eq!(enc.format, crate::mf::Codec::H264);
+        assert!(enc.name.contains("software"));
+        let mut nv12 = vec![128u8; 320 * 180 * 3 / 2];
+        let mut got_key = false;
+        let mut got_frames = 0usize;
+        for i in 0..10u8 {
+            // Vary luma slightly each frame so encoder emits real slices.
+            nv12[..320 * 180].fill(64u8.wrapping_add(i * 12));
+            if let Some(frame) = enc.encode_nv12(&nv12).expect("software encode frame") {
+                assert!(!frame.data.is_empty());
+                let nals = crate::mf::nal_types(&frame.data, crate::mf::Codec::H264);
+                assert!(!nals.is_empty(), "expected H.264 NAL units");
+                if frame.key {
+                    assert!(nals.contains(&7), "key frame must include SPS");
+                    got_key = true;
+                }
+                got_frames += 1;
+            }
+        }
+        assert!(got_key, "software H.264 MFT should emit at least one key frame");
+        assert!(got_frames >= 2, "software H.264 MFT should emit multiple frames");
     }
 }

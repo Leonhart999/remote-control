@@ -10,7 +10,10 @@ use windows::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
             },
-            Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1},
+            Dxgi::{
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+                IDXGIOutput1,
+            },
         },
     },
     core::Interface,
@@ -84,6 +87,34 @@ impl Gpu {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             Gpu::new(factory.EnumAdapters1(0).context("no graphics adapter")?)
+        }
+    }
+
+    /// Other hardware DXGI adapters on this machine (excluding `exclude_luid`
+    /// and software/WARP adapters such as Microsoft Basic Render Driver).
+    pub fn fallback_hardware_adapters(exclude_luid: LUID) -> Vec<IDXGIAdapter1> {
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let mut i = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                if desc.AdapterLuid.LowPart == exclude_luid.LowPart
+                    && desc.AdapterLuid.HighPart == exclude_luid.HighPart
+                {
+                    continue;
+                }
+                out.push(adapter);
+            }
+            out
         }
     }
 }

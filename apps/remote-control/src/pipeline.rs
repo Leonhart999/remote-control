@@ -34,7 +34,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
     Foundation::RECT,
     Graphics::{
-        Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D},
+        Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+            D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING, ID3D11Texture2D,
+        },
         Dxgi::{
             Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
             IDXGIOutput1,
@@ -383,6 +387,46 @@ pub fn yuv_texture(gpu: &Gpu, w: u32, h: u32, yuv444: bool) -> Result<ID3D11Text
     t.context("CreateTexture2D for the encoder")
 }
 
+fn nv12_staging_texture(gpu: &Gpu, w: u32, h: u32, cpu_access: D3D11_CPU_ACCESS_FLAG) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: cpu_access.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut t))? };
+    t.context("CreateTexture2D NV12 staging")
+}
+
+/// Copies an NV12 surface (`height` luma rows + `height / 2` interleaved UV
+/// rows, each `width` active bytes) between buffers with arbitrary row pitches.
+unsafe fn copy_nv12_planes(
+    src: *const u8,
+    src_pitch: usize,
+    dst: *mut u8,
+    dst_pitch: usize,
+    width: usize,
+    height: usize,
+) {
+    let rows = height + height / 2;
+    if src_pitch == dst_pitch && src_pitch >= width {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, rows * src_pitch) };
+    } else {
+        for r in 0..rows {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.add(r * src_pitch), dst.add(r * dst_pitch), width);
+            }
+        }
+    }
+}
+
 /// Raises process priority, disables Windows 11 EcoQoS power throttling, and
 /// opts out of Windows 11 background timer-resolution ignoring while a
 /// streaming session is active, restoring defaults on drop.
@@ -665,7 +709,7 @@ fn hevc_trusted(encoder: &str) -> bool {
 /// `bitrate` is the starting rate; the rate buffer is sized for it. With
 /// `yuv444` only HEVC 4:4:4: the picture is AYUV, which H.264 does not take.
 #[allow(clippy::too_many_arguments)]
-fn new_encoder(
+fn new_hw_encoder(
     gpu: &Gpu,
     w: u32,
     h: u32,
@@ -697,6 +741,200 @@ fn new_encoder(
     let mut e = make(Codec::H264)?;
     e.rekeys_on_rate_change |= quirks.rekeys;
     Ok(e)
+}
+
+/// How captured NV12 frames on `gpu` reach the active encoder.
+enum EncodeBridge {
+    /// Same adapter as the capture GPU: zero-copy direct encode.
+    Direct,
+    /// Cross-adapter hardware encode (e.g. display on NVIDIA dGPU in a hybrid
+    /// Optimus laptop where NVIDIA MFT fails under SYSTEM, encoded by Intel QSV).
+    CrossGpu {
+        alt_gpu: Gpu,
+        src_staging: ID3D11Texture2D,
+        dst_staging: ID3D11Texture2D,
+        dst_pics: Vec<ID3D11Texture2D>,
+        width: u32,
+        height: u32,
+    },
+    /// Last-resort CPU software H.264 MFT when no hardware encoder works on any GPU.
+    Software {
+        src_staging: ID3D11Texture2D,
+        nv12_buf: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl EncodeBridge {
+    fn tag(&self) -> String {
+        match self {
+            EncodeBridge::Direct => String::new(),
+            EncodeBridge::CrossGpu { alt_gpu, .. } => format!(" [cross-GPU: {}]", alt_gpu.name),
+            EncodeBridge::Software { .. } => " [CPU fallback]".into(),
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self, EncodeBridge::Direct)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_encoder(
+        &self,
+        gpu: &Gpu,
+        w: u32,
+        h: u32,
+        fps: u32,
+        cfg: &PipeConfig,
+        quirks: &RateQuirks,
+        bitrate: u32,
+        yuv444: bool,
+    ) -> Result<Encoder> {
+        match self {
+            EncodeBridge::Direct => new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, yuv444),
+            EncodeBridge::CrossGpu { alt_gpu, .. } => new_hw_encoder(alt_gpu, w, h, fps, cfg, quirks, bitrate, false),
+            EncodeBridge::Software { .. } => Encoder::new_software(w, h, fps, bitrate),
+        }
+    }
+
+    fn encode(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut Encoder,
+        pic: &ID3D11Texture2D,
+        slot: usize,
+        timeout: Duration,
+    ) -> Result<Option<crate::encode::Encoded>> {
+        match self {
+            EncodeBridge::Direct => enc.encode(pic, timeout, None),
+            EncodeBridge::CrossGpu { alt_gpu, src_staging, dst_staging, dst_pics, width, height } => {
+                unsafe {
+                    gpu.ctx.CopyResource(&*src_staging, pic);
+                    let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
+                    gpu.ctx
+                        .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+                        .context("Map cross-GPU src staging")?;
+                    let mut dst_map = D3D11_MAPPED_SUBRESOURCE::default();
+                    let map_dst = alt_gpu.ctx.Map(&*dst_staging, 0, D3D11_MAP_WRITE, 0, Some(&mut dst_map));
+                    match map_dst {
+                        Ok(()) => {
+                            copy_nv12_planes(
+                                src_map.pData as *const u8,
+                                src_map.RowPitch as usize,
+                                dst_map.pData as *mut u8,
+                                dst_map.RowPitch as usize,
+                                *width as usize,
+                                *height as usize,
+                            );
+                            alt_gpu.ctx.Unmap(&*dst_staging, 0);
+                            gpu.ctx.Unmap(&*src_staging, 0);
+                        }
+                        Err(e) => {
+                            gpu.ctx.Unmap(&*src_staging, 0);
+                            return Err(e).context("Map cross-GPU dst staging");
+                        }
+                    }
+                    alt_gpu.ctx.CopyResource(&dst_pics[slot], &*dst_staging);
+                    alt_gpu.ctx.Flush();
+                }
+                enc.encode(&dst_pics[slot], timeout, None)
+            }
+            EncodeBridge::Software { src_staging, nv12_buf, width, height } => {
+                unsafe {
+                    gpu.ctx.CopyResource(&*src_staging, pic);
+                    let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
+                    gpu.ctx
+                        .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+                        .context("Map software encoder src staging")?;
+                    copy_nv12_planes(
+                        src_map.pData as *const u8,
+                        src_map.RowPitch as usize,
+                        nv12_buf.as_mut_ptr(),
+                        *width as usize,
+                        *width as usize,
+                        *height as usize,
+                    );
+                    gpu.ctx.Unmap(&*src_staging, 0);
+                }
+                enc.encode_nv12(nv12_buf)
+            }
+        }
+    }
+}
+
+/// Opens the best available encoder for frames captured on `gpu`:
+/// 1. Same-adapter hardware encoder (zero-copy `EncodeBridge::Direct`).
+/// 2. Another hardware GPU adapter on the machine via NV12 staging transfer.
+/// 3. Windows built-in synchronous software H.264 MFT.
+#[allow(clippy::too_many_arguments)]
+fn open_encoder_with_fallback(
+    gpu: &Gpu,
+    w: u32,
+    h: u32,
+    fps: u32,
+    cfg: &PipeConfig,
+    quirks: &RateQuirks,
+    bitrate: u32,
+    yuv444: bool,
+) -> Result<(Encoder, EncodeBridge, (u32, u32))> {
+    if yuv444 {
+        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true)?;
+        return Ok((enc, EncodeBridge::Direct, (w, h)));
+    }
+    let primary_err = match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false) {
+        Ok(enc) => {
+            let pic_size = enc.preferred_input_size().unwrap_or((w, h));
+            return Ok((enc, EncodeBridge::Direct, pic_size));
+        }
+        Err(e) => e,
+    };
+
+    log!("hardware encoder on {} failed ({primary_err:#}); trying fallback adapters", gpu.name);
+    for adapter in Gpu::fallback_hardware_adapters(gpu.luid) {
+        let alt_gpu = match Gpu::new(adapter) {
+            Ok(g) => g,
+            Err(e) => {
+                log!("fallback adapter D3D11 init failed: {e:#}");
+                continue;
+            }
+        };
+        let enc = match new_hw_encoder(&alt_gpu, w, h, fps, cfg, quirks, bitrate, false) {
+            Ok(e) => e,
+            Err(e) => {
+                log!("fallback encoder on {} failed: {e:#}", alt_gpu.name);
+                continue;
+            }
+        };
+        let (pic_w, pic_h) = enc.preferred_input_size().unwrap_or((w, h));
+        let bridge_res = (|| -> Result<EncodeBridge> {
+            let src_staging = nv12_staging_texture(gpu, pic_w, pic_h, D3D11_CPU_ACCESS_READ)?;
+            let dst_staging = nv12_staging_texture(&alt_gpu, pic_w, pic_h, D3D11_CPU_ACCESS_WRITE)?;
+            let dst_pics = (0..PIC_RING)
+                .map(|_| yuv_texture(&alt_gpu, pic_w, pic_h, false))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(EncodeBridge::CrossGpu { alt_gpu, src_staging, dst_staging, dst_pics, width: pic_w, height: pic_h })
+        })();
+        match bridge_res {
+            Ok(bridge) => {
+                log!("cross-adapter fallback active: {} on {} for display on {}", enc.name, match &bridge { EncodeBridge::CrossGpu { alt_gpu, .. } => alt_gpu.name.as_str(), _ => "" }, gpu.name);
+                return Ok((enc, bridge, (pic_w, pic_h)));
+            }
+            Err(e) => {
+                log!("cross-adapter staging bridge failed: {e:#}");
+            }
+        }
+    }
+
+    match Encoder::new_software(w, h, fps, bitrate) {
+        Ok(enc) => {
+            let src_staging = nv12_staging_texture(gpu, w, h, D3D11_CPU_ACCESS_READ)?;
+            let nv12_buf = vec![0u8; (w as usize) * (h as usize) * 3 / 2];
+            log!("no hardware encoder available; using {}", enc.name);
+            Ok((enc, EncodeBridge::Software { src_staging, nv12_buf, width: w, height: h }, (w, h)))
+        }
+        Err(sw_err) => Err(primary_err.context(format!("all hardware and software encoders failed (software: {sw_err:#})"))),
+    }
 }
 
 /// Why the stream of one picture ended.
@@ -805,20 +1043,20 @@ fn stream(
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
-    let mut enc = match new_encoder(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444) {
-        Err(e) if yuv444 => {
-            log!("4:4:4 encoder: {e:#}; 4:2:0 from now on");
-            quirks.no_444 = true;
-            return Ok(Next::Picture);
-        }
-        r => r?,
-    };
-    if !yuv444 && cfg.hevc && enc.format != Codec::Hevc {
-        // HEVC encoder was unavailable or refused on this adapter; don't advertise 4:4:4 HEVC.
+    let (mut enc, mut bridge, (pic_w, pic_h)) =
+        match open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444) {
+            Err(e) if yuv444 => {
+                log!("4:4:4 encoder: {e:#}; 4:2:0 from now on");
+                quirks.no_444 = true;
+                return Ok(Next::Picture);
+            }
+            r => r?,
+        };
+    if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
+        // HEVC 4:4:4 is only supported on the direct same-adapter hardware path.
         can444 = false;
     }
     let setup_t0 = Instant::now();
-    let (pic_w, pic_h) = if yuv444 { (w, h) } else { enc.preferred_input_size().unwrap_or((w, h)) };
     let pics = (0..PIC_RING)
         .map(|_| yuv_texture(gpu, pic_w, pic_h, yuv444))
         .collect::<Result<Vec<_>>>()?;
@@ -886,14 +1124,15 @@ fn stream(
         String::new()
     };
     log!(
-        "capturing {}x{} at {refresh} Hz on {} with {}{hdr_tag}, encoding {w}x{h} {} at up to {fps} fps and {:.1} Mbps with {} ({quality:?})",
+        "capturing {}x{} at {refresh} Hz on {} with {}{hdr_tag}, encoding {w}x{h} {} at up to {fps} fps and {:.1} Mbps with {}{} ({quality:?})",
         cap.width,
         cap.height,
         gpu.name,
         cap.kind(),
         if yuv444 { "4:4:4" } else { "4:2:0" },
         max_bps as f64 / 1e6,
-        enc.name
+        enc.name,
+        bridge.tag(),
     );
     let info_msg = |enc: &Encoder, can444: bool| Msg::Info {
         width: w as u16,
@@ -1111,7 +1350,7 @@ fn stream(
             if quirks.dies {
                 // A new encoder starts with a key frame, like a change on an
                 // encoder that rekeys anyway.
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
                 no_output_since = None;
             } else if let Some(top) =
                 enc.max_bitrate().filter(|&top| !shrunk && rate > top && should_change(top, rate, last_change.elapsed(), true))
@@ -1123,7 +1362,7 @@ fn stream(
                 // rate. Room for twice the rate, so a climbing rate needs few of them.
                 let room = (rate as u64 * 2).min(max_bps as u64) as u32;
                 log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
                 if room > rate {
                     enc.set_bitrate(rate);
                 }
@@ -1180,7 +1419,7 @@ fn stream(
         }
         pending = None;
         let encode_idx = pic_slots.encode_slot();
-        let enc_res = enc.encode(&pics[encode_idx], Duration::from_millis(100), None);
+        let enc_res = bridge.encode(gpu, &mut enc, &pics[encode_idx], encode_idx, Duration::from_millis(100));
         pic_slots.after_encode(encode_idx);
         let r = match enc_res {
             Ok(None) if no_output_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) => {
@@ -1204,7 +1443,7 @@ fn stream(
                 no_output_since = None;
                 let prev_bitrate = enc.bitrate;
                 let init_bitrate = if quirks.dies { prev_bitrate } else { max_bps };
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false)?;
                 if !quirks.dies && prev_bitrate < max_bps {
                     enc.set_bitrate(prev_bitrate);
                 }
@@ -1223,7 +1462,7 @@ fn stream(
                 no_output_since = None;
                 tried = true;
                 let prev_bitrate = enc.bitrate;
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444)?;
                 if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
                     return Ok(Next::Picture);
                 }
@@ -1555,5 +1794,30 @@ mod tests {
             s.after_encode(e);
         }
         assert_eq!(s.write_slot(), 1);
+    }
+
+    #[test]
+    fn copy_nv12_planes_handles_matching_and_mismatched_pitches() {
+        let (w, h) = (4usize, 4usize);
+        let rows = h + h / 2; // 4 Y + 2 UV = 6 rows
+        let src_pitch = 8usize;
+        let mut src = vec![0xAAu8; rows * src_pitch];
+        for r in 0..rows {
+            for c in 0..w {
+                src[r * src_pitch + c] = (r * 16 + c + 1) as u8;
+            }
+        }
+        // 1. Mismatched pitch -> tightly packed (dst_pitch == w)
+        let mut packed = vec![0u8; rows * w];
+        unsafe { super::copy_nv12_planes(src.as_ptr(), src_pitch, packed.as_mut_ptr(), w, w, h) };
+        for r in 0..rows {
+            for c in 0..w {
+                assert_eq!(packed[r * w + c], (r * 16 + c + 1) as u8);
+            }
+        }
+        // 2. Matching pitch -> bulk copy preserves active pixels
+        let mut same = vec![0u8; rows * src_pitch];
+        unsafe { super::copy_nv12_planes(src.as_ptr(), src_pitch, same.as_mut_ptr(), src_pitch, w, h) };
+        assert_eq!(same, src);
     }
 }
