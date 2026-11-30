@@ -14,7 +14,6 @@ struct SessionToolbar: View {
 
     @State private var showingOptions = false
     @State private var rotateAfterDismiss = false
-    @State private var optionsStats = LiveStats()
     @Namespace private var glassNamespace
     @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -156,7 +155,6 @@ struct SessionToolbar: View {
     private var moreMenu: some View {
         Button {
             onTouch()
-            optionsStats = model.telemetry.stats
             showingOptions = true
         } label: {
             iconLabel("更多选项", systemImage: "ellipsis")
@@ -185,11 +183,7 @@ struct SessionToolbar: View {
                     let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
                     if !sub.isEmpty { Text(sub) }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(Int(model.streamSize.width))×\(Int(model.streamSize.height))")
-                    Text(metricsLine).monospacedDigit()
-                }
-                .foregroundStyle(.secondary)
+                SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry)
             }
             Section("画质") {
                 qualityPicker("分辨率", options: QualityPrefs.resOptions, value: resBinding)
@@ -290,12 +284,6 @@ struct SessionToolbar: View {
         return "\(model.activeDevice?.displayName ?? "电脑") · \(monitor)"
     }
 
-    private var metricsLine: String {
-        var parts = ["\(optionsStats.fps)\u{00A0}fps", "\(optionsStats.rttMs)\u{00A0}ms"]
-        if !optionsStats.pathLabel.isEmpty { parts.append(optionsStats.pathLabel) }
-        return parts.joined(separator: " · ")
-    }
-
     /// The relay switch only matters when a self-hosted relay exists.
     private var showRouteOption: Bool {
         model.ownRelayCount > 0 || model.activeDevice?.hasSelfHostedRelay == true
@@ -377,5 +365,29 @@ struct SessionToolbar: View {
     private func resetZoom() {
         onTouch()
         screen.resetZoom()
+    }
+}
+
+/// Keep frequent statistics updates local to this row so open quality pickers stay stable.
+private struct SessionOptionsReadout: View {
+    let streamSize: CGSize
+    @ObservedObject var telemetry: SessionTelemetry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(Int(streamSize.width))×\(Int(streamSize.height))")
+            Text(metricsLine)
+        }
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+        .animation(nil, value: metricsLine)
+        .animation(nil, value: streamSize)
+    }
+
+    private var metricsLine: String {
+        let stats = telemetry.stats
+        var parts = ["\(stats.fps)\u{00A0}fps", "\(stats.rttMs)\u{00A0}ms"]
+        if !stats.pathLabel.isEmpty { parts.append(stats.pathLabel) }
+        return parts.joined(separator: " · ")
     }
 }
