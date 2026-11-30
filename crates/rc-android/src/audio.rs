@@ -1039,6 +1039,7 @@ mod tests {
     #[test]
     fn audio_pref_serde_defaults_and_normalization() {
         use crate::store::AudioPref;
+        use rc_proto::proto::HOST_VOL_UNCHANGED;
 
         let empty: AudioPref = serde_json::from_str("{}").unwrap();
         assert_eq!(
@@ -1049,8 +1050,12 @@ mod tests {
                 channels: 2,
                 mute_host: false,
                 lossless: false,
+                host_volume: HOST_VOL_UNCHANGED,
             }
         );
+        let empty_cfg = empty.normalized().to_cfg(48_000);
+        assert_eq!(empty_cfg.host_volume, HOST_VOL_UNCHANGED);
+        assert!(!empty_cfg.mute_host);
 
         let zero_vol: AudioPref =
             serde_json::from_str(r#"{"enabled":false,"volume":0,"channels":9,"mute_host":true,"lossless":true}"#)
@@ -1060,13 +1065,24 @@ mod tests {
         assert_eq!(norm.volume, 100);
         assert_eq!(norm.channels, 2);
         assert!(norm.mute_host);
+        assert_eq!(norm.host_volume, 0);
         assert!(norm.lossless);
 
         let cfg = norm.to_cfg(96_000);
         assert!(!cfg.enabled);
         assert_eq!(cfg.channels, 2);
         assert!(cfg.mute_host);
+        assert_eq!(cfg.host_volume, 0);
         assert!(cfg.lossless);
         assert_eq!(cfg.max_rate_hz, 96_000);
+
+        let explicit: AudioPref =
+            serde_json::from_str(r#"{"host_volume":40,"mute_host":true}"#).unwrap();
+        let norm_explicit = explicit.normalized();
+        assert_eq!(norm_explicit.host_volume, 40);
+        assert!(!norm_explicit.mute_host);
+        let cfg_explicit = norm_explicit.to_cfg(48_000);
+        assert_eq!(cfg_explicit.host_volume, 40);
+        assert!(!cfg_explicit.mute_host);
     }
 }

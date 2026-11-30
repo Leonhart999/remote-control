@@ -120,4 +120,6 @@ object RcNative {
     external fun nativeToggleAudioEnabled()
     external fun nativeSetAudioVolume(volume: Int, commit: Boolean)
     external fun nativeSetAudioOptions(muteHost: Boolean, lossless: Boolean, channels: Int)
+    external fun nativeSetHostAudioVolume(volume: Int, commit: Boolean)
+    external fun nativeToggleHostAudioMute()
 }

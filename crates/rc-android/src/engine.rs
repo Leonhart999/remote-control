@@ -21,9 +21,9 @@ use rc_ident::{
 use rc_proto::{
     discovery,
     proto::{
-        AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, MEET_ALPN, Msg,
-        PLATFORM_ANDROID, REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED,
-        REFUSE_FORGOTTEN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, read_msg,
+        AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, HOST_VOL_UNCHANGED,
+        MEET_ALPN, Msg, PLATFORM_ANDROID, REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN,
+        REFUSE_CODE_USED, REFUSE_FORGOTTEN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, read_msg,
     },
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
@@ -453,6 +453,8 @@ struct AudioStateJson {
     mute_host: bool,
     lossless: bool,
     active_rate_hz: u32,
+    host_volume: u8,
+    host_last_nonzero_vol: u8,
 }
 
 struct AudioEngineState {
@@ -465,6 +467,14 @@ struct AudioEngineState {
     lossless: bool,
     active_rate_hz: u32,
     device_max_rate_hz: u32,
+    host_volume: u8,
+    reported_host_vol: Option<u8>,
+    reported_host_muted: Option<bool>,
+    last_nonzero_host_vol: u8,
+    host_vol_dragging: bool,
+    last_host_vol_sent: Option<Instant>,
+    last_host_vol_sent_val: Option<u8>,
+    last_host_vol_cmd_at: Option<Instant>,
 }
 
 impl Default for AudioEngineState {
@@ -479,18 +489,45 @@ impl Default for AudioEngineState {
             lossless: false,
             active_rate_hz: SAMPLE_RATE,
             device_max_rate_hz: 0,
+            host_volume: HOST_VOL_UNCHANGED,
+            reported_host_vol: None,
+            reported_host_muted: None,
+            last_nonzero_host_vol: 100,
+            host_vol_dragging: false,
+            last_host_vol_sent: None,
+            last_host_vol_sent_val: None,
+            last_host_vol_cmd_at: None,
         }
     }
 }
 
 impl AudioEngineState {
+    fn display_host_volume(&self) -> u8 {
+        if self.host_volume <= 100 {
+            self.host_volume
+        } else if self.reported_host_muted == Some(true) {
+            0
+        } else {
+            self.reported_host_vol.unwrap_or(100).min(100)
+        }
+    }
+
+    fn is_host_muted(&self) -> bool {
+        self.display_host_volume() == 0
+    }
+
     fn to_pref(&self) -> crate::store::AudioPref {
         crate::store::AudioPref {
             enabled: self.enabled,
             volume: self.volume,
             channels: self.channels.clamp(1, 2),
-            mute_host: self.mute_host,
+            mute_host: if self.host_volume <= 100 {
+                self.host_volume == 0
+            } else {
+                self.mute_host
+            },
             lossless: self.lossless,
+            host_volume: self.host_volume,
         }
     }
 
@@ -504,9 +541,11 @@ impl AudioEngineState {
             volume: self.volume,
             last_nonzero_vol: self.last_nonzero_vol,
             channels: self.channels.clamp(1, 2),
-            mute_host: self.mute_host,
+            mute_host: self.is_host_muted(),
             lossless: self.lossless,
             active_rate_hz: self.active_rate_hz,
+            host_volume: self.display_host_volume(),
+            host_last_nonzero_vol: self.last_nonzero_host_vol,
         }
     }
 }
@@ -957,6 +996,18 @@ impl Engine {
             a.mute_host = initial_audio.mute_host;
             a.lossless = initial_audio.lossless;
             a.active_rate_hz = SAMPLE_RATE;
+            a.host_volume = initial_audio.host_volume;
+            a.reported_host_vol = None;
+            a.reported_host_muted = None;
+            a.last_nonzero_host_vol = if initial_audio.host_volume > 0 && initial_audio.host_volume <= 100 {
+                initial_audio.host_volume
+            } else {
+                100
+            };
+            a.host_vol_dragging = false;
+            a.last_host_vol_sent = None;
+            a.last_host_vol_sent_val = None;
+            a.last_host_vol_cmd_at = None;
             self.inner.audio_runtime.set_enabled(a.enabled);
             self.inner.audio_runtime.set_volume(a.volume);
             self.inner.audio_runtime.set_active_rate_hz(SAMPLE_RATE);
@@ -1037,6 +1088,7 @@ impl Engine {
 
         let inner_audio_cfg = self.inner.clone();
         let inner_audio_rate = self.inner.clone();
+        let inner_host_audio = self.inner.clone();
         let audio = AudioHook {
             build_cfg: Arc::new(move || inner_audio_cfg.audio.lock().unwrap().to_cfg()),
             runtime: self.inner.audio_runtime.clone(),
@@ -1053,6 +1105,47 @@ impl Engine {
                 };
                 if let Some(json) = json {
                     inner_audio_rate.cb.on_audio_state(&json);
+                }
+            }),
+            on_host_audio_state: Arc::new(move |volume, muted| {
+                let vol = volume.min(100);
+                let json = {
+                    let mut a = inner_host_audio.audio.lock().unwrap();
+                    let prev_display = a.display_host_volume();
+                    let prev_muted = a.is_host_muted();
+                    let prev_last_nz = a.last_nonzero_host_vol;
+
+                    a.reported_host_vol = Some(vol);
+                    a.reported_host_muted = Some(muted);
+                    let can_sync = !a.host_vol_dragging
+                        && a.last_host_vol_cmd_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
+                    if can_sync {
+                        if vol > 0 {
+                            a.last_nonzero_host_vol = vol;
+                        }
+                        if a.host_volume <= 100 {
+                            let effective = if muted { 0 } else { vol };
+                            if a.host_volume != effective {
+                                a.last_host_vol_sent_val = None;
+                            }
+                            a.host_volume = effective;
+                            a.mute_host = muted || vol == 0;
+                        }
+                        if a.display_host_volume() != prev_display
+                            || a.is_host_muted() != prev_muted
+                            || a.last_nonzero_host_vol != prev_last_nz
+                        {
+                            serde_json::to_string(&a.to_json()).ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(json) = json {
+                    inner_host_audio.cb.on_audio_state(&json);
                 }
             }),
         };
@@ -1090,7 +1183,11 @@ impl Engine {
         // Called from a Java thread: closing spawns the endpoint shutdown on the runtime.
         let _guard = self.rt.enter();
         let had = self.inner.session.lock().unwrap().take();
-        self.inner.audio.lock().unwrap().device_id = None;
+        {
+            let mut a = self.inner.audio.lock().unwrap();
+            a.device_id = None;
+            a.host_vol_dragging = false;
+        }
         if let Some(sess) = had {
             sess.close();
             // An IPv6 change seen during the session waited for it to end.
@@ -1121,7 +1218,7 @@ impl Engine {
     }
 
     pub fn toggle_audio_enabled(&self) {
-        let (device_id, enabled, volume, channels, mute_host, lossless, cfg, json) = {
+        let (device_id, pref, cfg, json) = {
             let mut a = self.inner.audio.lock().unwrap();
             a.enabled = !a.enabled;
             if a.enabled && a.volume == 0 {
@@ -1131,22 +1228,14 @@ impl Engine {
             self.inner.audio_runtime.set_volume(a.volume);
             (
                 a.device_id.clone(),
-                a.enabled,
-                a.volume,
-                a.channels,
-                a.mute_host,
-                a.lossless,
+                a.to_pref(),
                 a.to_cfg(),
                 serde_json::to_string(&a.to_json()).ok(),
             )
         };
         if let Some(dev_id) = device_id {
             self.inner.store.lock().unwrap().save_audio_pref(&dev_id, |p| {
-                p.enabled = enabled;
-                p.volume = volume;
-                p.channels = channels;
-                p.mute_host = mute_host;
-                p.lossless = lossless;
+                *p = pref;
             });
         }
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
@@ -1159,7 +1248,7 @@ impl Engine {
 
     pub fn set_audio_volume(&self, volume: i32, commit: bool) {
         let vol = volume.clamp(0, 100) as u8;
-        let (device_id, persist_vals, send_cfg, cfg, changed, json) = {
+        let (device_id, persist_pref, send_cfg, cfg, changed, json) = {
             let mut a = self.inner.audio.lock().unwrap();
             let prev_vol = a.volume;
             let prev_en = a.enabled;
@@ -1187,14 +1276,10 @@ impl Engine {
             }
 
             let changed = commit || a.volume != prev_vol || a.enabled != prev_en;
-            let persist_vals = if commit {
-                Some((a.enabled, a.volume, a.channels, a.mute_host, a.lossless))
-            } else {
-                None
-            };
+            let persist_pref = if commit { Some(a.to_pref()) } else { None };
             (
                 a.device_id.clone(),
-                persist_vals,
+                persist_pref,
                 send_cfg,
                 a.to_cfg(),
                 changed,
@@ -1206,15 +1291,9 @@ impl Engine {
             )
         };
 
-        if let (Some(dev_id), Some((enabled, volume, channels, mute_host, lossless))) =
-            (device_id, persist_vals)
-        {
+        if let (Some(dev_id), Some(pref)) = (device_id, persist_pref) {
             self.inner.store.lock().unwrap().save_audio_pref(&dev_id, |p| {
-                p.enabled = enabled;
-                p.volume = volume;
-                p.channels = channels;
-                p.mute_host = mute_host;
-                p.lossless = lossless;
+                *p = pref;
             });
         }
         if send_cfg
@@ -1229,31 +1308,141 @@ impl Engine {
         }
     }
 
-    pub fn set_audio_options(&self, mute_host: bool, lossless: bool, channels: i32) {
-        let ch = channels.clamp(1, 2) as u8;
-        let (device_id, enabled, volume, cfg, json) = {
+    pub fn set_host_audio_volume(&self, volume: i32, commit: bool) {
+        let vol = volume.clamp(0, 100) as u8;
+        let now = Instant::now();
+        let (device_id, persist_pref, send_cfg, cfg, json) = {
             let mut a = self.inner.audio.lock().unwrap();
-            if a.mute_host == mute_host && a.lossless == lossless && a.channels == ch {
-                return;
+            let prev_display = a.display_host_volume();
+            let prev_muted = a.is_host_muted();
+            let prev_last_nz = a.last_nonzero_host_vol;
+
+            a.host_volume = vol;
+            a.mute_host = vol == 0;
+            if vol > 0 {
+                a.last_nonzero_host_vol = vol;
             }
-            a.mute_host = mute_host;
-            a.lossless = lossless;
-            a.channels = ch;
+            a.host_vol_dragging = !commit;
+            a.last_host_vol_cmd_at = Some(now);
+
+            let val_changed = a.last_host_vol_sent_val != Some(vol);
+            let throttle_elapsed = a
+                .last_host_vol_sent
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(35));
+            let should_send = val_changed && (commit || vol == 0 || throttle_elapsed);
+            if should_send {
+                a.last_host_vol_sent = Some(now);
+                a.last_host_vol_sent_val = Some(vol);
+            }
+
+            let changed = commit
+                || a.display_host_volume() != prev_display
+                || a.is_host_muted() != prev_muted
+                || a.last_nonzero_host_vol != prev_last_nz;
+            let persist_pref = if commit { Some(a.to_pref()) } else { None };
             (
                 a.device_id.clone(),
-                a.enabled,
-                a.volume,
+                persist_pref,
+                should_send,
+                a.to_cfg(),
+                if changed {
+                    serde_json::to_string(&a.to_json()).ok()
+                } else {
+                    None
+                },
+            )
+        };
+
+        if let (Some(dev_id), Some(pref)) = (device_id, persist_pref) {
+            self.inner.store.lock().unwrap().save_audio_pref(&dev_id, |p| {
+                *p = pref;
+            });
+        }
+        if send_cfg
+            && let Some(s) = self.inner.session.lock().unwrap().as_ref()
+        {
+            s.send(Msg::Audio(cfg));
+        }
+        if let Some(json) = json {
+            self.inner.cb.on_audio_state(&json);
+        }
+    }
+
+    pub fn toggle_host_audio_mute(&self) {
+        let now = Instant::now();
+        let (device_id, pref, cfg, json) = {
+            let mut a = self.inner.audio.lock().unwrap();
+            let cur = a.display_host_volume();
+            if cur > 0 {
+                a.last_nonzero_host_vol = cur;
+                a.host_volume = 0;
+                a.mute_host = true;
+            } else {
+                a.host_volume = a.last_nonzero_host_vol.clamp(1, 100);
+                a.mute_host = false;
+            }
+            a.host_vol_dragging = false;
+            a.last_host_vol_cmd_at = Some(now);
+            a.last_host_vol_sent = Some(now);
+            a.last_host_vol_sent_val = Some(a.host_volume);
+            (
+                a.device_id.clone(),
+                a.to_pref(),
                 a.to_cfg(),
                 serde_json::to_string(&a.to_json()).ok(),
             )
         };
         if let Some(dev_id) = device_id {
             self.inner.store.lock().unwrap().save_audio_pref(&dev_id, |p| {
-                p.enabled = enabled;
-                p.volume = volume;
-                p.channels = ch;
-                p.mute_host = mute_host;
-                p.lossless = lossless;
+                *p = pref;
+            });
+        }
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::Audio(cfg));
+        }
+        if let Some(json) = json {
+            self.inner.cb.on_audio_state(&json);
+        }
+    }
+
+    pub fn set_audio_options(&self, mute_host: bool, lossless: bool, channels: i32) {
+        let ch = channels.clamp(1, 2) as u8;
+        let (device_id, pref, cfg, json) = {
+            let mut a = self.inner.audio.lock().unwrap();
+            let was_host_muted = a.is_host_muted();
+            if was_host_muted == mute_host && a.lossless == lossless && a.channels == ch {
+                return;
+            }
+            if was_host_muted != mute_host {
+                let now = Instant::now();
+                if mute_host {
+                    let cur = a.display_host_volume();
+                    if cur > 0 {
+                        a.last_nonzero_host_vol = cur;
+                    }
+                    a.host_volume = 0;
+                    a.mute_host = true;
+                } else {
+                    a.host_volume = a.last_nonzero_host_vol.clamp(1, 100);
+                    a.mute_host = false;
+                }
+                a.host_vol_dragging = false;
+                a.last_host_vol_cmd_at = Some(now);
+                a.last_host_vol_sent = Some(now);
+                a.last_host_vol_sent_val = Some(a.host_volume);
+            }
+            a.lossless = lossless;
+            a.channels = ch;
+            (
+                a.device_id.clone(),
+                a.to_pref(),
+                a.to_cfg(),
+                serde_json::to_string(&a.to_json()).ok(),
+            )
+        };
+        if let Some(dev_id) = device_id {
+            self.inner.store.lock().unwrap().save_audio_pref(&dev_id, |p| {
+                *p = pref;
             });
         }
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
@@ -3100,11 +3289,47 @@ mod keep_tests {
             lossless: true,
             active_rate_hz: 96_000,
             device_max_rate_hz: 192_000,
+            host_volume: 0,
+            reported_host_vol: Some(65),
+            reported_host_muted: Some(true),
+            last_nonzero_host_vol: 65,
+            host_vol_dragging: false,
+            last_host_vol_sent: None,
+            last_host_vol_sent_val: None,
+            last_host_vol_cmd_at: None,
         };
         let json = serde_json::to_string(&st.to_json()).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":true,"volume":75,"lastNonzeroVol":75,"channels":2,"muteHost":true,"lossless":true,"activeRateHz":96000}"#
+            r#"{"enabled":true,"volume":75,"lastNonzeroVol":75,"channels":2,"muteHost":true,"lossless":true,"activeRateHz":96000,"hostVolume":0,"hostLastNonzeroVol":65}"#
         );
+    }
+
+    #[test]
+    fn display_host_volume_handles_unchanged_reported_and_explicit() {
+        let mut st = AudioEngineState::default();
+        assert_eq!(st.display_host_volume(), 100);
+        assert!(!st.is_host_muted());
+
+        st.reported_host_vol = Some(62);
+        st.reported_host_muted = Some(false);
+        assert_eq!(st.display_host_volume(), 62);
+        assert!(!st.is_host_muted());
+
+        st.reported_host_muted = Some(true);
+        assert_eq!(st.display_host_volume(), 0);
+        assert!(st.is_host_muted());
+
+        st.host_volume = 40;
+        assert_eq!(st.display_host_volume(), 40);
+        assert!(!st.is_host_muted());
+        assert_eq!(st.to_cfg().host_volume, 40);
+        assert!(!st.to_cfg().mute_host);
+
+        st.host_volume = 0;
+        assert_eq!(st.display_host_volume(), 0);
+        assert!(st.is_host_muted());
+        assert_eq!(st.to_cfg().host_volume, 0);
+        assert!(st.to_cfg().mute_host);
     }
 }

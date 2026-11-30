@@ -146,7 +146,6 @@ enum Chip {
     RelayOnly(bool),
     AudioLossless(bool),
     AudioCh(u8),
-    AudioMuteHost(bool),
 }
 
 impl Chip {
@@ -159,7 +158,6 @@ impl Chip {
             Chip::RelayOnly(r) => q.relay_only == r,
             Chip::AudioLossless(l) => a.lossless == l,
             Chip::AudioCh(ch) => a.channels == ch,
-            Chip::AudioMuteHost(m) => a.mute_host == m,
         }
     }
 
@@ -172,7 +170,6 @@ impl Chip {
             Chip::RelayOnly(r) => quality::choose(|c| c.relay_only = r),
             Chip::AudioLossless(l) => audio::config::choose(|c| c.lossless = l),
             Chip::AudioCh(ch) => audio::config::choose(|c| c.channels = ch),
-            Chip::AudioMuteHost(m) => audio::config::choose(|c| c.mute_host = m),
         }
     }
 }
@@ -280,6 +277,12 @@ fn look() -> Look {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SliderId {
+    Viewer,
+    Host,
+}
+
 #[derive(Clone, Copy)]
 struct SliderRects {
     hit: RECT,
@@ -319,10 +322,10 @@ struct State {
     chips: Vec<(Chip, RECT)>,
     chip_hover: Option<Chip>,
     chip_pressed: Option<Chip>,
-    /// The 声音 menu's volume slider in this window's pixels.
-    slider: Option<SliderRects>,
-    slider_hover: bool,
-    slider_drag: bool,
+    /// The 声音 menu's volume sliders in this window's pixels.
+    sliders: Vec<(SliderId, SliderRects)>,
+    slider_hover: Option<SliderId>,
+    slider_drag: Option<SliderId>,
     hover: Option<(Hot, Instant)>,
     pressed: Option<Hot>,
     r_pressed: Option<Hot>,
@@ -380,9 +383,9 @@ pub fn dismiss() {
             | std::mem::take(&mut s.audio_menu)
             | std::mem::take(&mut s.monitor_menu);
         if closed {
-            s.slider = None;
-            s.slider_hover = false;
-            s.slider_drag = false;
+            s.sliders.clear();
+            s.slider_hover = None;
+            s.slider_drag = None;
             s.mon_view = MonView::List;
             s.mon_field = None;
             s.mon_hover = None;
@@ -550,9 +553,9 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             chips: Vec::new(),
             chip_hover: None,
             chip_pressed: None,
-            slider: None,
-            slider_hover: false,
-            slider_drag: false,
+            sliders: Vec::new(),
+            slider_hover: None,
+            slider_drag: None,
             hover: None,
             pressed: None,
             r_pressed: None,
@@ -1089,6 +1092,7 @@ fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &L
 }
 
 struct Slider {
+    id: SliderId,
     hit: RECT,
     track: RECT,
     value: RECT,
@@ -1098,7 +1102,7 @@ struct Slider {
 struct Menu {
     size: (i32, i32),
     labels: Vec<(&'static str, RECT)>,
-    slider: Option<Slider>,
+    sliders: Vec<Slider>,
     chips: Vec<(Chip, String, RECT)>,
     line: i32,
     footer: (String, RECT),
@@ -1177,13 +1181,14 @@ fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             vec![(Chip::RelayOnly(false), auto.into()), (Chip::RelayOnly(true), tr("只走中转", "Relay only").into())],
         ));
     }
-    build_menu(px, None, rows, menu_footer())
+    build_menu(px, Vec::new(), rows, menu_footer())
 }
 
 fn audio_menu_footer() -> String {
     let c = audio::config::choice();
+    let host_muted = audio::config::host_muted();
     if !c.enabled {
-        return if c.mute_host {
+        return if host_muted {
             tr("未传回本机 · 对方已静音", "Remote audio off · Host muted").into()
         } else {
             tr("未传回本机", "Remote audio off").into()
@@ -1197,19 +1202,16 @@ fn audio_menu_footer() -> String {
         format!("{:.1} kHz", rate_hz as f32 / 1000.0)
     };
     let q = if c.lossless { tr("无损 PCM", "Lossless PCM") } else { "Opus" };
-    let mute = if c.mute_host { tr(" · 对方已静音", " · Host muted") } else { "" };
+    let mute = if host_muted { tr(" · 对方已静音", " · Host muted") } else { "" };
     format!("{q} · {ch} · {rate_str}{mute}")
 }
 
 fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
+    let sliders = vec![
+        (SliderId::Viewer, tr("传回音量", "Volume")),
+        (SliderId::Host, tr("对方扬声器", "Host speakers")),
+    ];
     let rows = vec![
-        (
-            tr("对方扬声器", "Host speakers"),
-            vec![
-                (Chip::AudioMuteHost(false), tr("正常出声", "Unmuted").into()),
-                (Chip::AudioMuteHost(true), tr("静音", "Muted").into()),
-            ],
-        ),
         (
             tr("音质", "Quality"),
             vec![
@@ -1225,12 +1227,12 @@ fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             ],
         ),
     ];
-    build_menu(px, Some(tr("传回音量", "Volume")), rows, audio_menu_footer())
+    build_menu(px, sliders, rows, audio_menu_footer())
 }
 
 fn build_menu(
     px: &dyn Fn(i32) -> i32,
-    slider_label: Option<&'static str>,
+    slider_specs: Vec<(SliderId, &'static str)>,
     rows: Vec<(&'static str, Vec<(Chip, String)>)>,
     footer_text: String,
 ) -> Menu {
@@ -1240,7 +1242,7 @@ fn build_menu(
     let max_label_w = rows
         .iter()
         .map(|(l, _)| *l)
-        .chain(slider_label)
+        .chain(slider_specs.iter().map(|(_, l)| *l))
         .map(|l| c.text_width(l, f))
         .max()
         .unwrap_or(0);
@@ -1249,12 +1251,13 @@ fn build_menu(
     let (mut labels, mut chips) = (Vec::new(), Vec::new());
     let mut y = px(8);
     let mut right = 0;
-    let slider_y = slider_label.map(|label| {
+    let mut slider_ys = Vec::with_capacity(slider_specs.len());
+    for (id, label) in slider_specs {
         let sy = y;
         labels.push((label, rect(pad, sy, x0, sy + px(MENU_ROW))));
+        slider_ys.push((id, sy));
         y += px(MENU_ROW);
-        sy
-    });
+    }
     for (label, row) in rows {
         labels.push((label, rect(pad, y, x0, y + px(MENU_ROW))));
         let mut x = x0;
@@ -1274,24 +1277,28 @@ fn build_menu(
     let footer = (footer_text, rect(pad, y, pad + fw + 2, y + px(ROW_H)));
     y += px(ROW_H) + px(8);
     let val_w = c.text_width("100%", f) + px(4);
-    let min_slider_right = if slider_y.is_some() { x0 + px(120) + px(10) + val_w } else { 0 };
+    let min_slider_right = if !slider_ys.is_empty() { x0 + px(120) + px(10) + val_w } else { 0 };
     let content_right = right.max(pad + fw + 2).max(min_slider_right);
-    let slider = slider_y.map(|sy| {
-        let cy = sy + px(MENU_ROW) / 2;
-        let track_l = x0 + px(6);
-        let track_r = (content_right - val_w - px(10)).max(track_l + px(40));
-        let half_h = px(2).max(1);
-        Slider {
-            hit: rect(track_l - px(6), sy + px(3), track_r + px(6), sy + px(MENU_ROW) - px(3)),
-            track: rect(track_l, cy - half_h, track_r, cy + half_h),
-            value: rect(content_right - val_w, sy, content_right + 2, sy + px(MENU_ROW)),
-        }
-    });
+    let sliders = slider_ys
+        .into_iter()
+        .map(|(id, sy)| {
+            let cy = sy + px(MENU_ROW) / 2;
+            let track_l = x0 + px(6);
+            let track_r = (content_right - val_w - px(10)).max(track_l + px(40));
+            let half_h = px(2).max(1);
+            Slider {
+                id,
+                hit: rect(track_l - px(6), sy + px(3), track_r + px(6), sy + px(MENU_ROW) - px(3)),
+                track: rect(track_l, cy - half_h, track_r, cy + half_h),
+                value: rect(content_right - val_w, sy, content_right + 2, sy + px(MENU_ROW)),
+            }
+        })
+        .collect();
     let w = content_right + pad;
-    Menu { size: (w, y), labels, slider, chips, line, footer }
+    Menu { size: (w, y), labels, sliders, chips, line, footer }
 }
 
-/// Paints the menu at `at` (its top left in `c`); returns its chips and optional slider there.
+/// Paints the menu at `at` (its top left in `c`); returns its chips and sliders there.
 fn paint_menu(
     c: &Canvas,
     m: &Menu,
@@ -1299,15 +1306,19 @@ fn paint_menu(
     px: &dyn Fn(i32) -> i32,
     f: HFONT,
     st: &State,
-) -> (Vec<(Chip, RECT)>, Option<SliderRects>) {
+) -> (Vec<(Chip, RECT)>, Vec<(SliderId, SliderRects)>) {
     let (dx, dy) = (at.x, at.y);
     let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
     c.round(&r, px(10), Some(rgb(FILL)), Some((rgb(EDGE), 1)));
     for (label, lr) in &m.labels {
         c.text(&moved(lr, dx, dy), label, f, gdi::DIM, false);
     }
-    let slider_hit = m.slider.as_ref().map(|s| {
-        let vol = audio::config::display_volume();
+    let mut slider_hits = Vec::with_capacity(m.sliders.len());
+    for s in &m.sliders {
+        let vol = match s.id {
+            SliderId::Viewer => audio::config::display_volume(),
+            SliderId::Host => audio::config::display_host_volume(),
+        };
         let hit = moved(&s.hit, dx, dy);
         let tr = moved(&s.track, dx, dy);
         let vr = moved(&s.value, dx, dy);
@@ -1317,19 +1328,31 @@ fn paint_menu(
         if fill_x > tr.left {
             c.round(&rect(tr.left, tr.top, fill_x, tr.bottom), px(2), Some(rgb(theme::ACCENT)), None);
         }
-        let active = st.slider_drag || st.slider_hover;
+        let dragging = st.slider_drag == Some(s.id);
+        let hovering = st.slider_hover == Some(s.id);
+        let active = dragging || hovering;
         let knob_r = if active { px(7) } else { px(6) };
-        let knob_fill = if st.slider_drag {
+        let host_muted = s.id == SliderId::Host && vol == 0;
+        let knob_fill = if dragging {
             rgb(theme::ACCENT_HOVER)
+        } else if host_muted {
+            rgb(AMBER)
         } else if vol > 0 || active {
             rgb(0xffffff)
         } else {
             gdi::DIM
         };
         c.circle(fill_x, cy, knob_r, Some(knob_fill), Some((rgb(FILL), 1)));
-        c.text(&vr, &format!("{vol}%"), f, if vol > 0 { gdi::TEXT } else { gdi::DIM }, false);
-        SliderRects { hit, track: tr }
-    });
+        let val_col = if host_muted {
+            rgb(AMBER)
+        } else if vol > 0 {
+            gdi::TEXT
+        } else {
+            gdi::DIM
+        };
+        c.text(&vr, &format!("{vol}%"), f, val_col, false);
+        slider_hits.push((s.id, SliderRects { hit, track: tr }));
+    }
     let q_choice = quality::choice();
     let a_choice = audio::config::choice();
     let mut hits = Vec::new();
@@ -1351,7 +1374,7 @@ fn paint_menu(
     }
     c.fill(&rect(dx + px(14), dy + m.line, dx + m.size.0 - px(14), dy + m.line + 1), rgb(EDGE));
     c.text(&moved(&m.footer.1, dx, dy), &m.footer.0, f, gdi::DIM, false);
-    (hits, slider_hit)
+    (hits, slider_hits)
 }
 
 const VD_BORDER: u32 = 0x404246; // rgba(255,255,255,.09) over RAISED (#2d2f34)
@@ -2660,7 +2683,7 @@ fn draw_popups(hwnd: HWND, st: &mut State, look: &Look) {
     st.parts.clear();
     st.panel = None;
     st.chips.clear();
-    st.slider = None;
+    st.sliders.clear();
     st.mon_hits.clear();
     let boxes: Vec<RECT> = panel
         .iter()
@@ -2687,9 +2710,9 @@ fn draw_popups(hwnd: HWND, st: &mut State, look: &Look) {
     }
     if let Some((r, m)) = &menu {
         let r = moved(r, -at.x, -at.y);
-        let (chips, slider) = paint_menu(&c, m, POINT { x: r.left, y: r.top }, &px, f, st);
+        let (chips, sliders) = paint_menu(&c, m, POINT { x: r.left, y: r.top }, &px, f, st);
         st.chips = chips;
-        st.slider = slider;
+        st.sliders = sliders;
         shapes.push(shape(&r, px(10)));
     }
     if let Some((r, m)) = &no_disp_card {
@@ -2795,7 +2818,7 @@ fn draw_bar(hwnd: HWND, st: &mut State, look: &Look) {
     let mut shapes = vec![shape(&bar, r)];
     let mut panel = None;
     st.chips.clear();
-    st.slider = None;
+    st.sliders.clear();
     st.mon_hits.clear();
     if has_panel && st.t > 0.0 {
         let pl = (win_w - panel_w) / 2;
@@ -2803,9 +2826,9 @@ fn draw_bar(hwnd: HWND, st: &mut State, look: &Look) {
         let pr = rect(pl, pt, pl + panel_w, pt + panel_h);
         let mut panel_r = px(10);
         if let Some(m) = &menu {
-            let (chips, slider) = paint_menu(&c, m, POINT { x: pl, y: pt }, &px, f, st);
+            let (chips, sliders) = paint_menu(&c, m, POINT { x: pl, y: pt }, &px, f, st);
             st.chips = chips;
-            st.slider = slider;
+            st.sliders = sliders;
         } else if let Some(m) = mon_menu.as_ref().or(no_disp_card.as_ref()) {
             let mut hits = std::mem::take(&mut st.mon_hits);
             paint_mon_layout(&mut c, m, POINT { x: pl, y: pt }, &px, f, f_sm, st, &mut hits);
@@ -2967,7 +2990,7 @@ fn watch(hwnd: HWND, st: &mut State) {
             || st.menu
             || st.audio_menu
             || st.monitor_menu
-            || st.slider_drag
+            || st.slider_drag.is_some()
             || now - st.started < FIRST_SHOW
             || now - st.last_near < LINGER;
         if open != st.open {
@@ -3016,9 +3039,30 @@ fn chip_at(st: &State, lp: LPARAM) -> Option<Chip> {
     st.chips.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(c, _)| *c)
 }
 
-fn slider_at(st: &State, lp: LPARAM) -> bool {
+fn slider_at(st: &State, lp: LPARAM) -> Option<(SliderId, RECT)> {
     let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
-    st.slider.is_some_and(|sr| gdi::inside(&sr.hit, x, y))
+    st.sliders
+        .iter()
+        .find(|(_, sr)| gdi::inside(&sr.hit, x, y))
+        .map(|(id, sr)| (*id, sr.track))
+}
+
+fn slider_track(st: &State, id: SliderId) -> Option<RECT> {
+    st.sliders.iter().find(|(sid, _)| *sid == id).map(|(_, sr)| sr.track)
+}
+
+fn apply_slider_live(id: SliderId, vol: u8) {
+    match id {
+        SliderId::Viewer => audio::config::set_volume_live(vol),
+        SliderId::Host => audio::config::set_host_volume_live(vol),
+    }
+}
+
+fn commit_slider(id: SliderId) {
+    match id {
+        SliderId::Viewer => audio::config::commit_volume(),
+        SliderId::Host => audio::config::commit_host_volume(),
+    }
 }
 
 fn slider_vol(track: &RECT, x: i32) -> u8 {
@@ -3041,9 +3085,9 @@ fn toggle_audio_menu() {
         s.mon_view = MonView::List;
         s.mon_field = None;
         s.chip_hover = None;
-        s.slider = None;
-        s.slider_hover = false;
-        s.slider_drag = false;
+        s.sliders.clear();
+        s.slider_hover = None;
+        s.slider_drag = None;
     });
     changed();
 }
@@ -3059,9 +3103,9 @@ fn act(part: Part) {
                 s.monitor_menu = false;
                 s.mon_view = MonView::List;
                 s.mon_field = None;
-                s.slider = None;
-                s.slider_hover = false;
-                s.slider_drag = false;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
             });
             changed();
         }
@@ -3074,9 +3118,9 @@ fn act(part: Part) {
                 s.mon_view = MonView::List;
                 s.mon_field = None;
                 s.chip_hover = None;
-                s.slider = None;
-                s.slider_hover = false;
-                s.slider_drag = false;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
             });
             changed();
         }
@@ -3093,9 +3137,9 @@ fn act(part: Part) {
                 s.mon_hover = None;
                 s.mon_pressed = None;
                 s.chip_hover = None;
-                s.slider = None;
-                s.slider_hover = false;
-                s.slider_drag = false;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
             });
             changed();
         }
@@ -3134,8 +3178,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     (s.hover.is_some() && s.full)
                         || s.chip_hover.is_some()
                         || s.mon_hover.is_some()
-                        || s.slider_hover
-                        || s.slider_drag
+                        || s.slider_hover.is_some()
+                        || s.slider_drag.is_some()
                 })
                 .unwrap_or(false);
                 if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
@@ -3145,16 +3189,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let dragging_vol = with(|s| {
-                    if s.slider_drag
-                        && let Some(sr) = s.slider
+                    if let Some(id) = s.slider_drag
+                        && let Some(track) = slider_track(s, id)
                     {
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return Some(slider_vol(&sr.track, x));
+                        return Some((id, slider_vol(&track, x)));
                     }
                     let on = part_at(s, lp).map(Hot::Part);
                     let chip = chip_at(s, lp);
                     let mon_h = mon_hit_at(s, lp);
-                    let s_hover = slider_at(s, lp);
+                    let s_hover = slider_at(s, lp).map(|(id, _)| id);
                     let mut again = chip != s.chip_hover || mon_h != s.mon_hover || s_hover != s.slider_hover;
                     s.chip_hover = chip;
                     s.chip_pressed = s.chip_pressed.filter(|c| Some(*c) == chip);
@@ -3175,8 +3219,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     None
                 })
                 .flatten();
-                if let Some(vol) = dragging_vol {
-                    audio::config::set_volume_live(vol);
+                if let Some((id, vol)) = dragging_vol {
+                    apply_slider_live(id, vol);
                     redraw(hwnd);
                 }
                 track(hwnd, false);
@@ -3184,13 +3228,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSELEAVE => {
                 with(|s| {
-                    if s.slider_drag {
+                    if s.slider_drag.is_some() {
                         return;
                     }
                     if s.full && (s.hover.is_some() || s.pressed.is_some() || s.r_pressed.is_some())
                         || s.chip_hover.is_some()
                         || s.mon_hover.is_some()
-                        || s.slider_hover
+                        || s.slider_hover.is_some()
                     {
                         if s.full {
                             s.hover = None;
@@ -3201,7 +3245,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         s.chip_pressed = None;
                         s.mon_hover = None;
                         s.mon_pressed = None;
-                        s.slider_hover = false;
+                        s.slider_hover = None;
                         draw(hwnd, s);
                     }
                 });
@@ -3209,16 +3253,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let start_vol = with(|s| {
-                    if slider_at(s, lp)
-                        && let Some(sr) = s.slider
-                    {
-                        s.slider_drag = true;
-                        s.slider_hover = true;
+                    if let Some((id, track)) = slider_at(s, lp) {
+                        s.slider_drag = Some(id);
+                        s.slider_hover = Some(id);
                         s.pressed = None;
                         s.chip_pressed = None;
                         s.mon_pressed = None;
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return Some(slider_vol(&sr.track, x));
+                        return Some((id, slider_vol(&track, x)));
                     }
                     s.pressed = part_at(s, lp).map(Hot::Part);
                     s.chip_pressed = chip_at(s, lp);
@@ -3227,32 +3269,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     None
                 })
                 .flatten();
-                if let Some(vol) = start_vol {
+                if let Some((id, vol)) = start_vol {
                     SetCapture(hwnd);
-                    audio::config::set_volume_live(vol);
+                    apply_slider_live(id, vol);
                     redraw(hwnd);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let drag_vol = with(|s| {
-                    if !s.slider_drag {
-                        return None;
-                    }
-                    s.slider_drag = false;
-                    s.slider_hover = slider_at(s, lp);
+                let drag_end = with(|s| {
+                    let id = s.slider_drag.take()?;
+                    s.slider_hover = slider_at(s, lp).map(|(hid, _)| hid);
                     let x = (lp.0 & 0xffff) as i16 as i32;
-                    Some(s.slider.map(|sr| slider_vol(&sr.track, x)))
+                    let vol = slider_track(s, id).map(|track| slider_vol(&track, x));
+                    Some((id, vol))
                 })
                 .flatten();
-                if let Some(vol_opt) = drag_vol {
+                if let Some((id, vol_opt)) = drag_end {
                     if GetCapture() == hwnd {
                         let _ = ReleaseCapture();
                     }
                     if let Some(vol) = vol_opt {
-                        audio::config::set_volume_live(vol);
+                        apply_slider_live(id, vol);
                     }
-                    audio::config::commit_volume();
+                    commit_slider(id);
                     changed();
                     return LRESULT(0);
                 }
@@ -3283,9 +3323,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                let was_drag = with(|s| std::mem::take(&mut s.slider_drag)).unwrap_or(false);
-                if was_drag {
-                    audio::config::commit_volume();
+                let was_drag = with(|s| s.slider_drag.take()).flatten();
+                if let Some(id) = was_drag {
+                    commit_slider(id);
                     changed();
                 }
                 LRESULT(0)
@@ -3349,9 +3389,9 @@ mod tests {
             chips: Vec::new(),
             chip_hover: None,
             chip_pressed: None,
-            slider: None,
-            slider_hover: false,
-            slider_drag: false,
+            sliders: Vec::new(),
+            slider_hover: None,
+            slider_drag: None,
             hover: None,
             pressed: None,
             r_pressed: None,
@@ -3473,5 +3513,34 @@ mod tests {
         st.mon_h_buf = "1080".into();
         st.mon_hz_buf = "300".into();
         assert!(validate_mon_draft(&st).is_some());
+    }
+
+    #[test]
+    fn audio_menu_sliders_hit_test() {
+        let mut st = test_state();
+        let px = |v: i32| v;
+        let menu = audio_menu_layout(&px);
+        assert_eq!(menu.sliders.len(), 2);
+        assert_eq!(menu.sliders[0].id, SliderId::Viewer);
+        assert_eq!(menu.sliders[1].id, SliderId::Host);
+        assert_eq!(menu.chips.len(), 4);
+
+        let mut c = Canvas::offscreen(menu.size.0 + 16, menu.size.1 + 16, rgb(FILL));
+        let f = c.font(13, false);
+        let (_chips, sliders) = paint_menu(&c, &menu, POINT { x: 8, y: 8 }, &px, f, &st);
+        assert_eq!(sliders.len(), 2);
+        st.sliders = sliders;
+
+        for (expected_id, sr) in &st.sliders {
+            let cx = (sr.track.left + sr.track.right) / 2;
+            let cy = (sr.hit.top + sr.hit.bottom) / 2;
+            let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
+            let (hit_id, hit_track) = slider_at(&st, lp).expect("slider hit");
+            assert_eq!(hit_id, *expected_id);
+            assert_eq!(hit_track.left, sr.track.left);
+            assert_eq!(hit_track.right, sr.track.right);
+            assert_eq!(slider_vol(&hit_track, hit_track.left), 0);
+            assert_eq!(slider_vol(&hit_track, hit_track.right), 100);
+        }
     }
 }

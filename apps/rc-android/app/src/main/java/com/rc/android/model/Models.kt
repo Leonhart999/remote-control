@@ -174,14 +174,20 @@ data class AudioState(
     val muteHost: Boolean = false,
     val lossless: Boolean = false,
     val activeRateHz: Int = 48_000,
+    val hostVolume: Int = 100,
+    val hostLastNonzeroVol: Int = 100,
 ) {
     val displayVolume: Int
         get() = if (enabled) volume.coerceIn(0, 100) else 0
 
+    val displayHostVolume: Int
+        get() = if (muteHost) 0 else hostVolume.coerceIn(0, 100)
+
     val statusSummary: String
         get() {
+            val hostMuted = muteHost || displayHostVolume == 0
             if (!enabled || volume <= 0) {
-                return if (muteHost) "未传回本机 · 对方已静音" else "未传回本机"
+                return if (hostMuted) "未传回本机 · 对方已静音" else "未传回本机"
             }
             val parts = ArrayList<String>(4)
             parts.add(if (lossless) "无损 PCM" else "Opus")
@@ -194,7 +200,7 @@ data class AudioState(
                 }
                 parts.add(rateText)
             }
-            if (muteHost) {
+            if (hostMuted) {
                 parts.add("对方已静音")
             }
             return parts.joinToString(" · ")

@@ -386,6 +386,7 @@ async fn stream(
         tokio::runtime::Handle::current(),
         audio_paused.clone(),
         tx.audio_red_level(),
+        wtx.clone(),
     );
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone()));

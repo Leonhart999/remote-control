@@ -1,4 +1,4 @@
-//! WASAPI process/endpoint loopback capture, host speaker mute guard, and viewer audio playback.
+//! WASAPI process/endpoint loopback capture, host speaker volume guard, and viewer audio playback.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -52,7 +52,7 @@ use super::codec::{
     CODEC_OPUS, CODEC_PCM24, Decoder, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, PcmFormat,
     SAMPLE_RATE, SampleFmt, SilenceGate, decode_pcm24, encode_pcm24, normalize_lossless_rate,
 };
-use crate::log;
+use crate::{log, proto::HOST_VOL_UNCHANGED};
 
 /// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).
 const MAX_LOSSLESS_FRAME: usize = 65_536;
@@ -306,83 +306,165 @@ fn open_endpoint_loopback(
     Ok((audio_client, fmt, block_align, cur_id))
 }
 
-/// Temporarily mutes the host's default render endpoint and always restores its
-/// original mute state when disabled, switched, or dropped.
-pub struct HostMuteGuard {
-    enumerator: IMMDeviceEnumerator,
-    saved: Option<(String, bool)>,
-    want_muted: bool,
+fn normalize_host_target(target: u8) -> u8 {
+    if target <= 100 { target } else { HOST_VOL_UNCHANGED }
 }
 
-impl HostMuteGuard {
+fn scalar_to_pct(scalar: f32) -> u8 {
+    if !scalar.is_finite() {
+        return 0;
+    }
+    (scalar.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+fn pct_to_scalar(pct: u8) -> f32 {
+    (pct.min(100) as f32 / 100.0).clamp(0.0, 1.0)
+}
+
+/// Controls the host's default render endpoint volume (`0..=100%`) and always
+/// restores its original volume and mute state when reset to `HOST_VOL_UNCHANGED`,
+/// switched to another render device, or dropped.
+pub struct HostVolumeGuard {
+    enumerator: IMMDeviceEnumerator,
+    /// `(device_id, orig_muted, orig_scalar)` saved before our first modification on a device.
+    saved: Option<(String, bool, f32)>,
+    target: u8,
+    last_applied: Option<(String, u8)>,
+    last_reported: Option<(u8, bool)>,
+    apply_failed: bool,
+}
+
+impl HostVolumeGuard {
     pub fn new(enumerator: IMMDeviceEnumerator) -> Self {
-        Self { enumerator, saved: None, want_muted: false }
-    }
-
-    pub fn set_muted(&mut self, mute: bool) {
-        let prev_want = self.want_muted;
-        self.want_muted = mute;
-        if !mute {
-            self.restore();
-            return;
-        }
-        if self.saved.is_some() || prev_want {
-            return;
-        }
-        self.apply_mute();
-    }
-
-    pub fn poll(&mut self) {
-        if self.want_muted {
-            self.apply_mute();
+        Self {
+            enumerator,
+            saved: None,
+            target: HOST_VOL_UNCHANGED,
+            last_applied: None,
+            last_reported: None,
+            apply_failed: false,
         }
     }
 
-    fn apply_mute(&mut self) {
-        let Ok((dev, id)) = default_render_device(&self.enumerator) else {
-            return;
-        };
-        if let Some((prev_id, _)) = &self.saved {
-            if *prev_id == id {
-                return;
+    /// Forces the next `set_target` call to re-apply to WASAPI even if the
+    /// numeric target matches `last_applied` (e.g. viewer re-selected a level
+    /// after a local volume change on the host).
+    pub fn invalidate_applied(&mut self) {
+        self.last_applied = None;
+        self.apply_failed = false;
+    }
+
+    pub fn set_target(&mut self, target: u8) -> Option<(u8, bool)> {
+        let target = normalize_host_target(target);
+        let prev_target = self.target;
+        self.target = target;
+        if target == HOST_VOL_UNCHANGED {
+            self.apply_failed = false;
+            if prev_target == HOST_VOL_UNCHANGED && self.saved.is_none() && self.last_applied.is_none() {
+                return None;
             }
+            self.last_applied = None;
+            self.restore();
+            return self.sample_state();
+        }
+        if self.last_applied.as_ref().is_some_and(|(_, t)| *t == target) {
+            return None;
+        }
+        if self.apply_failed && prev_target == target {
+            return None;
+        }
+        self.apply_target()
+    }
+
+    pub fn poll(&mut self) -> Option<(u8, bool)> {
+        if self.target <= 100
+            && let Ok((_, id)) = default_render_device(&self.enumerator)
+            && self.last_applied.as_ref().map(|(prev_id, _)| prev_id.as_str()) != Some(id.as_str())
+        {
+            return self.apply_target();
+        }
+        self.sample_state()
+    }
+
+    fn apply_target(&mut self) -> Option<(u8, bool)> {
+        let target = self.target;
+        if target > 100 {
+            return None;
+        }
+        let Ok((dev, id)) = default_render_device(&self.enumerator) else {
+            self.apply_failed = true;
+            return None;
+        };
+        if self.saved.as_ref().is_some_and(|(prev_id, _, _)| *prev_id != id) {
             self.restore();
         }
         let Ok(vol) = (unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }) else {
-            return;
+            self.apply_failed = true;
+            return None;
         };
-        let orig = unsafe { vol.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
-        if !orig && unsafe { vol.SetMute(true, ptr::null()) }.is_err() {
-            return;
+        if self.saved.is_none() {
+            let orig_muted = unsafe { vol.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
+            let orig_scalar = unsafe { vol.GetMasterVolumeLevelScalar() }
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            self.saved = Some((id.clone(), orig_muted, orig_scalar));
         }
-        self.saved = Some((id, orig));
+        if target == 0 {
+            let _ = unsafe { vol.SetMute(true, ptr::null()) };
+        } else {
+            let _ = unsafe { vol.SetMasterVolumeLevelScalar(pct_to_scalar(target), ptr::null()) };
+            let _ = unsafe { vol.SetMute(false, ptr::null()) };
+        }
+        self.apply_failed = false;
+        self.last_applied = Some((id, target));
+        self.sample_state()
+    }
+
+    fn sample_state(&mut self) -> Option<(u8, bool)> {
+        let Ok((dev, _)) = default_render_device(&self.enumerator) else {
+            return None;
+        };
+        let Ok(vol) = (unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }) else {
+            return None;
+        };
+        let scalar = unsafe { vol.GetMasterVolumeLevelScalar() }.ok()?;
+        let muted = unsafe { vol.GetMute() }.ok()?.as_bool();
+        let state = (scalar_to_pct(scalar), muted);
+        if self.last_reported == Some(state) {
+            return None;
+        }
+        self.last_reported = Some(state);
+        Some(state)
     }
 
     pub fn restore(&mut self) {
-        let Some((id, orig_muted)) = self.saved.take() else {
+        let Some((id, orig_muted, orig_scalar)) = self.saved.take() else {
             return;
         };
-        if orig_muted {
-            return;
-        }
         let dev = unsafe { self.enumerator.GetDevice(&HSTRING::from(&id)) }
             .or_else(|_| unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) });
         if let Ok(dev) = dev
             && let Ok(vol) = unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
         {
-            let _ = unsafe { vol.SetMute(false, ptr::null()) };
+            if orig_muted {
+                let _ = unsafe { vol.SetMute(true, ptr::null()) };
+                let _ = unsafe { vol.SetMasterVolumeLevelScalar(orig_scalar.clamp(0.0, 1.0), ptr::null()) };
+            } else {
+                let _ = unsafe { vol.SetMasterVolumeLevelScalar(orig_scalar.clamp(0.0, 1.0), ptr::null()) };
+                let _ = unsafe { vol.SetMute(false, ptr::null()) };
+            }
         }
     }
 }
 
-impl Drop for HostMuteGuard {
+impl Drop for HostVolumeGuard {
     fn drop(&mut self) {
         self.restore();
     }
 }
 
 /// Best-effort unmute of the default render endpoint when an `audio-agent`
-/// child exits abnormally or is killed before `HostMuteGuard::drop` runs.
+/// child exits abnormally or is killed before `HostVolumeGuard::drop` runs.
 pub fn force_unmute_default_render() {
     let Ok(_com) = ComGuard::init() else { return };
     let Ok(enumerator) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }) else {
@@ -402,6 +484,8 @@ pub struct CaptureState {
     pub mute_host: AtomicBool,
     pub lossless: AtomicBool,
     pub max_rate_hz: AtomicU32,
+    pub host_volume: AtomicU8,
+    pub host_volume_gen: AtomicU32,
     pub red_level: Arc<AtomicU8>,
 }
 
@@ -424,20 +508,48 @@ impl CaptureState {
             mute_host: AtomicBool::new(mute_host),
             lossless: AtomicBool::new(lossless),
             max_rate_hz: AtomicU32::new(0),
+            host_volume: AtomicU8::new(if mute_host { 0 } else { HOST_VOL_UNCHANGED }),
+            host_volume_gen: AtomicU32::new(0),
             red_level,
         }
     }
+
+    fn effective_host_volume(&self) -> u8 {
+        let v = self.host_volume.load(Ordering::Relaxed);
+        if v <= 100 {
+            v
+        } else if self.mute_host.load(Ordering::Relaxed) {
+            0
+        } else {
+            HOST_VOL_UNCHANGED
+        }
+    }
+}
+
+pub enum CaptureEvent<'a> {
+    Packet { codec: u8, seq: u16, ch: u8, rate: u32, payload: &'a [u8] },
+    HostState { volume: u8, muted: bool },
 }
 
 pub struct CaptureLoop;
 
 impl CaptureLoop {
-    /// Runs the capture loop and emits encoded packets as `(codec, seq, channels, sample_rate, payload)`.
-    pub fn run(shared: &CaptureState, mut emit: impl FnMut(u8, u16, u8, u32, &[u8]) -> bool) -> Result<()> {
+    /// Runs the capture loop and emits encoded audio packets and host speaker volume/mute updates.
+    pub fn run(shared: &CaptureState, mut emit: impl FnMut(CaptureEvent<'_>) -> bool) -> Result<()> {
         let _com = ComGuard::init().context("COM init for audio capture")?;
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")?;
-        let mut mute_guard = HostMuteGuard::new(enumerator.clone());
+        let mut vol_guard = HostVolumeGuard::new(enumerator.clone());
+        let mut last_vol_gen = shared.host_volume_gen.load(Ordering::Relaxed);
+        let init_state = match vol_guard.set_target(shared.effective_host_volume()) {
+            Some(s) => Some(s),
+            None => vol_guard.poll(),
+        };
+        if let Some((volume, muted)) = init_state
+            && !emit(CaptureEvent::HostState { volume, muted })
+        {
+            return Ok(());
+        }
         let mut encoder = Encoder::new(2)?;
         let mut resampler = DownmixResampler::new();
         let mut gate = SilenceGate::new();
@@ -445,12 +557,29 @@ impl CaptureLoop {
         let mut opus_buf = [0u8; MAX_PACKET_BYTES];
         let mut pcm24_buf: Vec<u8> = Vec::new();
         let mut seq: u16 = 0;
+        let mut last_idle_poll = Instant::now();
 
         while !shared.stop.load(Ordering::Relaxed) {
-            mute_guard.set_muted(shared.mute_host.load(Ordering::Relaxed));
+            let cur_gen = shared.host_volume_gen.load(Ordering::Relaxed);
+            if cur_gen != last_vol_gen {
+                last_vol_gen = cur_gen;
+                vol_guard.invalidate_applied();
+            }
+            if let Some((volume, muted)) = vol_guard.set_target(shared.effective_host_volume())
+                && !emit(CaptureEvent::HostState { volume, muted })
+            {
+                return Ok(());
+            }
             if !shared.enabled.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
-                mute_guard.poll();
+                if last_idle_poll.elapsed() >= Duration::from_secs(1) {
+                    last_idle_poll = Instant::now();
+                    if let Some((volume, muted)) = vol_guard.poll()
+                        && !emit(CaptureEvent::HostState { volume, muted })
+                    {
+                        return Ok(());
+                    }
+                }
                 continue;
             }
 
@@ -508,7 +637,17 @@ impl CaptureLoop {
             gate.reset();
 
             'reopen: while !shared.stop.load(Ordering::Relaxed) && shared.enabled.load(Ordering::Relaxed) {
-                mute_guard.set_muted(shared.mute_host.load(Ordering::Relaxed));
+                let cur_gen = shared.host_volume_gen.load(Ordering::Relaxed);
+                if cur_gen != last_vol_gen {
+                    last_vol_gen = cur_gen;
+                    vol_guard.invalidate_applied();
+                }
+                if let Some((volume, muted)) = vol_guard.set_target(shared.effective_host_volume())
+                    && !emit(CaptureEvent::HostState { volume, muted })
+                {
+                    let _ = unsafe { audio_client.Stop() };
+                    return Ok(());
+                }
                 if shared.lossless.load(Ordering::Relaxed) != cur_lossless {
                     break 'reopen;
                 }
@@ -578,7 +717,13 @@ impl CaptureLoop {
                     if gate.check_hangover(frame, hangover_frames) {
                         if cur_lossless {
                             encode_pcm24(frame, &mut pcm24_buf);
-                            if !emit(CODEC_PCM24, seq, ch, target_rate, &pcm24_buf) {
+                            if !emit(CaptureEvent::Packet {
+                                codec: CODEC_PCM24,
+                                seq,
+                                ch,
+                                rate: target_rate,
+                                payload: &pcm24_buf,
+                            }) {
                                 let _ = unsafe { audio_client.Stop() };
                                 return Ok(());
                             }
@@ -586,7 +731,13 @@ impl CaptureLoop {
                         } else {
                             encoder.set_red_level(shared.red_level.load(Ordering::Relaxed));
                             if let Ok(len) = encoder.encode(ch, frame, &mut opus_buf) {
-                                if !emit(CODEC_OPUS, seq, ch, SAMPLE_RATE, &opus_buf[..len]) {
+                                if !emit(CaptureEvent::Packet {
+                                    codec: CODEC_OPUS,
+                                    seq,
+                                    ch,
+                                    rate: SAMPLE_RATE,
+                                    payload: &opus_buf[..len],
+                                }) {
                                     let _ = unsafe { audio_client.Stop() };
                                     return Ok(());
                                 }
@@ -602,7 +753,12 @@ impl CaptureLoop {
 
                 if last_dev_check.elapsed() >= Duration::from_secs(1) {
                     last_dev_check = Instant::now();
-                    mute_guard.poll();
+                    if let Some((volume, muted)) = vol_guard.poll()
+                        && !emit(CaptureEvent::HostState { volume, muted })
+                    {
+                        let _ = unsafe { audio_client.Stop() };
+                        return Ok(());
+                    }
                     let latest = default_render_rate(&enumerator);
                     if !using_process_loopback
                         && latest.as_ref().map(|(id, _)| id.as_str()) != cur_id.as_deref()
@@ -626,6 +782,7 @@ impl CaptureLoop {
             }
 
             let _ = unsafe { audio_client.Stop() };
+            last_idle_poll = Instant::now();
             if !shared.stop.load(Ordering::Relaxed) && shared.enabled.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -1416,6 +1573,42 @@ mod tests {
         assert_eq!(volume_gain(255), 1.0);
         assert!((volume_gain(50) - 0.25).abs() < 1e-6);
         assert!(volume_gain(20) > 0.0 && volume_gain(20) < volume_gain(50));
+    }
+
+    #[test]
+    fn host_volume_target_and_scalar_conversion() {
+        assert_eq!(normalize_host_target(0), 0);
+        assert_eq!(normalize_host_target(42), 42);
+        assert_eq!(normalize_host_target(100), 100);
+        assert_eq!(normalize_host_target(101), HOST_VOL_UNCHANGED);
+        assert_eq!(normalize_host_target(HOST_VOL_UNCHANGED), HOST_VOL_UNCHANGED);
+
+        assert_eq!(scalar_to_pct(-0.2), 0);
+        assert_eq!(scalar_to_pct(0.0), 0);
+        assert_eq!(scalar_to_pct(0.354), 35);
+        assert_eq!(scalar_to_pct(0.356), 36);
+        assert_eq!(scalar_to_pct(1.0), 100);
+        assert_eq!(scalar_to_pct(1.5), 100);
+        assert_eq!(scalar_to_pct(f32::NAN), 0);
+
+        assert_eq!(pct_to_scalar(0), 0.0);
+        assert!((pct_to_scalar(50) - 0.5).abs() < 1e-6);
+        assert_eq!(pct_to_scalar(100), 1.0);
+        assert_eq!(pct_to_scalar(200), 1.0);
+
+        let st_unmuted = CaptureState::new(false, 2, false, false);
+        assert_eq!(st_unmuted.host_volume.load(Ordering::Relaxed), HOST_VOL_UNCHANGED);
+        assert_eq!(st_unmuted.effective_host_volume(), HOST_VOL_UNCHANGED);
+
+        let st_muted = CaptureState::new(false, 2, true, false);
+        assert_eq!(st_muted.host_volume.load(Ordering::Relaxed), 0);
+        assert_eq!(st_muted.effective_host_volume(), 0);
+
+        st_unmuted.host_volume.store(65, Ordering::Relaxed);
+        assert_eq!(st_unmuted.effective_host_volume(), 65);
+        st_unmuted.host_volume.store(HOST_VOL_UNCHANGED, Ordering::Relaxed);
+        st_unmuted.mute_host.store(true, Ordering::Relaxed);
+        assert_eq!(st_unmuted.effective_host_volume(), 0);
     }
 
     #[test]

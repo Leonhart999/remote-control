@@ -177,6 +177,10 @@ pub struct Streaming {
     pub resends: bool,
 }
 
+/// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
+/// (or restore the original volume if this session previously overrode it).
+pub const HOST_VOL_UNCHANGED: u8 = 255;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioCfg {
     pub enabled: bool,
@@ -184,6 +188,8 @@ pub struct AudioCfg {
     pub mute_host: bool,
     pub lossless: bool,
     pub max_rate_hz: u32,
+    /// Target host speaker volume (`0..=100`), or `HOST_VOL_UNCHANGED` (`255`).
+    pub host_volume: u8,
 }
 
 impl Default for AudioCfg {
@@ -194,6 +200,7 @@ impl Default for AudioCfg {
             mute_host: false,
             lossless: false,
             max_rate_hz: 48_000,
+            host_volume: HOST_VOL_UNCHANGED,
         }
     }
 }
@@ -537,6 +544,11 @@ pub enum Msg {
     WatchWindows {
         mode: u8,
     },
+    /// Host -> viewer: current host speaker volume (`0..=100`) and mute flag.
+    HostAudioState {
+        volume: u8,
+        muted: bool,
+    },
 }
 
 struct W(Vec<u8>);
@@ -724,6 +736,7 @@ impl Msg {
             Msg::Audio(_) => 80,
             Msg::VirtualDisplayError { .. } => 81,
             Msg::WatchWindows { .. } => 82,
+            Msg::HostAudioState { .. } => 83,
         }
     }
 
@@ -978,11 +991,17 @@ impl Msg {
                 w.long_str(message);
             }
             Msg::Audio(c) => {
+                let host_vol = if c.host_volume <= 100 {
+                    c.host_volume
+                } else {
+                    HOST_VOL_UNCHANGED
+                };
                 w.u8(c.enabled as u8)
                     .u8(c.channels.clamp(1, 2))
                     .u8(c.mute_host as u8)
                     .u8(c.lossless as u8)
-                    .u32(c.max_rate_hz);
+                    .u32(c.max_rate_hz)
+                    .u8(host_vol);
             }
             Msg::InputTick { ms } => {
                 w.u32(*ms);
@@ -992,6 +1011,9 @@ impl Msg {
             }
             Msg::WatchWindows { mode } => {
                 w.u8(*mode);
+            }
+            Msg::HostAudioState { volume, muted } => {
+                w.u8((*volume).min(100)).u8(*muted as u8);
             }
         }
         let len = (w.0.len() - 4) as u32;
@@ -1289,17 +1311,40 @@ impl Msg {
                 status: r.u8()?,
                 error: r.long_str()?,
             },
-            80 => Msg::Audio(AudioCfg {
-                enabled: r.u8()? != 0,
-                channels: r.u8()?.clamp(1, 2),
-                mute_host: r.u8()? != 0,
-                lossless: r.u8().unwrap_or(0) != 0,
-                max_rate_hz: r.u32().unwrap_or(0),
-            }),
+            80 => {
+                let enabled = r.u8()? != 0;
+                let channels = r.u8()?.clamp(1, 2);
+                let mute_host = r.u8()? != 0;
+                let lossless = r.u8().unwrap_or(0) != 0;
+                let max_rate_hz = r.u32().unwrap_or(0);
+                let host_volume = match r.u8() {
+                    Ok(v) if v <= 100 => v,
+                    Ok(_) => HOST_VOL_UNCHANGED,
+                    Err(_) => {
+                        if mute_host {
+                            0
+                        } else {
+                            HOST_VOL_UNCHANGED
+                        }
+                    }
+                };
+                Msg::Audio(AudioCfg {
+                    enabled,
+                    channels,
+                    mute_host,
+                    lossless,
+                    max_rate_hz,
+                    host_volume,
+                })
+            }
             81 => Msg::VirtualDisplayError {
                 message: r.long_str()?,
             },
             82 => Msg::WatchWindows { mode: r.u8()? },
+            83 => Msg::HostAudioState {
+                volume: r.u8()?.min(100),
+                muted: r.u8()? != 0,
+            },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1408,6 +1453,25 @@ mod tests {
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
             Msg::WatchWindows { mode: WIN_WATCH_OFF },
             Msg::WatchWindows { mode: WIN_WATCH_FULL },
+            Msg::Audio(AudioCfg::default()),
+            Msg::Audio(AudioCfg {
+                enabled: true,
+                channels: 2,
+                mute_host: false,
+                lossless: true,
+                max_rate_hz: 96_000,
+                host_volume: 42,
+            }),
+            Msg::Audio(AudioCfg {
+                enabled: false,
+                channels: 1,
+                mute_host: true,
+                lossless: false,
+                max_rate_hz: 48_000,
+                host_volume: 0,
+            }),
+            Msg::HostAudioState { volume: 65, muted: false },
+            Msg::HostAudioState { volume: 0, muted: true },
             Msg::CursorShape {
                 id: 3,
                 image: CursorImage {

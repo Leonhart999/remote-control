@@ -90,6 +90,7 @@ pub struct AudioHook {
     pub build_cfg: Arc<dyn Fn() -> AudioCfg + Send + Sync>,
     pub runtime: Arc<crate::audio::AudioRuntime>,
     pub on_active_rate: Arc<dyn Fn(u32) + Send + Sync>,
+    pub on_host_audio_state: Arc<dyn Fn(u8, bool) + Send + Sync>,
 }
 
 #[derive(Serialize)]
@@ -1271,6 +1272,9 @@ async fn run_session(
                 Msg::VirtualDisplayError { message } => {
                     cb.on_vdisplay_error(&message);
                 }
+                Msg::HostAudioState { volume, muted } => {
+                    (peer.audio.on_host_audio_state)(volume, muted);
+                }
                 Msg::Ping { t_us } => {
                     let _ = tasks.out_tx.send(Msg::Pong { t_us });
                 }
@@ -1645,6 +1649,7 @@ mod tests {
                 build_cfg: Arc::new(AudioCfg::default),
                 runtime: Arc::new(crate::audio::AudioRuntime::new(true, 100)),
                 on_active_rate: Arc::new(|_| {}),
+                on_host_audio_state: Arc::new(|_, _| {}),
             },
             away: Arc::new(AtomicBool::new(false)),
         };

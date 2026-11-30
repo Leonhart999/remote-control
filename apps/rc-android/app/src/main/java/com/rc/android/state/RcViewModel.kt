@@ -86,6 +86,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val audioPlayer = AudioPlayer()
     private val pendingLiveVolume = AtomicInteger(-1)
     private val liveVolumeScheduled = AtomicBoolean(false)
+    private val pendingLiveHostVolume = AtomicInteger(-1)
+    private val liveHostVolumeScheduled = AtomicBoolean(false)
 
     @Volatile
     private var appInForeground = true
@@ -530,6 +532,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun disconnectAndReturnToDevices() {
         decoder.resetSession()
         audioPlayer.stopAndRelease()
+        pendingLiveVolume.set(-1)
+        pendingLiveHostVolume.set(-1)
         ioExecutor.execute { RcNative.nativeDisconnect() }
         _ui.update {
             it.copy(
@@ -789,12 +793,78 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    fun setAudioMuteHost(mute: Boolean) {
-        val cur = _ui.value.audio
-        if (cur.muteHost == mute) return
-        val next = cur.copy(muteHost = mute)
-        _ui.update { it.copy(audio = next) }
-        audioExecutor.execute { RcNative.nativeSetAudioOptions(next.muteHost, next.lossless, next.channels) }
+    fun setHostAudioVolume(volume: Int, commit: Boolean) {
+        val v = volume.coerceIn(0, 100)
+        _ui.update { st ->
+            val cur = st.audio
+            val nextLastNz = if (v > 0) v else cur.hostLastNonzeroVol
+            st.copy(
+                audio = cur.copy(
+                    muteHost = v == 0,
+                    hostVolume = v,
+                    hostLastNonzeroVol = nextLastNz,
+                ),
+            )
+        }
+        if (commit) {
+            pendingLiveHostVolume.set(-1)
+            audioExecutor.execute { RcNative.nativeSetHostAudioVolume(v, true) }
+        } else {
+            pendingLiveHostVolume.set(v)
+            if (liveHostVolumeScheduled.compareAndSet(false, true)) {
+                audioExecutor.execute {
+                    try {
+                        while (true) {
+                            val latest = pendingLiveHostVolume.getAndSet(-1)
+                            if (latest < 0) break
+                            RcNative.nativeSetHostAudioVolume(latest, false)
+                        }
+                    } finally {
+                        liveHostVolumeScheduled.set(false)
+                        if (pendingLiveHostVolume.get() >= 0 && liveHostVolumeScheduled.compareAndSet(false, true)) {
+                            audioExecutor.execute {
+                                try {
+                                    while (true) {
+                                        val latest = pendingLiveHostVolume.getAndSet(-1)
+                                        if (latest < 0) break
+                                        RcNative.nativeSetHostAudioVolume(latest, false)
+                                    }
+                                } finally {
+                                    liveHostVolumeScheduled.set(false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleHostAudioMute() {
+        pendingLiveHostVolume.set(-1)
+        _ui.update { st ->
+            val cur = st.audio
+            val curDisp = cur.displayHostVolume
+            if (curDisp > 0) {
+                st.copy(
+                    audio = cur.copy(
+                        muteHost = true,
+                        hostVolume = 0,
+                        hostLastNonzeroVol = curDisp,
+                    ),
+                )
+            } else {
+                val restore = cur.hostLastNonzeroVol.coerceIn(1, 100)
+                st.copy(
+                    audio = cur.copy(
+                        muteHost = false,
+                        hostVolume = restore,
+                        hostLastNonzeroVol = restore,
+                    ),
+                )
+            }
+        }
+        audioExecutor.execute { RcNative.nativeToggleHostAudioMute() }
     }
 
     fun setAudioLossless(lossless: Boolean) {
@@ -1343,14 +1413,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         val muteHost = o.optBoolean("muteHost", false)
         val lossless = o.optBoolean("lossless", false)
         val activeRateHz = o.optInt("activeRateHz", 48_000).coerceAtLeast(0)
+        val hostVolume = o.optInt("hostVolume", if (muteHost) 0 else 100).coerceIn(0, 100)
+        val hostLastNonzeroVol = o.optInt("hostLastNonzeroVol", 100).coerceIn(1, 100)
         val next = AudioState(
             enabled = enabled,
             volume = volume,
             lastNonzeroVol = lastNonzeroVol,
             channels = channels,
-            muteHost = muteHost,
+            muteHost = muteHost || hostVolume == 0,
             lossless = lossless,
             activeRateHz = activeRateHz,
+            hostVolume = hostVolume,
+            hostLastNonzeroVol = hostLastNonzeroVol,
         )
         _ui.update { it.copy(audio = next) }
         if (!enabled || volume <= 0) {

@@ -676,6 +676,28 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAudioO
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetHostAudioVolume(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    volume: jint,
+    commit: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_host_audio_volume(volume, commit != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeToggleHostAudioMute(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+) {
+    if let Some(eng) = get_engine() {
+        eng.toggle_host_audio_mute();
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSelectMonitor(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,

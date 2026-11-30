@@ -558,6 +558,9 @@ fn spawn_ctrl_read(
                         c.on_offer(seq);
                     }
                 }
+                Msg::HostAudioState { volume, muted } => {
+                    crate::audio::config::on_host_audio_state(volume, muted);
+                }
                 _ => {}
             }
         }

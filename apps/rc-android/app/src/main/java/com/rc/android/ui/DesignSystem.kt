@@ -835,21 +835,21 @@ fun QualitySegmentedRow(
     }
 }
 
-private val AudioHostMuteOptions = listOf(0 to "正常出声", 1 to "静音")
 private val AudioQualityOptions = listOf(0 to "标准", 1 to "无损")
 private val AudioChannelOptions = listOf(2 to "立体声", 1 to "单声道")
 
 /**
  * Audio playback controls inside the Fullscreen `⋯` popover:
- * status header, mute button + thin iOS-style volume slider, and three segmented rows
- * (host speaker mute, Opus/lossless PCM, stereo/mono).
+ * status header, two labeled volume sliders (local playback + host speaker),
+ * and two segmented rows (Opus/lossless PCM, stereo/mono).
  */
 @Composable
 fun AudioSettingsSection(
     audio: AudioState,
     onToggleEnabled: () -> Unit,
     onSetVolume: (Int, Boolean) -> Unit,
-    onSetMuteHost: (Boolean) -> Unit,
+    onToggleHostMute: () -> Unit,
+    onSetHostVolume: (Int, Boolean) -> Unit,
     onSetLossless: (Boolean) -> Unit,
     onSetChannels: (Int) -> Unit,
     compact: Boolean = false,
@@ -858,8 +858,11 @@ fun AudioSettingsSection(
     val c = RcThemeColors.current
     val haptics = LocalHapticFeedback.current
     val currentOnSetVolume by rememberUpdatedState(onSetVolume)
+    val currentOnSetHostVolume by rememberUpdatedState(onSetHostVolume)
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(audio.displayVolume / 100f) }
+    var hostDragging by remember { mutableStateOf(false) }
+    var hostDragFraction by remember { mutableFloatStateOf(audio.displayHostVolume / 100f) }
 
     val shownVolume = if (dragging) {
         (dragFraction * 100f).roundToInt().coerceIn(0, 100)
@@ -873,9 +876,25 @@ fun AudioSettingsSection(
     }
     val audioActive = if (dragging) shownVolume > 0 else (audio.enabled && audio.volume > 0)
 
+    val shownHostVolume = if (hostDragging) {
+        (hostDragFraction * 100f).roundToInt().coerceIn(0, 100)
+    } else {
+        audio.displayHostVolume
+    }
+    val activeHostFraction = if (hostDragging) {
+        hostDragFraction.coerceIn(0f, 1f)
+    } else {
+        (audio.displayHostVolume / 100f).coerceIn(0f, 1f)
+    }
+    val hostActive = if (hostDragging) {
+        shownHostVolume > 0
+    } else {
+        !audio.muteHost && audio.displayHostVolume > 0
+    }
+
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 11.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -899,82 +918,139 @@ fun AudioSettingsSection(
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .liquidPress(pressedScale = 0.88f, onClick = onToggleEnabled),
-                contentAlignment = Alignment.Center,
+        Column(verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp)) {
+            Text(
+                text = "传回本机",
+                color = RcInk.secondary,
+                fontSize = if (compact) 11.5.sp else 12.sp,
+                fontWeight = FontWeight.Normal,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = if (audioActive) {
-                        Icons.AutoMirrored.Rounded.VolumeUp
-                    } else {
-                        Icons.AutoMirrored.Rounded.VolumeOff
-                    },
-                    contentDescription = if (audioActive) "关闭本机声音" else "开启本机声音",
-                    tint = if (audioActive) RcInk.primary else RcInk.secondary,
-                    modifier = Modifier.size(20.dp),
-                )
-                if (audio.muteHost) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 3.dp, end = 3.dp)
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFFF9F0A)),
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .liquidPress(pressedScale = 0.88f, onClick = onToggleEnabled),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (audioActive) {
+                            Icons.AutoMirrored.Rounded.VolumeUp
+                        } else {
+                            Icons.AutoMirrored.Rounded.VolumeOff
+                        },
+                        contentDescription = if (audioActive) "关闭本机声音" else "开启本机声音",
+                        tint = if (audioActive) RcInk.primary else RcInk.secondary,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
-            }
 
-            AudioVolumeSlider(
-                fraction = activeFraction,
-                dragging = dragging,
-                accentColor = c.accent,
-                onDragStart = { frac ->
-                    dragging = true
-                    dragFraction = frac
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
-                },
-                onDragMove = { frac, volChanged ->
-                    dragFraction = frac
-                    if (volChanged) {
+                AudioVolumeSlider(
+                    fraction = activeFraction,
+                    dragging = dragging,
+                    accentColor = c.accent,
+                    onDragStart = { frac ->
+                        dragging = true
+                        dragFraction = frac
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
-                    }
-                },
-                onDragEnd = { frac ->
-                    dragging = false
-                    dragFraction = frac
-                    currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), true)
-                },
-                modifier = Modifier.weight(1f),
-            )
+                    },
+                    onDragMove = { frac, volChanged ->
+                        dragFraction = frac
+                        if (volChanged) {
+                            currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
+                        }
+                    },
+                    onDragEnd = { frac ->
+                        dragging = false
+                        dragFraction = frac
+                        currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), true)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
 
-            Text(
-                text = "${shownVolume}%",
-                color = RcInk.primary,
-                fontSize = 13.sp,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                textAlign = TextAlign.End,
-                maxLines = 1,
-                modifier = Modifier.width(38.dp),
-            )
+                Text(
+                    text = "${shownVolume}%",
+                    color = RcInk.primary,
+                    fontSize = 13.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    modifier = Modifier.width(38.dp),
+                )
+            }
         }
 
-        QualitySegmentedRow(
-            title = "对方扬声器",
-            options = AudioHostMuteOptions,
-            selectedValue = if (audio.muteHost) 1 else 0,
-            compact = compact,
-            onSelect = { onSetMuteHost(it == 1) },
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp)) {
+            Text(
+                text = "对方扬声器",
+                color = RcInk.secondary,
+                fontSize = if (compact) 11.5.sp else 12.sp,
+                fontWeight = FontWeight.Normal,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .liquidPress(pressedScale = 0.88f, onClick = onToggleHostMute),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (hostActive) {
+                            Icons.AutoMirrored.Rounded.VolumeUp
+                        } else {
+                            Icons.AutoMirrored.Rounded.VolumeOff
+                        },
+                        contentDescription = if (hostActive) "静音对方扬声器" else "恢复对方扬声器",
+                        tint = if (hostActive) RcInk.primary else Color(0xFFFF9F0A),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                AudioVolumeSlider(
+                    fraction = activeHostFraction,
+                    dragging = hostDragging,
+                    accentColor = c.accent,
+                    onDragStart = { frac ->
+                        hostDragging = true
+                        hostDragFraction = frac
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currentOnSetHostVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
+                    },
+                    onDragMove = { frac, volChanged ->
+                        hostDragFraction = frac
+                        if (volChanged) {
+                            currentOnSetHostVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
+                        }
+                    },
+                    onDragEnd = { frac ->
+                        hostDragging = false
+                        hostDragFraction = frac
+                        currentOnSetHostVolume((frac * 100f).roundToInt().coerceIn(0, 100), true)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+
+                Text(
+                    text = "${shownHostVolume}%",
+                    color = RcInk.primary,
+                    fontSize = 13.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    modifier = Modifier.width(38.dp),
+                )
+            }
+        }
 
         QualitySegmentedRow(
             title = "音质",
