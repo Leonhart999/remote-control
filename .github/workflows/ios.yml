@@ -20,13 +20,13 @@ on:
 
 jobs:
   ios:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios,x86_64-apple-ios
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -37,6 +37,8 @@ jobs:
         run: cargo test -p rc-ios
 
       - name: Build RcCore.xcframework (Rust engine)
+        env:
+          IOS_SIM_TARGET: x86_64-apple-ios
         run: bash apps/rc-ios/scripts/build-core.sh
 
       - name: Generate Xcode project
