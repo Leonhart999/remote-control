@@ -68,6 +68,8 @@ pub struct Options {
     /// Answer LAN discovery and look for devices on the LAN.
     pub lan: bool,
     pub pipe: PipeConfig,
+    /// Own the SudoVDA virtual display manager (true for helper/lobby/host; false for short-lived CLI/tests).
+    pub manage_vdisplays: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +290,8 @@ struct Shared {
     watching: Mutex<BTreeSet<Vec<RelayUrl>>>,
     /// No own relay answers: the public relays are in the endpoint's map.
     fallback: std::sync::atomic::AtomicBool,
+    /// Host virtual display manager (present when `opts.manage_vdisplays` is true).
+    vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
 }
 
 #[derive(Clone)]
@@ -1569,6 +1573,13 @@ impl Node {
             relay_up: BTreeMap::new(),
             handoff_host,
         };
+        let vdisplay = opts.manage_vdisplays.then(|| {
+            crate::vdisplay::VirtualDisplayManager::new(
+                me.to_string(),
+                crate::vdisplay::config_path(&opts.key),
+                None,
+            )
+        });
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             detoured: detoured.into(),
             meets: Mutex::default(),
@@ -1580,7 +1591,20 @@ impl Node {
             resync: Mutex::default(),
             watching: Mutex::default(),
             fallback: Default::default(),
+            vdisplay,
         });
+        if let Some(vd) = &sh.vdisplay {
+            let weak = Arc::downgrade(&sh);
+            vd.set_on_change(Arc::new(move || {
+                if let Some(sh) = weak.upgrade() {
+                    sh.changed();
+                }
+            }));
+            let vd_restore = vd.clone();
+            let _ = std::thread::Builder::new()
+                .name("vdisplay-restore".into())
+                .spawn(move || vd_restore.restore_persistent());
+        }
         {
             // One after the other, not all at once (public relays rate-limit
             // a burst): devices met before first, deleted ones last.
@@ -1606,6 +1630,12 @@ impl Node {
         Ok(Node { sh })
     }
 
+    /// Returns the host's virtual display manager when enabled on this node.
+    #[allow(dead_code)]
+    pub fn vdisplay(&self) -> Option<crate::vdisplay::VirtualDisplayManager> {
+        self.sh.vdisplay.clone()
+    }
+
     /// Goes offline for good (the service takes over): sessions end, the
     /// endpoint closes, the device key is free for another process.
     pub async fn stop(&self) {
@@ -1623,6 +1653,9 @@ impl Node {
     /// transient state to `handoff.txt`, closes peers/sessions with
     /// `CLOSE_HANDOFF`, keeps own-relay guests/invites, and frees `IdLock`.
     pub async fn stop_for_handoff(&self) {
+        if let Some(vd) = &self.sh.vdisplay {
+            vd.shutdown(true);
+        }
         {
             let st = self.sh.st.lock().unwrap();
             if let Err(e) = save_handoff(&handoff_path(&self.sh.opts.key), &st) {
@@ -1693,6 +1726,15 @@ impl Node {
         }
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
         self.sh.close_endpoint(left).await;
+        if let Some(vd) = &self.sh.vdisplay {
+            // In service mode, helper stops on user switch / logoff are followed
+            // by a new helper within ~0.5s: keeping displays alive avoids flicker
+            // and lets the new helper renew the 3s watchdog; on real service stop
+            // SudoVDA's 3s watchdog auto-cleans them. On shutdown or non-service
+            // exit, remove immediately.
+            let keep = self.sh.opts.service && code != net::CLOSE_SHUTDOWN;
+            vd.shutdown(keep);
+        }
     }
 
     /// One request from the lobby (see the module comment and `lobby`).
@@ -1756,6 +1798,21 @@ impl Node {
                 self.sh.st.lock().unwrap().suggest = None;
                 Ok(String::new())
             }
+            "vdisplay-status" => self.vdisplay_status(),
+            "vdisplay-list" => self.vdisplay_list(),
+            "vdisplay-add" => match (
+                f.get(1).and_then(|s| s.parse::<u16>().ok()),
+                f.get(2).and_then(|s| s.parse::<u16>().ok()),
+            ) {
+                (Some(w), Some(h)) => {
+                    let hz: u16 = f.get(3).and_then(|s| s.parse().ok()).unwrap_or(crate::vdisplay::DEFAULT_HZ);
+                    self.vdisplay_add(w, h, hz)
+                }
+                _ => Err(anyhow!("bad dimensions")),
+            },
+            "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
+            "vdisplay-install" => self.vdisplay_install(),
+            "vdisplay-uninstall" => self.vdisplay_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
         self.sh.changed();
@@ -1878,7 +1935,74 @@ impl Node {
         for r in rows {
             out += &r;
         }
+        if let Some(vd) = &sh.vdisplay {
+            let (state, err) = format_driver_state(&vd.driver_state());
+            let (lw, lh, lhz) = vd.last_local_spec();
+            out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
+            for d in vd.list() {
+                out += &format_vdisp_row(&d);
+            }
+        }
         out
+    }
+
+    fn vdisplay_mgr(&self) -> Result<&crate::vdisplay::VirtualDisplayManager> {
+        self.sh
+            .vdisplay
+            .as_ref()
+            .ok_or_else(|| anyhow!("virtual display manager is disabled on this node"))
+    }
+
+    fn vdisplay_status(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let (state, err) = format_driver_state(&vd.refresh_driver_state());
+        let count = vd.list().len();
+        let (lw, lh, lhz) = vd.last_local_spec();
+        Ok(format!("{state}\t{count}\t{lw}\t{lh}\t{lhz}\t{err}"))
+    }
+
+    fn vdisplay_list(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let mut out = String::new();
+        for d in vd.list() {
+            out += &format_vdisp_row(&d);
+        }
+        Ok(out)
+    }
+
+    fn vdisplay_add(&self, w: u16, h: u16, hz: u16) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let info = vd.add_persistent(w, h, hz)?;
+        Ok(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            info.slot, info.id, info.device_name, info.width, info.height, info.hz
+        ))
+    }
+
+    fn vdisplay_close(&self, target: &str) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(anyhow!("missing virtual display slot or id"));
+        }
+        let removed = if let Ok(slot) = target.parse::<u8>() {
+            vd.close_by_slot(slot)?
+        } else {
+            vd.close_by_id(target)?
+        };
+        Ok(format!("{}\t{}", removed.slot, removed.id))
+    }
+
+    fn vdisplay_install(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        vd.install_driver()?;
+        Ok(String::new())
+    }
+
+    fn vdisplay_uninstall(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        vd.uninstall_driver()?;
+        Ok(String::new())
     }
 
     fn issue_code(&self) -> Result<String> {
@@ -2249,6 +2373,39 @@ fn relay_error(e: anyhow::Error) -> anyhow::Error {
             anyhow!("{prefix}{e:#}")
         }
     }
+}
+
+fn format_driver_state(s: &crate::vdisplay::DriverState) -> (&'static str, String) {
+    match s {
+        crate::vdisplay::DriverState::Installed => ("installed", String::new()),
+        crate::vdisplay::DriverState::NotInstalled => ("not_installed", String::new()),
+        crate::vdisplay::DriverState::Installing => ("installing", String::new()),
+        crate::vdisplay::DriverState::Failed(msg) => ("failed", msg.replace(['\t', '\r', '\n'], " ")),
+    }
+}
+
+fn format_vdisp_row(d: &crate::vdisplay::VirtualDisplayInfo) -> String {
+    let (src_kind, src_name) = match &d.source {
+        crate::vdisplay::DisplaySource::Local => ("local", String::new()),
+        crate::vdisplay::DisplaySource::Remote { peer_name, .. } => {
+            ("remote", peer_name.replace(['\t', '\r', '\n'], " "))
+        }
+    };
+    let expires = d.expires_in_secs().map(|s| s.to_string()).unwrap_or_default();
+    format!(
+        "vdisp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        d.slot,
+        d.id,
+        d.device_name,
+        d.width,
+        d.height,
+        d.hz,
+        d.dpi_percent,
+        d.kind.as_str(),
+        src_kind,
+        src_name,
+        expires,
+    )
 }
 
 /// One `dev` line of the snapshot.
@@ -2783,7 +2940,9 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         return log!("desktop connection from {}: no control stream", remote.fmt_short());
     };
     let hello = match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await {
-        Ok(Ok(Msg::Hello { max_kbps, fps, caps, proof, quality })) => (host::Hello { max_kbps, fps, caps, quality }, proof),
+        Ok(Ok(Msg::Hello { max_kbps, fps, caps, proof, quality, vdisplay })) => {
+            (host::Hello { max_kbps, fps, caps, quality, vdisplay }, proof)
+        }
         _ => {
             conn.close(net::CLOSE_NOT_MET.into(), b"expected hello");
             return;
@@ -2807,7 +2966,18 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     };
     log!("{name} ({}) controls this computer now", device.fmt_short());
     sh.changed();
-    let r = host::session(conn.clone(), send, recv, hello.0, sh.opts.pipe, sh.opts.service).await;
+    let r = host::session(
+        conn.clone(),
+        send,
+        recv,
+        hello.0,
+        sh.opts.pipe,
+        sh.opts.service,
+        device.to_string(),
+        name.clone(),
+        sh.vdisplay.clone(),
+    )
+    .await;
     match r {
         Ok(()) => log!("{name} left"),
         Err(e) => log!("session with {name} ended: {e:#}"),

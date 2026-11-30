@@ -50,6 +50,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
@@ -111,6 +113,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
@@ -129,6 +133,9 @@ fun HubScreen(
     onEnterFullscreen: () -> Unit,
     onFocusWindow: (RunningWindowItem) -> Unit,
     onSelectMonitor: (Int) -> Unit,
+    onOpenCreateVirtualDisplay: () -> Unit,
+    onCloseVirtualDisplay: (String) -> Unit,
+    onInstallVirtualDisplayDriver: () -> Unit,
     onReconnect: () -> Unit,
     onToggleOrientation: () -> Unit,
     onSurfaceReady: (Surface) -> Unit,
@@ -206,12 +213,19 @@ fun HubScreen(
         val compactBar = sideBySide && maxHeight < 520.dp
 
         Column(modifier = Modifier.fillMaxSize().glassBackdropSource(glassBackdrop)) {
+            val showSpacesPill = state.sessionPhase == SessionPhase.Connected || state.monitors.isNotEmpty()
+            val canCreateVirtual = state.sessionPhase == SessionPhase.Connected &&
+                state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS
             if (sideBySide) {
                 WideHubTopBar(
                     state = state,
                     compact = compactBar,
+                    showSpacesPill = showSpacesPill,
+                    canCreateVirtual = canCreateVirtual,
                     onBackToDevices = onBackToDevices,
                     onSelectMonitor = onSelectMonitor,
+                    onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                    onCloseVirtualDisplay = onCloseVirtualDisplay,
                     onToggleOrientation = onToggleOrientation,
                 )
             } else {
@@ -220,12 +234,15 @@ fun HubScreen(
                     onBackToDevices = onBackToDevices,
                     onToggleOrientation = onToggleOrientation,
                 )
-                if (state.monitors.size > 1) {
+                if (showSpacesPill) {
                     Box(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp), contentAlignment = Alignment.Center) {
                         MonitorSpacesPill(
                             monitors = state.monitors,
                             currentIndex = state.currentMonitorIndex,
+                            canCreate = canCreateVirtual,
                             onSelect = onSelectMonitor,
+                            onOpenCreate = onOpenCreateVirtualDisplay,
+                            onCloseVirtual = onCloseVirtualDisplay,
                         )
                     }
                 }
@@ -269,6 +286,8 @@ fun HubScreen(
                     state = state,
                     cornerRadius = tvRadius,
                     onEnterFullscreen = onEnterFullscreen,
+                    onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                    onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
                     onReconnect = onReconnect,
                     onSurfaceReady = onSurfaceReady,
                     onSurfaceDestroyed = onSurfaceDestroyed,
@@ -394,8 +413,12 @@ private fun PortraitHubTopBar(
 private fun WideHubTopBar(
     state: RcUiState,
     compact: Boolean,
+    showSpacesPill: Boolean,
+    canCreateVirtual: Boolean,
     onBackToDevices: () -> Unit,
     onSelectMonitor: (Int) -> Unit,
+    onOpenCreateVirtualDisplay: () -> Unit,
+    onCloseVirtualDisplay: (String) -> Unit,
     onToggleOrientation: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -461,11 +484,15 @@ private fun WideHubTopBar(
         }
 
         // Inline compact full-pill monitor switcher aligned over the left desktop video
-        if (state.monitors.size > 1) {
+        if (showSpacesPill) {
             MonitorSpacesPill(
                 monitors = state.monitors,
                 currentIndex = state.currentMonitorIndex,
+                canCreate = canCreateVirtual,
                 onSelect = onSelectMonitor,
+                onOpenCreate = onOpenCreateVirtualDisplay,
+                onCloseVirtual = onCloseVirtualDisplay,
+                modifier = Modifier.weight(1f, fill = false),
             )
         }
 
@@ -482,14 +509,16 @@ private fun WideHubTopBar(
 }
 
 /**
- * 1:1 HTML .spaces-pill: compact, centered, full-rounded pill capsule (`999dp`),
- * NOT a stretched full-width bar. Auto-hidden when only 1 monitor exists.
+ * Compact centered full-rounded pill capsule (`999dp`) for monitors + `＋` create virtual display button.
  */
 @Composable
 private fun MonitorSpacesPill(
     monitors: List<MonitorInfo>,
     currentIndex: Int,
+    canCreate: Boolean,
     onSelect: (Int) -> Unit,
+    onOpenCreate: () -> Unit,
+    onCloseVirtual: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
@@ -524,7 +553,7 @@ private fun MonitorSpacesPill(
                 modifier = segMod
                     .height(30.dp)
                     .liquidPress(pressedScale = 0.95f) { onSelect(m.index) }
-                    .padding(horizontal = 14.dp),
+                    .padding(start = 12.dp, end = if (m.isVirtual && m.id.isNotEmpty()) 6.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -535,6 +564,15 @@ private fun MonitorSpacesPill(
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
+                if (m.isVirtual && m.kindLabel.isNotEmpty()) {
+                    Text(
+                        text = m.kindLabel,
+                        color = (if (active) c.label else c.label2).copy(alpha = 0.65f),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                    )
+                }
                 if (m.shortRes.isNotEmpty()) {
                     Text(
                         text = m.shortRes,
@@ -544,7 +582,40 @@ private fun MonitorSpacesPill(
                         maxLines = 1,
                     )
                 }
+                if (m.isVirtual && m.id.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x1CFFFFFF))
+                            .liquidPress(pressedScale = 0.88f) { onCloseVirtual(m.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭虚拟屏",
+                            tint = (if (active) c.label else c.label2).copy(alpha = 0.85f),
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
             }
+        }
+
+        Box(
+            modifier = Modifier
+                .alpha(if (canCreate) 1f else 0.4f)
+                .size(30.dp)
+                .clip(pillShape)
+                .liquidPress(enabled = canCreate, pressedScale = 0.9f, onClick = onOpenCreate),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = "新建虚拟屏",
+                tint = c.label2,
+                modifier = Modifier.size(17.dp),
+            )
         }
     }
 }
@@ -554,6 +625,8 @@ private fun HubLiveDesktop(
     state: RcUiState,
     cornerRadius: Dp,
     onEnterFullscreen: () -> Unit,
+    onOpenCreateVirtualDisplay: () -> Unit,
+    onInstallVirtualDisplayDriver: () -> Unit,
     onReconnect: () -> Unit,
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
@@ -561,12 +634,13 @@ private fun HubLiveDesktop(
 ) {
     val c = RcThemeColors.current
     val isLive = state.sessionPhase == SessionPhase.Connected
+    val noDisplay = state.hintCode == HINT_NO_DISPLAY
     val shape = RoundedCornerShape(cornerRadius)
 
     Box(
         modifier = modifier
             .liquidPress(
-                enabled = isLive,
+                enabled = isLive && !noDisplay,
                 pressedScale = 0.99f,
                 onClick = onEnterFullscreen,
             )
@@ -590,7 +664,7 @@ private fun HubLiveDesktop(
             )
 
             // Minimal top-right translucent fullscreen affordance (zero visual clutter over desktop)
-            if (isLive && state.hasFirstFrame) {
+            if (isLive && state.hasFirstFrame && !noDisplay) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -647,7 +721,15 @@ private fun HubLiveDesktop(
                             }
 
                             SessionPhase.Connected -> {
-                                if (state.hintCode != 0) {
+                                if (state.hintCode == HINT_NO_DISPLAY) {
+                                    NoDisplayHintContent(
+                                        vdriverStatus = state.vdriverStatus,
+                                        vdriverError = state.vdriverError,
+                                        compact = true,
+                                        onInstallDriver = onInstallVirtualDisplayDriver,
+                                        onOpenCreate = onOpenCreateVirtualDisplay,
+                                    )
+                                } else if (state.hintCode != 0) {
                                     Text(
                                         text = state.hintMessage,
                                         color = c.warn,

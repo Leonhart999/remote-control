@@ -54,6 +54,16 @@ pub const HINT_UAC: u8 = 2;
 pub const HINT_LOCKED: u8 = 3;
 pub const HINT_NO_SAS: u8 = 10;
 
+pub const VDISP_KIND_NONE: u8 = 0;
+pub const VDISP_KIND_PERSISTENT: u8 = 1;
+pub const VDISP_KIND_TEMP: u8 = 2;
+pub const VDISP_KIND_AUTO: u8 = 3;
+
+pub const VDRIVER_NOT_INSTALLED: u8 = 0;
+pub const VDRIVER_INSTALLING: u8 = 1;
+pub const VDRIVER_INSTALLED: u8 = 2;
+pub const VDRIVER_FAILED: u8 = 3;
+
 pub const MAX_CURSOR_SIDE: u16 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -237,15 +247,79 @@ pub struct HostStats {
     pub size_max_pct: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VdisplaySpec {
+    pub width: u16,
+    pub height: u16,
+    pub hz: u16,
+    pub dpi_percent: u16,
+}
+
+impl VdisplaySpec {
+    fn write(&self, w: &mut W) {
+        w.u16(self.width)
+            .u16(self.height)
+            .u16(self.hz)
+            .u16(self.dpi_percent);
+    }
+
+    fn read(r: &mut R) -> Result<Self> {
+        Ok(Self {
+            width: r.u16()?,
+            height: r.u16()?,
+            hz: r.u16()?,
+            dpi_percent: r.u16()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VdisplayHello {
+    pub auto_spec: VdisplaySpec,
+    /// `0` = first time (prompt if no displays), `1` = use `auto_spec`, `2` = use `saved_spec`.
+    pub auto_mode: u8,
+    pub saved_spec: VdisplaySpec,
+    pub controller_id: String,
+    pub last_display_id: String,
+    pub read_only: bool,
+}
+
+impl VdisplayHello {
+    fn write(&self, w: &mut W) {
+        self.auto_spec.write(w);
+        w.u8(self.auto_mode);
+        self.saved_spec.write(w);
+        w.str(&self.controller_id)
+            .str(&self.last_display_id)
+            .u8(self.read_only as u8);
+    }
+
+    fn read(r: &mut R) -> Result<Self> {
+        Ok(Self {
+            auto_spec: VdisplaySpec::read(r)?,
+            auto_mode: r.u8()?,
+            saved_spec: VdisplaySpec::read(r)?,
+            controller_id: r.str()?,
+            last_display_id: r.str()?,
+            read_only: r.u8()? != 0,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorDesc {
     pub name: String,
+    pub id: String,
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
     pub primary: bool,
     pub rotation: u16,
+    pub hz: u16,
+    pub is_virtual: bool,
+    pub kind: u8,
+    pub slot: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -271,6 +345,7 @@ pub enum Msg {
         caps: u8,
         proof: String,
         quality: Option<Quality>,
+        vdisplay: Option<VdisplayHello>,
     },
     Quality(Quality),
     Waiting,
@@ -367,6 +442,12 @@ pub enum Msg {
     CursorMeta {
         kind: u8,
     },
+    /// Host -> viewer: host physical cursor moved locally on the streamed display (`0..=65535`).
+    CursorPos {
+        visible: bool,
+        x: u16,
+        y: u16,
+    },
     ClipOffer {
         seq: u32,
         seen: u32,
@@ -416,12 +497,23 @@ pub enum Msg {
         hwnd: u64,
         png: Vec<u8>,
     },
-    /// Bidirectional: request (client -> host) or report (host -> client) phone virtual display state.
-    VirtualDisplay {
-        active: bool,
+    VirtualDisplayCreate {
         width: u16,
         height: u16,
+        hz: u16,
         dpi_percent: u16,
+        auto: bool,
+    },
+    VirtualDisplayClose {
+        id: String,
+    },
+    VirtualDisplayDriverInstall,
+    VirtualDisplayDriverStatus {
+        status: u8,
+        error: String,
+    },
+    VirtualDisplayError {
+        message: String,
     },
     Hint {
         what: u8,
@@ -493,6 +585,7 @@ const STREAMING_MARK: u8 = 0xAA;
 /// Starts the platform byte at the very end of a meet hello or welcome.
 /// Older versions stop reading before it.
 const PLATFORM_MARK: u8 = 0xAB;
+const VDISPLAY_MARK: u8 = 0xAC;
 
 /// A computer, or a sender too old to say.
 pub const PLATFORM_PC: u8 = 0;
@@ -594,6 +687,7 @@ impl Msg {
             Msg::CursorUse { .. } => 31,
             Msg::CursorHidden => 32,
             Msg::CursorMeta { .. } => 33,
+            Msg::CursorPos { .. } => 34,
             Msg::TextInput { .. } => 40,
             Msg::TextFocus { .. } => 41,
             Msg::Touch { .. } => 42,
@@ -611,8 +705,12 @@ impl Msg {
             Msg::FocusWindow { .. } => 73,
             Msg::AppIcon { .. } => 74,
             Msg::WindowThumb { .. } => 75,
-            Msg::VirtualDisplay { .. } => 76,
+            Msg::VirtualDisplayCreate { .. } => 76,
+            Msg::VirtualDisplayClose { .. } => 77,
+            Msg::VirtualDisplayDriverInstall => 78,
+            Msg::VirtualDisplayDriverStatus { .. } => 79,
             Msg::Audio(_) => 80,
+            Msg::VirtualDisplayError { .. } => 81,
         }
     }
 
@@ -625,11 +723,16 @@ impl Msg {
                 caps,
                 proof,
                 quality,
+                vdisplay,
             } => {
                 w.u32(*max_kbps).u8(*fps).u8(*caps).long_str(proof);
                 if let Some(q) = quality {
                     w.u8(QUALITY_MARK);
                     q.write(&mut w);
+                }
+                if let Some(v) = vdisplay {
+                    w.u8(VDISPLAY_MARK);
+                    v.write(&mut w);
                 }
             }
             Msg::Quality(q) => q.write(&mut w),
@@ -692,7 +795,10 @@ impl Msg {
             Msg::CursorMeta { kind } => {
                 w.u8(*kind);
             }
-            Msg::ReleaseAll | Msg::RequestKeyframe | Msg::SendSas | Msg::CursorHidden => {}
+            Msg::CursorPos { visible, x, y } => {
+                w.u8(*visible as u8).u16(*x).u16(*y);
+            }
+            Msg::ReleaseAll | Msg::RequestKeyframe | Msg::SendSas | Msg::CursorHidden | Msg::VirtualDisplayDriverInstall => {}
             Msg::Ping { t_us } | Msg::Pong { t_us } => {
                 w.u64(*t_us);
             }
@@ -798,7 +904,14 @@ impl Msg {
                         .u32(m.y as u32)
                         .u32(m.width)
                         .u32(m.height);
-                    w.u8(m.primary as u8).u16(m.rotation).str(&m.name);
+                    w.u8(m.primary as u8)
+                        .u16(m.rotation)
+                        .str(&m.name)
+                        .str(&m.id)
+                        .u16(m.hz)
+                        .u8(m.is_virtual as u8)
+                        .u8(m.kind)
+                        .u8(m.slot);
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -829,16 +942,27 @@ impl Msg {
             Msg::WindowThumb { hwnd, png } => {
                 w.u64(*hwnd).u32(png.len() as u32).0.extend_from_slice(png);
             }
-            Msg::VirtualDisplay {
-                active,
+            Msg::VirtualDisplayCreate {
                 width,
                 height,
+                hz,
                 dpi_percent,
+                auto,
             } => {
-                w.u8(*active as u8)
-                    .u16(*width)
+                w.u16(*width)
                     .u16(*height)
-                    .u16(*dpi_percent);
+                    .u16(*hz)
+                    .u16(*dpi_percent)
+                    .u8(*auto as u8);
+            }
+            Msg::VirtualDisplayClose { id } => {
+                w.str(id);
+            }
+            Msg::VirtualDisplayDriverStatus { status, error } => {
+                w.u8(*status).long_str(error);
+            }
+            Msg::VirtualDisplayError { message } => {
+                w.long_str(message);
             }
             Msg::Audio(c) => {
                 w.u8(c.enabled as u8)
@@ -873,12 +997,19 @@ impl Msg {
                 } else {
                     None
                 };
+                let vdisplay = if r.0.first() == Some(&VDISPLAY_MARK) {
+                    r.u8()?;
+                    Some(VdisplayHello::read(&mut r)?)
+                } else {
+                    None
+                };
                 Msg::Hello {
                     max_kbps,
                     fps,
                     caps,
                     proof,
                     quality,
+                    vdisplay,
                 }
             }
             2 => Msg::MouseMove {
@@ -986,6 +1117,11 @@ impl Msg {
             31 => Msg::CursorUse { id: r.u32()? },
             32 => Msg::CursorHidden,
             33 => Msg::CursorMeta { kind: r.u8()? },
+            34 => Msg::CursorPos {
+                visible: r.u8()? != 0,
+                x: r.u16()?,
+                y: r.u16()?,
+            },
             40 => Msg::TextInput {
                 text: r.long_str()?,
             },
@@ -1062,14 +1198,21 @@ impl Msg {
                     let (x, y, width, height) =
                         (r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?);
                     let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
+                    let (id, hz, is_virtual, kind, slot) =
+                        (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
                     list.push(MonitorDesc {
                         name,
+                        id,
                         x,
                         y,
                         width,
                         height,
                         primary,
                         rotation,
+                        hz,
+                        is_virtual,
+                        kind,
+                        slot,
                     });
                 }
                 Msg::Monitors { list, current }
@@ -1117,11 +1260,18 @@ impl Msg {
                 hwnd: r.u64()?,
                 png: r.bytes()?,
             },
-            76 => Msg::VirtualDisplay {
-                active: r.u8()? != 0,
+            76 => Msg::VirtualDisplayCreate {
                 width: r.u16()?,
                 height: r.u16()?,
+                hz: r.u16()?,
                 dpi_percent: r.u16()?,
+                auto: r.u8()? != 0,
+            },
+            77 => Msg::VirtualDisplayClose { id: r.str()? },
+            78 => Msg::VirtualDisplayDriverInstall,
+            79 => Msg::VirtualDisplayDriverStatus {
+                status: r.u8()?,
+                error: r.long_str()?,
             },
             80 => Msg::Audio(AudioCfg {
                 enabled: r.u8()? != 0,
@@ -1130,6 +1280,9 @@ impl Msg {
                 lossless: r.u8().unwrap_or(0) != 0,
                 max_rate_hz: r.u32().unwrap_or(0),
             }),
+            81 => Msg::VirtualDisplayError {
+                message: r.long_str()?,
+            },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1173,6 +1326,14 @@ mod tests {
                     yuv444: false,
                     auto_fps: true,
                 }),
+                vdisplay: Some(VdisplayHello {
+                    auto_spec: VdisplaySpec { width: 2400, height: 1080, hz: 120, dpi_percent: 100 },
+                    auto_mode: 1,
+                    saved_spec: VdisplaySpec { width: 3440, height: 1440, hz: 100, dpi_percent: 100 },
+                    controller_id: "peer-123".into(),
+                    last_display_id: "98acc37a-d0fb-5dcf-9bd8-e6ec6d6d8b30".into(),
+                    read_only: false,
+                }),
             },
             Msg::Waiting,
             Msg::Paused { on: true },
@@ -1190,17 +1351,44 @@ mod tests {
             },
             Msg::Monitors {
                 current: 0,
-                list: vec![MonitorDesc {
-                    name: r"\\.\DISPLAY1".into(),
-                    x: 0,
-                    y: 0,
-                    width: 2560,
-                    height: 1440,
-                    primary: true,
-                    rotation: 0,
-                }],
+                list: vec![
+                    MonitorDesc {
+                        name: r"\\.\DISPLAY1".into(),
+                        id: r"\\.\DISPLAY1".into(),
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                        primary: true,
+                        rotation: 0,
+                        hz: 144,
+                        is_virtual: false,
+                        kind: VDISP_KIND_NONE,
+                        slot: 0,
+                    },
+                    MonitorDesc {
+                        name: r"\\.\DISPLAY5".into(),
+                        id: "98acc37a-d0fb-5dcf-9bd8-e6ec6d6d8b30".into(),
+                        x: 2560,
+                        y: 0,
+                        width: 2400,
+                        height: 1080,
+                        primary: false,
+                        rotation: 0,
+                        hz: 120,
+                        is_virtual: true,
+                        kind: VDISP_KIND_TEMP,
+                        slot: 1,
+                    },
+                ],
             },
             Msg::SelectMonitor { index: 1 },
+            Msg::CursorPos { visible: true, x: 12345, y: 54321 },
+            Msg::VirtualDisplayCreate { width: 2560, height: 1440, hz: 120, dpi_percent: 150, auto: false },
+            Msg::VirtualDisplayClose { id: "98acc37a-d0fb-5dcf-9bd8-e6ec6d6d8b30".into() },
+            Msg::VirtualDisplayDriverInstall,
+            Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error: "install error".into() },
+            Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
             Msg::CursorShape {
                 id: 3,
                 image: CursorImage {

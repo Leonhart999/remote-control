@@ -184,13 +184,41 @@ impl Presenter {
     /// Draws with the shader; false if there is none (any more).
     fn shade(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT) -> bool {
         let Some(shader) = self.shader.as_mut() else { return false };
-        let r = (|| {
+        let r: Result<()> = (|| {
             if self.rtv.is_none() {
                 let mut v = None;
                 unsafe { gpu.device.CreateRenderTargetView(back, None, Some(&mut v)) }.context("CreateRenderTargetView")?;
                 self.rtv = v;
             }
-            shader.draw_target(gpu, pic, stream, self.rtv.as_ref().context("no render target")?, dest, self.size)
+            let rtv = self.rtv.as_ref().context("no render target")?;
+            shader.draw_target(gpu, pic, stream, rtv, dest, self.size)?;
+            if let Some(cur) = crate::window::host_cursor_overlay() {
+                let (tw, th) = crate::window::viewer_cursor_target_size(
+                    cur.disp_w,
+                    cur.disp_h,
+                    stream,
+                    self.size,
+                    cur.monitor_wh,
+                );
+                let hx = cur.hot_x as f32 * tw as f32 / cur.width.max(1) as f32;
+                let hy = cur.hot_y as f32 * th as f32 / cur.height.max(1) as f32;
+                let cx = dest.left as f32 + (cur.x_norm as f32 / 65535.0) * (dest.right - dest.left).max(1) as f32;
+                let cy = dest.top as f32 + (cur.y_norm as f32 / 65535.0) * (dest.bottom - dest.top).max(1) as f32;
+                shader.draw_cursor(
+                    gpu,
+                    rtv,
+                    cur.shape_id,
+                    cur.width,
+                    cur.height,
+                    &cur.bgra,
+                    cx - hx,
+                    cy - hy,
+                    tw as f32,
+                    th as f32,
+                    dest,
+                )?;
+            }
+            Ok(())
         })();
         if let Err(e) = r {
             crate::log!("picture shader: {e:#}; the video processor draws");

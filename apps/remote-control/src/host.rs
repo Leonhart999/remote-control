@@ -29,7 +29,12 @@ use crate::{
     mf::Codec,
     net,
     pipeline::{self, PipeConfig, PipeShared},
-    proto::{CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, Msg, Quality, read_msg},
+    proto::{
+        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, Msg, Quality,
+        VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
+        VdisplayHello, read_msg,
+    },
+    vdisplay::{DisplayKind, DriverState, VirtualDisplayManager},
     video_tx::VideoTx,
 };
 
@@ -101,6 +106,7 @@ impl HostArgs {
             allow: self.allow.clone(),
             lan: !self.no_lan,
             pipe: self.pipe_config(),
+            manage_vdisplays: !cfg!(test),
         }
     }
 
@@ -128,6 +134,8 @@ impl HostArgs {
 
 /// Desktop sessions in progress, for `close_sessions`.
 static SESSIONS: std::sync::Mutex<Vec<Connection>> = std::sync::Mutex::new(Vec::new());
+/// Maps active desktop `conn.stable_id()` -> authenticated peer `EndpointId` string.
+static ACTIVE_PEERS: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// Closes every desktop session with `code` (`net::CLOSE_*`), so viewers
 /// learn why at once instead of at the idle timeout.
@@ -163,6 +171,7 @@ pub struct Hello {
     pub caps: u8,
     /// None from viewers before the 画面 menu: then `max_kbps` and `fps` hold.
     pub quality: Option<Quality>,
+    pub vdisplay: Option<VdisplayHello>,
 }
 
 impl Hello {
@@ -172,16 +181,47 @@ impl Hello {
     }
 }
 
+fn driver_status_msg(state: DriverState) -> Msg {
+    match state {
+        DriverState::NotInstalled => Msg::VirtualDisplayDriverStatus { status: VDRIVER_NOT_INSTALLED, error: String::new() },
+        DriverState::Installing => Msg::VirtualDisplayDriverStatus { status: VDRIVER_INSTALLING, error: String::new() },
+        DriverState::Installed => Msg::VirtualDisplayDriverStatus { status: VDRIVER_INSTALLED, error: String::new() },
+        DriverState::Failed(error) => Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error },
+    }
+}
+
 /// Streams to an admitted viewer until either side ends the session.
 /// `service`: this is the service's helper (files are read as the console user).
-pub async fn session(conn: Connection, send: SendStream, mut recv: RecvStream, hello: Hello, cfg: PipeConfig, service: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub async fn session(
+    conn: Connection,
+    send: SendStream,
+    mut recv: RecvStream,
+    hello: Hello,
+    cfg: PipeConfig,
+    service: bool,
+    peer_id: String,
+    peer_name: String,
+    vdisplay: Option<VirtualDisplayManager>,
+) -> Result<()> {
     for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
         log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
         old.close(0u32.into(), b"replaced");
     }
     let id = conn.stable_id();
-    let r = stream(&conn, send, &mut recv, hello, cfg, service).await;
+    ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
+    let r = stream(&conn, send, &mut recv, hello, cfg, service, peer_id.clone(), peer_name, vdisplay.clone()).await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
+    let still_active = {
+        let mut peers = ACTIVE_PEERS.lock().unwrap();
+        peers.retain(|(sid, _)| *sid != id);
+        peers.iter().any(|(_, p)| p == &peer_id)
+    };
+    if !still_active
+        && let Some(vd) = &vdisplay
+    {
+        vd.on_peer_disconnected(&peer_id);
+    }
     r
 }
 
@@ -206,11 +246,85 @@ impl SessionConn for Connection {
     }
 }
 
-async fn stream(conn: &Connection, mut send: SendStream, recv: &mut RecvStream, hello: Hello, cfg: PipeConfig, service: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn stream(
+    conn: &Connection,
+    mut send: SendStream,
+    recv: &mut RecvStream,
+    hello: Hello,
+    cfg: PipeConfig,
+    service: bool,
+    peer_id: String,
+    peer_name: String,
+    vdisplay: Option<VirtualDisplayManager>,
+) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
     let sh = Arc::new(PipeShared::default());
     *sh.quality.lock().unwrap() = hello.quality();
+    let vdisp_hello = hello.vdisplay.clone();
+    let read_only = vdisp_hello.as_ref().is_some_and(|v| v.read_only);
+    let controller_id = vdisp_hello
+        .as_ref()
+        .map(|v| v.controller_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| peer_id.clone());
+
+    crate::monitors::set_vdisplay_manager(&sh.monitors, vdisplay.clone());
+    if let Some(vd) = &vdisplay {
+        vd.on_peer_connected(&peer_id);
+    }
+
+    // Plan §3.7 initial monitor selection (rules 1-6) before capture starts.
+    let init_driver_state = match &vdisplay {
+        Some(vd) => {
+            let vd = vd.clone();
+            tokio::task::spawn_blocking(move || vd.refresh_driver_state())
+                .await
+                .unwrap_or(DriverState::NotInstalled)
+        }
+        None => DriverState::NotInstalled,
+    };
+    let initial_mons = {
+        let sh = sh.clone();
+        tokio::task::spawn_blocking(move || crate::monitors::probe(&sh.monitors))
+            .await
+            .unwrap_or_default()
+    };
+    if let Some(last_id) = vdisp_hello.as_ref().map(|v| v.last_display_id.as_str()).filter(|s| !s.is_empty())
+        && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
+    {
+        // Rule 1: controller's previously viewed display on this host is still present.
+        crate::monitors::set_wanted_id(&sh.monitors, Some(last_id.to_string()), false);
+    } else if initial_mons.is_empty()
+        && !read_only
+        && init_driver_state == DriverState::Installed
+        && let (Some(vd), Some(spec)) = (
+            &vdisplay,
+            vdisp_hello.as_ref().and_then(|v| match v.auto_mode {
+                1 => Some(v.auto_spec),
+                2 => Some(v.saved_spec),
+                _ => None,
+            }),
+        )
+    {
+        // Rule 4: headless host with driver installed and prior auto-display preference.
+        let vd = vd.clone();
+        let cid = controller_id.clone();
+        let pname = peer_name.clone();
+        match tokio::task::spawn_blocking(move || {
+            vd.add_remote(&cid, &pname, DisplayKind::Auto, spec.width, spec.height, spec.hz, spec.dpi_percent)
+        })
+        .await
+        {
+            Ok(Ok(info)) => {
+                crate::monitors::set_wanted_id(&sh.monitors, Some(info.id), false);
+            }
+            Ok(Err(e)) => log!("vdisplay: failed to auto-create display on connect: {e:#}"),
+            Err(e) => log!("vdisplay: auto-create task panicked: {e}"),
+        }
+    }
+
     // The capture loop sets the real rate and highest bitrate before the first frame.
     let tx = VideoTx::start(conn.clone(), 60, 20e6, sh.want_key.clone());
     let _ = send.set_priority(100);
@@ -226,6 +340,9 @@ async fn stream(conn: &Connection, mut send: SendStream, recv: &mut RecvStream, 
             }
         });
     }
+    // Send initial virtual display driver status right away so the viewer knows whether
+    // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
+    let _ = wtx.send(driver_status_msg(init_driver_state));
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         std::thread::Builder::new().name("capture".into()).spawn(move || pipeline::run(cfg, tx, sh, info))?
@@ -268,7 +385,18 @@ async fn stream(conn: &Connection, mut send: SendStream, recv: &mut RecvStream, 
     );
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone()));
-    let result = control_loop(recv, &sh, &wtx, clip.as_deref(), &audio_host).await;
+    let result = control_loop(
+        recv,
+        &sh,
+        &wtx,
+        clip.as_deref(),
+        &audio_host,
+        vdisplay.as_ref(),
+        &controller_id,
+        &peer_name,
+        read_only,
+    )
+    .await;
     let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
     sh.stop.store(true, Ordering::Relaxed);
     let _ = tokio::task::spawn_blocking(move || {
@@ -333,17 +461,13 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         }
 
         // Capture real live window thumbnails on first sight, list change, or every 2nd cycle (~2.5 s).
-        // Skip while in single-window or virtual-display fullscreen mode to keep zero extra CPU load.
-        let in_focused_stream =
-            sh.target_window.load(Ordering::Relaxed) != 0 || crate::monitors::is_virtual_active(&sh.monitors);
+        // Skip while in single-window mode to keep zero extra CPU load.
+        let in_focused_stream = sh.target_window.load(Ordering::Relaxed) != 0;
         if !in_focused_stream && (list_changed || cycle % 2 == 0) {
             let live_hwnds: HashSet<u64> = list.iter().map(|w| w.hwnd).collect();
             thumb_hashes.retain(|h, _| live_hwnds.contains(h));
             for win in list.iter().take(24) {
-                if sh.stop.load(Ordering::Relaxed)
-                    || sh.target_window.load(Ordering::Relaxed) != 0
-                    || crate::monitors::is_virtual_active(&sh.monitors)
-                {
+                if sh.stop.load(Ordering::Relaxed) || sh.target_window.load(Ordering::Relaxed) != 0 {
                     break;
                 }
                 if win.minimized {
@@ -463,40 +587,31 @@ enum InjectCmd {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Option<(u8, Vec<crate::proto::WindowDesc>)>>,
     },
-    ConfigureVirtualDisplay {
-        active: bool,
-        width: u16,
-        height: u16,
-        dpi_percent: u16,
-        reply: tokio::sync::oneshot::Sender<Option<crate::vdisplay::ActiveVirtualDisplay>>,
-    },
-    RestoreWindow {
-        destroy_vdisplay: bool,
-        reply: tokio::sync::oneshot::Sender<bool>,
-    },
     ReleaseAll { display: windows::Win32::Foundation::RECT },
     CheckTextFocus { wtx: mpsc::UnboundedSender<Msg> },
     Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
 /// Applies the viewer's input until the control stream ends.
-/// All `SetThreadDesktop` / `SendInput` / `GetCursorPos` / virtual-display
-/// lifecycle calls are isolated to a dedicated OS thread so Tokio worker threads
-/// never have their desktop binding mutated or blocked, and window restore
-/// always executes strictly before virtual-display teardown.
+/// All `SetThreadDesktop` / `SendInput` / `GetCursorPos` calls are isolated to
+/// a dedicated OS thread so Tokio worker threads never have their desktop
+/// binding mutated or blocked.
+#[allow(clippy::too_many_arguments)]
 async fn control_loop(
     recv: &mut RecvStream,
     sh: &PipeShared,
     wtx: &mpsc::UnboundedSender<Msg>,
     clip: Option<&ClipSync>,
     audio_host: &AudioHost,
+    vdisplay: Option<&VirtualDisplayManager>,
+    controller_id: &str,
+    peer_name: &str,
+    read_only: bool,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         let mut inj = Injector::new(init_display);
-        let mut vdisplay = crate::vdisplay::VirtualDisplayManager::new();
-        let mut saved_win: Option<crate::winlist::SavedWindow> = None;
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
         let mut caret_before: Option<(isize, i32, i32)> = None;
@@ -568,49 +683,9 @@ async fn control_loop(
                     inj.text(&text);
                 }
                 InjectCmd::FocusWindow { hwnd, monitors, reply } => {
-                    if let Some(prev) = saved_win.take() {
-                        crate::winlist::restore_placement(prev);
-                    }
                     let res = crate::winlist::focus_window_only(hwnd, &monitors)
                         .map(|mon_idx| (mon_idx, crate::winlist::enumerate(&monitors)));
                     let _ = reply.send(res);
-                }
-                InjectCmd::ConfigureVirtualDisplay { active, width, height, dpi_percent, reply } => {
-                    if !active {
-                        if let Some(prev) = saved_win.take() {
-                            crate::winlist::restore_placement(prev);
-                        }
-                        vdisplay.destroy();
-                        let _ = reply.send(None);
-                        continue;
-                    }
-                    if !vdisplay.is_supported() {
-                        let _ = reply.send(None);
-                        continue;
-                    }
-                    match vdisplay.ensure(width, height, dpi_percent) {
-                        Ok(vd) => {
-                            if let Some(saved) = saved_win {
-                                let _ = crate::winlist::teleport_window_to_monitor(saved.hwnd, vd.rect);
-                            }
-                            let _ = reply.send(Some(vd));
-                        }
-                        Err(e) => {
-                            log!("vdisplay: configure failed: {e:#}");
-                            let _ = reply.send(None);
-                        }
-                    }
-                }
-                InjectCmd::RestoreWindow { destroy_vdisplay, reply } => {
-                    if let Some(prev) = saved_win.take() {
-                        crate::winlist::restore_placement(prev);
-                    }
-                    let mut destroyed = false;
-                    if destroy_vdisplay && vdisplay.active().is_some() {
-                        vdisplay.destroy();
-                        destroyed = true;
-                    }
-                    let _ = reply.send(destroyed);
                 }
                 InjectCmd::ReleaseAll { display } => {
                     inj.set_display(display);
@@ -629,12 +704,7 @@ async fn control_loop(
                 }
             }
         }
-        // Strictly restore window placement BEFORE destroying the virtual display.
-        if let Some(prev) = saved_win.take() {
-            crate::winlist::restore_placement(prev);
-        }
         inj.release_all();
-        vdisplay.destroy();
     })?;
     let guard_epoch = Instant::now();
     let mut input_guard = crate::input_guard::InputGuard::new();
@@ -656,16 +726,19 @@ async fn control_loop(
             }
             Msg::MouseMove { x, y } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Move { display, x, y });
                 }
             }
             Msg::MouseDelta { dx, dy } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::MouseDelta { display, dx, dy });
                 }
             }
             Msg::MouseButton { button, down } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Button { display, button, down });
                     if button == 0 && !down {
                         let tx = inj_tx.clone();
@@ -679,6 +752,7 @@ async fn control_loop(
             }
             Msg::Touch { id, phase, x, y } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Touch { display, id, phase, x, y });
                     if id == 0 && phase == 2 {
                         let tx = inj_tx.clone();
@@ -692,16 +766,19 @@ async fn control_loop(
             }
             Msg::Touchpad { phase, dx, dy, scale_milli } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Touchpad { display, phase, dx, dy, scale_milli });
                 }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags });
                 }
             }
             Msg::Wheel { delta, horizontal } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Wheel { display, delta, horizontal });
                 }
             }
@@ -717,28 +794,9 @@ async fn control_loop(
             }
             Msg::FocusWindow { hwnd, .. } => {
                 if hwnd == 0 {
-                    crate::monitors::set_vdisplay_transitioning(&sh.monitors, true);
-                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                    let destroyed_vd = if inj_tx
-                        .send(InjectCmd::RestoreWindow { destroy_vdisplay: true, reply: reply_tx })
-                        .is_ok()
-                    {
-                        reply_rx.await.unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    let cleared_vd = crate::monitors::clear_virtual(&sh.monitors);
-                    if sh.target_window.swap(0, Ordering::AcqRel) != 0 || cleared_vd || destroyed_vd {
-                        log!("viewer exited window/virtual mode: returning to physical display");
+                    if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
+                        log!("viewer exited single-window mode: returning to full display");
                         sh.target_window_changed.store(true, Ordering::Release);
-                    }
-                    if cleared_vd || destroyed_vd {
-                        let _ = wtx.send(Msg::VirtualDisplay {
-                            active: false,
-                            width: 0,
-                            height: 0,
-                            dpi_percent: 0,
-                        });
                     }
                 } else {
                     let monitors = crate::monitors::snapshot(&sh.monitors);
@@ -754,14 +812,14 @@ async fn control_loop(
                         match crate::monitors::select(&sh.monitors, mon_idx) {
                             Ok(true) => {
                                 log!(
-                                    "viewer focused window 0x{hwnd:x} on physical display {} (switching monitor)",
+                                    "viewer focused window 0x{hwnd:x} on display {} (switching monitor)",
                                     mon_idx as u32 + 1
                                 );
                             }
                             Ok(false) => {
                                 let _ = wtx.send(crate::monitors::message(&sh.monitors));
                                 log!(
-                                    "viewer focused window 0x{hwnd:x} on physical display {}",
+                                    "viewer focused window 0x{hwnd:x} on display {}",
                                     mon_idx as u32 + 1
                                 );
                             }
@@ -776,61 +834,122 @@ async fn control_loop(
                     }
                 }
             }
-            Msg::VirtualDisplay { active, width, height, dpi_percent } => {
-                crate::monitors::set_vdisplay_transitioning(&sh.monitors, true);
-                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                if inj_tx
-                    .send(InjectCmd::ConfigureVirtualDisplay {
-                        active,
-                        width,
-                        height,
-                        dpi_percent,
-                        reply: reply_tx,
-                    })
-                    .is_ok()
-                    && let Ok(vd_opt) = reply_rx.await
-                {
-                    match vd_opt {
-                        Some(vd) => {
-                            let reopen = crate::monitors::select_virtual(
-                                &sh.monitors,
-                                vd.device_name.clone(),
-                                vd.width,
-                                vd.height,
-                            );
-                            sh.target_window.store(0, Ordering::Release);
-                            if reopen {
-                                sh.target_window_changed.store(true, Ordering::Release);
-                            }
-                            let _ = wtx.send(Msg::VirtualDisplay {
-                                active: true,
-                                width: vd.width,
-                                height: vd.height,
-                                dpi_percent: vd.dpi_percent,
-                            });
-                            log!(
-                                "virtual display active: {} ({}x{} @ {}%, reopen={reopen})",
-                                vd.device_name,
-                                vd.width,
-                                vd.height,
-                                vd.dpi_percent
-                            );
-                        }
-                        None => {
-                            let cleared = crate::monitors::clear_virtual(&sh.monitors);
-                            if cleared {
-                                sh.target_window_changed.store(true, Ordering::Release);
-                            }
-                            let _ = wtx.send(Msg::VirtualDisplay {
-                                active: false,
-                                width: 0,
-                                height: 0,
-                                dpi_percent: 0,
-                            });
-                        }
+            Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto } => {
+                if read_only {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr("只读连接无法新建虚拟屏", "Read-only connection cannot create virtual displays").into(),
+                    });
+                    continue;
+                }
+                let d_kind = if auto { DisplayKind::Auto } else { DisplayKind::Temporary };
+                let Some(vd) = vdisplay.cloned() else {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
+                    });
+                    continue;
+                };
+                if d_kind == DisplayKind::Auto && crate::monitors::has_physical(&sh.monitors) {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr("当前已有物理显示器", "A physical display is already attached").into(),
+                    });
+                    continue;
+                }
+                let cid = controller_id.to_string();
+                let pname = peer_name.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    vd.add_remote(&cid, &pname, d_kind, width, height, hz, dpi_percent)
+                })
+                .await;
+                match res {
+                    Ok(Ok(info)) => {
+                        sh.target_window.store(0, Ordering::Release);
+                        crate::monitors::set_wanted_id(&sh.monitors, Some(info.id.clone()), true);
+                        let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                     }
-                } else {
-                    crate::monitors::set_vdisplay_transitioning(&sh.monitors, false);
+                    Ok(Err(e)) => {
+                        let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
+                    }
+                    Err(e) => {
+                        let _ = wtx.send(Msg::VirtualDisplayError { message: format!("internal error: {e}") });
+                    }
+                }
+            }
+            Msg::VirtualDisplayClose { id } => {
+                if read_only {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr("只读连接无法关闭虚拟屏", "Read-only connection cannot close virtual displays").into(),
+                    });
+                    continue;
+                }
+                let Some(vd) = vdisplay.cloned() else {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
+                    });
+                    continue;
+                };
+                let res = tokio::task::spawn_blocking(move || vd.close_by_id(&id)).await;
+                match res {
+                    Ok(Ok(_)) => {
+                        let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                    }
+                    Ok(Err(e)) => {
+                        let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
+                    }
+                    Err(e) => {
+                        let _ = wtx.send(Msg::VirtualDisplayError { message: format!("internal error: {e}") });
+                    }
+                }
+            }
+            Msg::VirtualDisplayDriverInstall => {
+                if read_only {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr("只读连接无法安装虚拟屏驱动", "Read-only connection cannot install the virtual display driver").into(),
+                    });
+                    continue;
+                }
+                let Some(vd) = vdisplay.cloned() else {
+                    let _ = wtx.send(Msg::VirtualDisplayDriverStatus {
+                        status: VDRIVER_FAILED,
+                        error: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
+                    });
+                    continue;
+                };
+                let cur_state = vd.refresh_driver_state();
+                match cur_state {
+                    DriverState::Installed => {
+                        let _ = wtx.send(driver_status_msg(DriverState::Installed));
+                    }
+                    DriverState::Installing => {
+                        let _ = wtx.send(driver_status_msg(DriverState::Installing));
+                    }
+                    DriverState::NotInstalled | DriverState::Failed(_) => {
+                        let _ = wtx.send(driver_status_msg(DriverState::Installing));
+                        let wtx_clone = wtx.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let r = vd.install_driver();
+                                (r, vd.refresh_driver_state())
+                            })
+                            .await;
+                            match res {
+                                Ok((Ok(()), st)) => {
+                                    let _ = wtx_clone.send(driver_status_msg(st));
+                                }
+                                Ok((Err(e), _)) => {
+                                    let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
+                                        status: VDRIVER_FAILED,
+                                        error: format!("{e:#}"),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
+                                        status: VDRIVER_FAILED,
+                                        error: format!("install task failed: {e}"),
+                                    });
+                                }
+                            }
+                        });
+                    }
                 }
             }
             Msg::ReleaseAll => {
@@ -864,27 +983,8 @@ async fn control_loop(
                 }
             }
             Msg::SelectMonitor { index } => {
-                crate::monitors::set_vdisplay_transitioning(&sh.monitors, true);
-                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                let destroyed_vd = if inj_tx
-                    .send(InjectCmd::RestoreWindow { destroy_vdisplay: true, reply: reply_tx })
-                    .is_ok()
-                {
-                    reply_rx.await.unwrap_or(false)
-                } else {
-                    false
-                };
-                let cleared_vd = crate::monitors::clear_virtual(&sh.monitors);
-                if sh.target_window.swap(0, Ordering::AcqRel) != 0 || cleared_vd || destroyed_vd {
+                if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);
-                }
-                if cleared_vd || destroyed_vd {
-                    let _ = wtx.send(Msg::VirtualDisplay {
-                        active: false,
-                        width: 0,
-                        height: 0,
-                        dpi_percent: 0,
-                    });
                 }
                 match crate::monitors::select(&sh.monitors, index) {
                     // The capture loop reopens and sends the new list itself.

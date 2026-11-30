@@ -105,6 +105,47 @@ impl CursorImage {
             && (self.color.is_empty() || self.color.len() == w * h * 4)
             && self.mask.len() == Self::stride(self.width) * self.mask_rows()
     }
+
+    /// Converts either a color or monochrome cursor into top-down 32-bit BGRA pixels
+    /// suitable for alpha-blended D3D11 overlay rendering.
+    pub fn to_bgra(&self) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let stride = Self::stride(self.width);
+        let bit = |row: usize, x: usize| -> bool {
+            self.mask
+                .get(row * stride + x / 8)
+                .is_some_and(|b| (b & (0x80 >> (x % 8))) != 0)
+        };
+        if self.is_color() {
+            let mut out = self.color.clone();
+            let has_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
+            if !has_alpha {
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = (y * w + x) * 4;
+                        out[i + 3] = if bit(y, x) { 0 } else { 255 };
+                    }
+                }
+            }
+            return out;
+        }
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let and_b = bit(y, x);
+                let xor_b = bit(h + y, x);
+                let i = (y * w + x) * 4;
+                let px = match (and_b, xor_b) {
+                    (false, false) => [0, 0, 0, 255],
+                    (false, true) => [255, 255, 255, 255],
+                    (true, false) => [0, 0, 0, 0],
+                    (true, true) => [220, 220, 220, 220],
+                };
+                out[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        out
+    }
 }
 
 struct Bitmaps(ICONINFO);
@@ -535,6 +576,9 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     let mut base_size = read_console_cursor_base_size();
     let mut last: Option<(bool, isize, u32, u32)> = None;
     let mut last_meta: Option<u8> = None;
+    let mut last_screen_pos: Option<(i32, i32)> = None;
+    let mut host_cursor_shown = false;
+    let mut last_sent_norm: Option<(u16, u16)> = None;
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
     let mut follow_failed = 0u64;
@@ -557,6 +601,52 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
             continue;
         }
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+
+        let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+        let pt_changed = last_screen_pos.is_some_and(|p| p != pt_now);
+        last_screen_pos = Some(pt_now);
+        let disp = *sh.display.lock().unwrap();
+        let has_disp = disp.right > disp.left && disp.bottom > disp.top;
+        let inside = showing
+            && has_disp
+            && pt_now.0 >= disp.left
+            && pt_now.0 < disp.right
+            && pt_now.1 >= disp.top
+            && pt_now.1 < disp.bottom;
+        let recently_injected = sh.ms_since_pointer_inject() < 150;
+        if recently_injected {
+            if host_cursor_shown {
+                host_cursor_shown = false;
+                last_sent_norm = None;
+                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                    break;
+                }
+            }
+        } else if pt_changed {
+            if inside {
+                let (nx, ny) = crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1);
+                if !host_cursor_shown || last_sent_norm != Some((nx, ny)) {
+                    host_cursor_shown = true;
+                    last_sent_norm = Some((nx, ny));
+                    if out.send(Msg::CursorPos { visible: true, x: nx, y: ny }).is_err() {
+                        break;
+                    }
+                }
+            } else if host_cursor_shown {
+                host_cursor_shown = false;
+                last_sent_norm = None;
+                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                    break;
+                }
+            }
+        } else if host_cursor_shown && !inside {
+            host_cursor_shown = false;
+            last_sent_norm = None;
+            if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                break;
+            }
+        }
+
         let (sys_metric, mon_metric, key) = if !showing {
             (0, 0, (false, 0, 0, 0))
         } else {

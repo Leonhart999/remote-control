@@ -19,8 +19,8 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE, THROTTLE_AWAY,
-        HINT_UAC, Msg, Quality, read_msg,
+        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE,
+        HINT_UAC, Msg, Quality, THROTTLE_AWAY, VdisplayHello, read_msg,
     },
     reorder::{
         CHECK_EVERY, Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder,
@@ -61,8 +61,13 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_use(&self, id: i32);
     fn on_cursor_hidden(&self);
     fn on_cursor_meta(&self, kind: i32);
+    fn on_cursor_pos(&self, visible: bool, x: i32, y: i32);
     fn on_text_focus(&self, editable: bool);
-    fn on_virtual_display(&self, active: bool, width: i32, height: i32, dpi_percent: i32);
+    fn on_vdriver_status(&self, status: i32, error: &str);
+    fn on_vdisplay_error(&self, message: &str);
+    fn on_vdisplay_pref(&self, pref_json: &str);
+    fn on_audio_state(&self, audio_json: &str);
+    fn on_audio_pcm(&self, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, relay_only: bool);
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
@@ -76,16 +81,32 @@ pub trait Callback: Send + Sync + 'static {
     );
 }
 
+pub struct VdisplayHook {
+    pub build_hello: Arc<dyn Fn() -> VdisplayHello + Send + Sync>,
+    pub on_active_display_id: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+pub struct AudioHook {
+    pub build_cfg: Arc<dyn Fn() -> AudioCfg + Send + Sync>,
+    pub runtime: Arc<crate::audio::AudioRuntime>,
+    pub on_active_rate: Arc<dyn Fn(u32) + Send + Sync>,
+}
+
 #[derive(Serialize)]
 struct MonitorJson<'a> {
     index: usize,
     name: &'a str,
+    id: &'a str,
     x: i32,
     y: i32,
     width: u32,
     height: u32,
     primary: bool,
     rotation: u16,
+    hz: u16,
+    is_virtual: bool,
+    kind: u8,
+    slot: u8,
 }
 
 #[derive(Serialize)]
@@ -122,6 +143,7 @@ pub struct ActiveSession {
     /// The app is in the background: the host pauses the picture
     /// (`THROTTLE_AWAY`) and the pings slow down. Sent again after a redial.
     away: Arc<AtomicBool>,
+    audio_runtime: Arc<crate::audio::AudioRuntime>,
     start_instant: Instant,
     task: tokio::task::JoinHandle<()>,
 }
@@ -139,6 +161,8 @@ impl ActiveSession {
         fps: u8,
         relay_only: bool,
         lobby: LobbyEndpoint,
+        vdisplay: VdisplayHook,
+        audio: AudioHook,
         cb: Arc<dyn Callback>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
@@ -161,7 +185,8 @@ impl ActiveSession {
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let ep_slot: Arc<Mutex<Option<Endpoint>>> = Arc::new(Mutex::new(None));
         let net_change = Arc::new(tokio::sync::Notify::new());
-        let away = Arc::new(AtomicBool::new(false));
+        let away = Arc::new(AtomicBool::new(audio.runtime.is_away()));
+        let audio_runtime = audio.runtime.clone();
         let start_instant = Instant::now();
 
         let task = tokio::spawn(run_session(
@@ -174,6 +199,8 @@ impl ActiveSession {
                 extra_relays,
                 view_state: view_state.clone(),
                 lobby,
+                vdisplay,
+                audio,
                 away: away.clone(),
             },
             relay_only,
@@ -196,6 +223,7 @@ impl ActiveSession {
             ep: ep_slot,
             net_change,
             away,
+            audio_runtime,
             start_instant,
             task,
         }
@@ -222,7 +250,9 @@ impl ActiveSession {
 
     pub fn send(&self, msg: Msg) {
         if let Msg::Throttle { fps } = &msg {
-            self.away.store(*fps == THROTTLE_AWAY, Ordering::Relaxed);
+            let away = *fps == THROTTLE_AWAY;
+            self.away.store(away, Ordering::Relaxed);
+            self.audio_runtime.set_away(away);
         }
         {
             let mut st = self.view_state.lock().unwrap();
@@ -314,6 +344,8 @@ struct Peer {
     extra_relays: Vec<RelayUrl>,
     view_state: Arc<Mutex<SessionViewState>>,
     lobby: LobbyEndpoint,
+    vdisplay: VdisplayHook,
+    audio: AudioHook,
     away: Arc<AtomicBool>,
 }
 
@@ -486,6 +518,7 @@ impl Peer {
             caps: CAN_HEVC,
             proof: line.proof.clone(),
             quality: Some(vs.quality),
+            vdisplay: Some((self.vdisplay.build_hello)()),
         };
         if let Err(e) = send.write_all(&hello.encode()).await {
             let reason = conn.close_reason();
@@ -497,7 +530,7 @@ impl Peer {
             }
             return Err(DialErr::Retry(format!("发送握手失败: {e:#}")));
         }
-        let _ = send.write_all(&Msg::Audio(AudioCfg::default()).encode()).await;
+        let _ = send.write_all(&Msg::Audio((self.audio.build_cfg)()).encode()).await;
         if let Some(idx) = vs.monitor_index
             && idx > 0
         {
@@ -633,6 +666,7 @@ struct ConnTasks {
     reader: tokio::task::JoinHandle<()>,
     pinger: tokio::task::JoinHandle<()>,
     video: tokio::task::JoinHandle<()>,
+    audio_uni: tokio::task::JoinHandle<()>,
 }
 
 impl ConnTasks {
@@ -641,9 +675,11 @@ impl ConnTasks {
         self.reader.abort();
         self.pinger.abort();
         self.video.abort();
+        self.audio_uni.abort();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
     conn: &Connection,
     mut send: SendStream,
@@ -651,6 +687,7 @@ fn spawn_conn_tasks(
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     host_resends: &Arc<AtomicBool>,
     frame_tx: &std::sync::mpsc::SyncSender<Delivered>,
+    audio_tx: &mpsc::UnboundedSender<crate::audio::AudioPacket>,
     away: &Arc<AtomicBool>,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
@@ -714,6 +751,12 @@ fn spawn_conn_tasks(
         ctrl_tx.clone(),
         host_resends.clone(),
         frame_tx.clone(),
+        audio_tx.clone(),
+    ));
+
+    let audio_uni = tokio::spawn(crate::audio::recv_lossless_uni(
+        conn.clone(),
+        audio_tx.clone(),
     ));
 
     ConnTasks {
@@ -724,6 +767,7 @@ fn spawn_conn_tasks(
         reader,
         pinger,
         video,
+        audio_uni,
     }
 }
 
@@ -809,7 +853,26 @@ async fn run_session(
         })
         .ok();
 
-    let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+    // Dedicated OS audio decode/jitter/output worker so JNI/AudioTrack never stalls QUIC.
+    let (audio_tx, audio_rx) = mpsc::unbounded_channel::<crate::audio::AudioPacket>();
+    crate::audio::spawn_audio_worker(
+        audio_rx,
+        peer.audio.runtime.clone(),
+        cancel.clone(),
+        cb.clone(),
+        peer.audio.on_active_rate.clone(),
+    );
+
+    let mut tasks = spawn_conn_tasks(
+        &conn,
+        send,
+        recv,
+        &ctrl_tx,
+        &host_resends,
+        &frame_tx,
+        &audio_tx,
+        &peer.away,
+    );
     let mut connected_notified = false;
     let mut fast_rtt = net_util::FastRtt::default();
     let mut last_fps: i32 = 0;
@@ -924,7 +987,17 @@ async fn run_session(
                         *ep_slot.lock().unwrap() = line.own_ep();
                         fast_rtt.reset();
                         last_emitted_rtt = 0;
-                        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+                        peer.audio.runtime.request_reset();
+                        tasks = spawn_conn_tasks(
+                            &conn,
+                            new_send,
+                            new_recv,
+                            &ctrl_tx,
+                            &host_resends,
+                            &frame_tx,
+                            &audio_tx,
+                            &peer.away,
+                        );
                         last_heard = Instant::now();
                         live = false;
                         consent = false;
@@ -995,18 +1068,28 @@ async fn run_session(
                     }
                 }
                 Msg::Monitors { list, current } => {
+                    if let Some(cur) = list.get(current as usize)
+                        && !cur.id.is_empty()
+                    {
+                        (peer.vdisplay.on_active_display_id)(&cur.id);
+                    }
                     let items: Vec<MonitorJson<'_>> = list
                         .iter()
                         .enumerate()
                         .map(|(i, m)| MonitorJson {
                             index: i,
                             name: &m.name,
+                            id: &m.id,
                             x: m.x,
                             y: m.y,
                             width: m.width,
                             height: m.height,
                             primary: m.primary,
                             rotation: m.rotation,
+                            hz: m.hz,
+                            is_virtual: m.is_virtual,
+                            kind: m.kind,
+                            slot: m.slot,
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
@@ -1084,16 +1167,17 @@ async fn run_session(
                 Msg::CursorMeta { kind } => {
                     cb.on_cursor_meta(kind as i32);
                 }
+                Msg::CursorPos { visible, x, y } => {
+                    cb.on_cursor_pos(visible, x as i32, y as i32);
+                }
                 Msg::TextFocus { editable } => {
                     cb.on_text_focus(editable);
                 }
-                Msg::VirtualDisplay {
-                    active,
-                    width,
-                    height,
-                    dpi_percent,
-                } => {
-                    cb.on_virtual_display(active, width as i32, height as i32, dpi_percent as i32);
+                Msg::VirtualDisplayDriverStatus { status, error } => {
+                    cb.on_vdriver_status(status as i32, &error);
+                }
+                Msg::VirtualDisplayError { message } => {
+                    cb.on_vdisplay_error(&message);
                 }
                 Msg::Ping { t_us } => {
                     let _ = tasks.out_tx.send(Msg::Pong { t_us });
@@ -1141,7 +1225,17 @@ async fn run_session(
                 *ep_slot.lock().unwrap() = line.own_ep();
                 fast_rtt.reset();
                 last_emitted_rtt = 0;
-                tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+                peer.audio.runtime.request_reset();
+                tasks = spawn_conn_tasks(
+                    &conn,
+                    new_send,
+                    new_recv,
+                    &ctrl_tx,
+                    &host_resends,
+                    &frame_tx,
+                    &audio_tx,
+                    &peer.away,
+                );
                 last_heard = Instant::now();
                 live = false;
                 consent = false;
@@ -1260,6 +1354,7 @@ async fn run_video_rx(
     ctrl: mpsc::UnboundedSender<Msg>,
     host_resends: Arc<AtomicBool>,
     frame_tx: std::sync::mpsc::SyncSender<Delivered>,
+    audio_tx: mpsc::UnboundedSender<crate::audio::AudioPacket>,
 ) {
     let mut asm = Assembler::new(FRAME_LINGER);
     let mut ro = Reorder::default();
@@ -1277,6 +1372,16 @@ async fn run_video_rx(
                 let Ok(d) = d else { return };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
                     total += d.len() as u64;
+                    if let Some(frames) = crate::audio::decode_audio_datagram(&d) {
+                        for f in frames {
+                            let _ = audio_tx.send(crate::audio::AudioPacket::Opus {
+                                seq: f.seq,
+                                ch: f.ch,
+                                payload: f.payload,
+                                is_redundant: f.is_redundant,
+                            });
+                        }
+                    }
                     continue;
                 }
                 if d.first() == Some(&T_PROBE) && d.len() >= 3 {
@@ -1429,6 +1534,15 @@ mod tests {
             extra_relays: Vec::new(),
             view_state: Arc::new(Mutex::new(SessionViewState { quality, monitor_index: None, focus_window: None })),
             lobby,
+            vdisplay: VdisplayHook {
+                build_hello: Arc::new(VdisplayHello::default),
+                on_active_display_id: Arc::new(|_| {}),
+            },
+            audio: AudioHook {
+                build_cfg: Arc::new(AudioCfg::default),
+                runtime: Arc::new(crate::audio::AudioRuntime::new(true, 100)),
+                on_active_rate: Arc::new(|_| {}),
+            },
             away: Arc::new(AtomicBool::new(false)),
         };
         let first = lobby_slot.lock().unwrap().clone().unwrap();

@@ -522,6 +522,7 @@ fn spawn_ctrl_read(
                 Msg::Hint { what } => {
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
                     sh.hint.store(what, Ordering::SeqCst);
+                    window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
                 }
                 Msg::Pong { t_us } => {
                     sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
@@ -542,6 +543,16 @@ fn spawn_ctrl_read(
                     }
                 }
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
+                Msg::CursorPos { visible, x, y } => {
+                    window::set_host_cursor(if visible { Some((x, y)) } else { None });
+                }
+                Msg::VirtualDisplayDriverStatus { status, error } => {
+                    window::set_vdriver_status(status, error);
+                }
+                Msg::VirtualDisplayError { message } => {
+                    log!("virtual display error: {message}");
+                    window::set_vdisplay_error(message);
+                }
                 Msg::ClipOffer { seq, .. } => {
                     if let Some(c) = &clip {
                         c.on_offer(seq);
@@ -707,6 +718,9 @@ fn run_connected(
         restore_monitor: AtomicI32::new(-1),
     });
     let id = a.id.to_string();
+    let controller_id = crate::ident::identify(route.link.secret.public(), &proof)
+        .map(|e| e.to_string())
+        .unwrap_or_else(|_| route.link.secret.public().to_string());
     let (_, init_quality) = crate::quality::start(&id, a.fps, a.mbps);
     crate::quality::line_used(route.relay_only, !a.relay_only);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
@@ -752,6 +766,7 @@ fn run_connected(
                     caps,
                     proof: proof.clone(),
                     quality: Some(choice.quality(init_screen)),
+                    vdisplay: Some(crate::quality::build_vdisp_hello(&id, &controller_id, a.view_only)),
                 };
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
@@ -885,6 +900,10 @@ fn run_connected(
         let frames_wake = frames.clone();
         window::set_resize_wake(Arc::new(move || frames_wake.wake()));
     }
+    {
+        let frames_wake = frames.clone();
+        window::set_cursor_wake(Arc::new(move || frames_wake.wake()));
+    }
 
     let render = {
         let (sh, frames) = (sh.clone(), frames.clone());
@@ -927,6 +946,9 @@ fn run_connected(
         );
         let sim_loss = a.sim_loss;
         let sim_burst = a.sim_burst;
+        let view_only = a.view_only;
+        let dev_id = id.clone();
+        let ctrl_id = controller_id.clone();
         let rt_handle = rt.handle().clone();
         rt.spawn(async move {
             let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone());
@@ -1092,6 +1114,7 @@ fn run_connected(
                         caps,
                         proof: proof.clone(),
                         quality: Some(quality),
+                        vdisplay: Some(crate::quality::build_vdisp_hello(&dev_id, &ctrl_id, view_only)),
                     };
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
@@ -1541,7 +1564,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             }
         } else if !minimized
             && let Some((p, s)) = &last
-            && (pending_present || pres.resized())
+            && (pending_present || pres.resized() || window::take_host_cursor_dirty())
         {
             match show(&mut pres, &gpu, p, *s, hwnd) {
                 Ok(Show::Shown) => {

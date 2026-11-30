@@ -109,7 +109,6 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -131,9 +130,12 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
+import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -164,11 +166,18 @@ fun FullscreenScreen(
     onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
+    onToggleAudioEnabled: () -> Unit,
+    onSetAudioVolume: (Int, Boolean) -> Unit,
+    onSetAudioMuteHost: (Boolean) -> Unit,
+    onSetAudioLossless: (Boolean) -> Unit,
+    onSetAudioChannels: (Int) -> Unit,
+    onSelectMonitor: (Int) -> Unit,
+    onOpenCreateVirtualDisplay: () -> Unit,
+    onCloseVirtualDisplay: (String) -> Unit,
+    onInstallVirtualDisplayDriver: () -> Unit,
     onRequestKeyframe: () -> Unit,
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
-    onTouch: (Int, Int, Float, Float) -> Unit,
-    onTouchpad: (Int, Int, Int, Int) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
     onWheel: (Int, Boolean) -> Unit,
     onSendText: (String) -> Unit,
@@ -408,7 +417,7 @@ fun FullscreenScreen(
         applyInitialWindowFocus(videoContainerSize)
     }
 
-    LaunchedEffect(state.activeWindow?.hwnd, state.virtualDisplay.active) {
+    LaunchedEffect(state.activeWindow?.hwnd) {
         val win = state.activeWindow
         if (win != null && win.hasBounds) {
             cursorNormX = (win.rx + win.rw * 0.5f).coerceIn(0f, 1f)
@@ -523,8 +532,6 @@ fun FullscreenScreen(
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
     val currentOnMouseMove by rememberUpdatedState(onMouseMove)
     val currentOnMouseButton by rememberUpdatedState(onMouseButton)
-    val currentOnTouch by rememberUpdatedState(onTouch)
-    val currentOnTouchpad by rememberUpdatedState(onTouchpad)
     val currentOnPen by rememberUpdatedState(onPen)
     val currentOnWheel by rememberUpdatedState(onWheel)
 
@@ -715,7 +722,6 @@ fun FullscreenScreen(
             densityScale = density.density,
             callbacks = object : TrackpadCallbacks {
                 override fun currentCursor(): Pair<Float, Float> = cursorNormX to cursorNormY
-                override fun isVirtualDisplayActive(): Boolean = currentState.virtualDisplay.active
                 override fun sendMouseMove(nx: Float, ny: Float) {
                     currentOnMouseMove(nx, ny)
                     lastMouseSentMs = SystemClock.uptimeMillis()
@@ -730,9 +736,6 @@ fun FullscreenScreen(
                 }
                 override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
                     applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, recenterCursor = true)
-                }
-                override fun sendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int) {
-                    currentOnTouchpad(phase, dx, dy, scaleMilli)
                 }
                 override fun sendWheel(delta: Int, horizontal: Boolean) {
                     currentOnWheel(delta, horizontal)
@@ -821,12 +824,11 @@ fun FullscreenScreen(
                 }
 
                 // 2. Direct Touch Mode
-                //    - Virtual Phone Display: pure 10-finger Windows native multi-touch passthrough (PT_TOUCH).
-                //    - Physical Desktop: 1-finger tap = left-click, 1-finger drag = immediate left-drag,
-                //      1-finger long-press (350ms) / 2-finger tap = right-click, 2-finger pinch/drag = zoom & pan.
+                //    1-finger tap = left-click, 1-finger drag = immediate left-drag,
+                //    1-finger long-press (350ms) / 2-finger tap = right-click, 2-finger pinch/drag = zoom & pan.
                 val useDirect = allowDirectMultiTouch && currentState.touchMode == TouchMode.Direct
 
-                if (useDirect && !currentState.virtualDisplay.active) {
+                if (useDirect) {
                     trackpadCtrl.flushPendingTap()
                     var edgeJob: Job? = null
                     var dragPos = firstDown.position
@@ -914,175 +916,6 @@ fun FullscreenScreen(
                     return@awaitEachGesture
                 }
 
-                if (useDirect) {
-                    trackpadCtrl.flushPendingTap()
-                val isVirtualDisplay = currentState.virtualDisplay.active
-                val activeSlots = HashMap<PointerId, Int>()
-                val lastNormBySlot = HashMap<Int, Pair<Float, Float>>()
-                val usedSlots = BooleanArray(10)
-
-                fun allocSlot(pid: PointerId): Int? {
-                    activeSlots[pid]?.let { return it }
-                    for (i in 0 until 10) {
-                        if (!usedSlots[i]) {
-                            usedSlots[i] = true
-                            activeSlots[pid] = i
-                            return i
-                        }
-                    }
-                    return null
-                }
-
-                fun cancelAllNativeTouches() {
-                    if (activeSlots.isEmpty()) return
-                    val entries = activeSlots.entries.toList()
-                    for ((pid, slot) in entries) {
-                        val (lx, ly) = lastNormBySlot[slot] ?: (0.5f to 0.5f)
-                        currentOnTouch(slot, 3, lx, ly) // POINTER_FLAG_UP | POINTER_FLAG_CANCELED
-                        usedSlots[slot] = false
-                        lastNormBySlot.remove(slot)
-                        activeSlots.remove(pid)
-                    }
-                }
-
-                val startPos = firstDown.position
-                val downMs = SystemClock.uptimeMillis()
-                var maxSingleTravel = 0f
-                var sawMultiFinger = false
-                var localPinchActive = false
-                var threeFingerDownMs = 0L
-                var threeFingerTapEligible = false
-                var prevCentroid: Offset? = null
-                var prevPinchSpan = 0f
-
-                // Send immediate 1st finger PT_TOUCH DOWN with zero latency
-                liveMapToStream(firstDown.position)?.let { (nx, ny) ->
-                    val slot = allocSlot(firstDown.id)
-                    if (slot != null) {
-                        lastNormBySlot[slot] = nx to ny
-                        currentOnTouch(slot, 0, nx, ny)
-                    }
-                }
-
-                try {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        event.changes.forEach { it.consume() }
-                        val pressed = event.changes.filter { it.pressed }
-
-                        // All fingers lifted: finalize any active native touches or 3-finger tap
-                        if (pressed.isEmpty()) {
-                            val upMs = SystemClock.uptimeMillis()
-                            if (threeFingerTapEligible && upMs - threeFingerDownMs <= 280L) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                toggleKeyboard()
-                            }
-                            if (!localPinchActive) {
-                                // A tap lifts where it went down: finger jitter must not turn it into a pan.
-                                val stillTap = !sawMultiFinger && maxSingleTravel <= touchSlop
-                                for (change in event.changes) {
-                                    val slot = activeSlots.remove(change.id) ?: continue
-                                    val endNorm = (if (stillTap) lastNormBySlot[slot] else null)
-                                        ?: liveMapToStream(change.position)
-                                        ?: lastNormBySlot[slot]
-                                        ?: (0.5f to 0.5f)
-                                    currentOnTouch(slot, 2, endNorm.first, endNorm.second)
-                                    usedSlots[slot] = false
-                                    lastNormBySlot.remove(slot)
-                                }
-                                cancelAllNativeTouches()
-                                if (!sawMultiFinger && maxSingleTravel <= touchSlop && (upMs - downMs) <= 350L) {
-                                    liveMapToStream(startPos)?.let { (tx, ty) ->
-                                        lastTapNormX = tx
-                                        lastTapNormY = ty
-                                    }
-                                    releaseArmedModifiers()
-                                }
-                            }
-                            break
-                        }
-
-                        // Physical desktop: 2+ fingers switch cleanly to local GPU pinch-zoom & pan
-                        // (3-finger quick tap toggles keyboard)
-                        if (!isVirtualDisplay && pressed.size >= 2) {
-                            sawMultiFinger = true
-                            if (!localPinchActive) {
-                                cancelAllNativeTouches()
-                                localPinchActive = true
-                            }
-                            if (pressed.size >= 3) {
-                                if (threeFingerDownMs == 0L) {
-                                    threeFingerDownMs = SystemClock.uptimeMillis()
-                                    threeFingerTapEligible = true
-                                }
-                                prevCentroid = null
-                            } else {
-                                threeFingerTapEligible = false
-                                val centroid = Offset(
-                                    (pressed[0].position.x + pressed[1].position.x) * 0.5f,
-                                    (pressed[0].position.y + pressed[1].position.y) * 0.5f,
-                                )
-                                val span = (pressed[0].position - pressed[1].position).getDistance()
-                                if (prevCentroid != null) {
-                                    applyLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
-                                }
-                                prevCentroid = centroid
-                                prevPinchSpan = span
-                            }
-                            continue
-                        }
-
-                        if (localPinchActive) {
-                            // Once a gesture entered local pinch-zoom on physical desktop, ignore the
-                            // trailing single finger lift so lifting one finger first never triggers a tap.
-                            prevCentroid = null
-                            continue
-                        }
-
-                        // Pure native Windows PT_TOUCH forwarding (1-finger on physical desktop,
-                        // or 1..10 simultaneous fingers on Virtual Phone Display)
-                        if (pressed.size >= 2) {
-                            sawMultiFinger = true
-                        } else if (!sawMultiFinger) {
-                            val dist = (pressed[0].position - startPos).getDistance()
-                            if (dist > maxSingleTravel) maxSingleTravel = dist
-                        }
-
-                        for (change in event.changes) {
-                            val wasActive = activeSlots.containsKey(change.id)
-                            if (change.pressed && !wasActive) {
-                                val slot = allocSlot(change.id) ?: continue
-                                val norm = liveMapToStream(change.position) ?: continue
-                                lastNormBySlot[slot] = norm
-                                currentOnTouch(slot, 0, norm.first, norm.second)
-                            } else if (change.pressed && wasActive) {
-                                // One finger still inside the touch slop: hold the contact where it
-                                // went down so the PC sees a clean tap, not a tiny drag.
-                                if (!sawMultiFinger && maxSingleTravel <= touchSlop) continue
-                                val slot = activeSlots[change.id] ?: continue
-                                val norm = liveMapToStream(change.position) ?: continue
-                                val prev = lastNormBySlot[slot]
-                                if (prev == null || abs(norm.first - prev.first) > 1e-5f || abs(norm.second - prev.second) > 1e-5f) {
-                                    lastNormBySlot[slot] = norm
-                                    currentOnTouch(slot, 1, norm.first, norm.second)
-                                }
-                            } else if (!change.pressed && wasActive) {
-                                val slot = activeSlots.remove(change.id) ?: continue
-                                val endNorm = liveMapToStream(change.position)
-                                    ?: lastNormBySlot[slot]
-                                    ?: (0.5f to 0.5f)
-                                currentOnTouch(slot, 2, endNorm.first, endNorm.second)
-                                usedSlots[slot] = false
-                                lastNormBySlot.remove(slot)
-                            }
-                        }
-                    }
-                } finally {
-                    cancelAllNativeTouches()
-                }
-                return@awaitEachGesture
-            }
-
                 // 3. Precision Trackpad Mode (laptop Precision Touchpad: deferred Tap 1 for tap-and-drag,
                 //    no cursor fling, long-press / 2-finger tap = right-click, 2-finger pinch/pan canvas)
                 trackpadCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
@@ -1117,8 +950,12 @@ fun FullscreenScreen(
 
     @Composable
     fun CursorAndRippleOverlay() {
-        val showCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
-        val cursorScreenPos = if (showCursor) liveStreamToScreen(cursorNormX, cursorNormY) else null
+        val showLocalCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
+        val showHostCursor = state.hostCursorVisible
+        val showCursor = showLocalCursor || showHostCursor
+        val curX = if (showHostCursor) state.hostCursorNormX else cursorNormX
+        val curY = if (showHostCursor) state.hostCursorNormY else cursorNormY
+        val cursorScreenPos = if (showCursor) liveStreamToScreen(curX, curY) else null
         if (cursorScreenPos != null) {
             val glyph = state.cursorGlyphs[state.currentCursorId]
             // Phone px per host desktop px: the cursor image arrives at the size the host shows it,
@@ -1231,6 +1068,23 @@ fun FullscreenScreen(
                     ),
             )
             CursorAndRippleOverlay()
+
+            if (state.hintCode == HINT_NO_DISPLAY) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xCC0B0C10)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    NoDisplayHintContent(
+                        vdriverStatus = state.vdriverStatus,
+                        vdriverError = state.vdriverError,
+                        compact = false,
+                        onInstallDriver = onInstallVirtualDisplayDriver,
+                        onOpenCreate = onOpenCreateVirtualDisplay,
+                    )
+                }
+            }
         }
 
         // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
@@ -1506,11 +1360,47 @@ fun FullscreenScreen(
                         }
 
                         MenuHairline()
+                        MonitorManagementSection(
+                            monitors = state.monitors,
+                            currentIndex = state.currentMonitorIndex,
+                            canCreate = state.sessionPhase == SessionPhase.Connected &&
+                                state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS,
+                            onSelectMonitor = { idx ->
+                                onSelectMonitor(idx)
+                                onMenuExpandedChange(false)
+                            },
+                            onCloseVirtualDisplay = onCloseVirtualDisplay,
+                            onOpenCreateVirtualDisplay = {
+                                onMenuExpandedChange(false)
+                                onOpenCreateVirtualDisplay()
+                            },
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = if (compactPopover) 10.dp else 14.dp,
+                            ),
+                        )
+
+                        MenuHairline()
                         QualitySettingsSection(
                             quality = state.quality,
                             onUpdateQuality = onUpdateQuality,
                             showRouteOption = showRouteOption,
                             routeHint = if (pathLabel.isNotEmpty()) "当前：$pathLabel" else "",
+                            compact = compactPopover,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = if (compactPopover) 10.dp else 14.dp,
+                            ),
+                        )
+
+                        MenuHairline()
+                        AudioSettingsSection(
+                            audio = state.audio,
+                            onToggleEnabled = onToggleAudioEnabled,
+                            onSetVolume = onSetAudioVolume,
+                            onSetMuteHost = onSetAudioMuteHost,
+                            onSetLossless = onSetAudioLossless,
+                            onSetChannels = onSetAudioChannels,
                             compact = compactPopover,
                             modifier = Modifier.padding(
                                 horizontal = 16.dp,

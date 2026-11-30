@@ -44,6 +44,35 @@ pub struct Snap {
     pub suggest: Option<String>,
     pub codes: Vec<Code>,
     pub devs: Vec<Dev>,
+    pub vdriver: Option<VDriverSnap>,
+    pub vdisplays: Vec<VDispSnap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VDriverSnap {
+    /// "not_installed", "installing", "installed", or "failed".
+    pub status: String,
+    pub last_width: u16,
+    pub last_height: u16,
+    pub last_hz: u16,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VDispSnap {
+    pub slot: u8,
+    pub id: String,
+    pub device_name: String,
+    pub width: u16,
+    pub height: u16,
+    pub hz: u16,
+    pub dpi_percent: u16,
+    /// "persistent", "temporary", or "auto".
+    pub kind: String,
+    /// "local" or "remote".
+    pub source_kind: String,
+    pub source_name: String,
+    pub expires_in_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -169,6 +198,31 @@ fn parse_snap(text: &str) -> (Snap, bool) {
                     phone: g(11) == "1",
                 });
             }
+            "vdriver" => {
+                s.vdriver = Some(VDriverSnap {
+                    status: g(1),
+                    last_width: g(2).parse().unwrap_or(crate::vdisplay::DEFAULT_WIDTH),
+                    last_height: g(3).parse().unwrap_or(crate::vdisplay::DEFAULT_HEIGHT),
+                    last_hz: g(4).parse().unwrap_or(crate::vdisplay::DEFAULT_HZ),
+                    error: g(5),
+                });
+            }
+            "vdisp" => {
+                let Ok(slot) = g(1).parse::<u8>() else { continue };
+                s.vdisplays.push(VDispSnap {
+                    slot,
+                    id: g(2),
+                    device_name: g(3),
+                    width: g(4).parse().unwrap_or(0),
+                    height: g(5).parse().unwrap_or(0),
+                    hz: g(6).parse().unwrap_or(60),
+                    dpi_percent: g(7).parse().unwrap_or(100),
+                    kind: g(8),
+                    source_kind: g(9),
+                    source_name: g(10),
+                    expires_in_secs: f.get(11).and_then(|v| v.parse::<u64>().ok()),
+                });
+            }
             _ => {}
         }
     }
@@ -236,6 +290,8 @@ struct Sh {
     sessions: Mutex<BTreeMap<EndpointId, SessionEntry>>,
     /// Installing or removing the service.
     busy: Mutex<Option<String>>,
+    /// Creating, closing or installing virtual display / driver.
+    vdisplay_busy: AtomicBool,
     /// The lobby's own messages (sessions, install), not yet shown.
     notes: Mutex<Vec<Note>>,
     job: Mutex<Option<Job>>,
@@ -477,6 +533,7 @@ impl Backend {
             repaint: Mutex::default(),
             sessions: Mutex::default(),
             busy: Mutex::default(),
+            vdisplay_busy: AtomicBool::new(false),
             notes: Mutex::default(),
             job: Mutex::default(),
             undoables: Mutex::default(),
@@ -780,6 +837,74 @@ impl Backend {
         self.sh.service_missing.load(Ordering::SeqCst)
     }
 
+    pub fn vdisplay_busy(&self) -> bool {
+        self.sh.vdisplay_busy.load(Ordering::SeqCst)
+    }
+
+    pub fn vdisplay_add(&self, width: u16, height: u16, hz: u16) {
+        if self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let b = self.clone();
+        b.sh.changed();
+        let _ = std::thread::Builder::new().name("vdisplay-add".into()).spawn(move || {
+            b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = b.sh.request(&format!("vdisplay-add\t{width}\t{height}\t{hz}")) {
+                b.sh.note(Tone::Err, format!("{e:#}"));
+            }
+            b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            b.refresh();
+        });
+    }
+
+    pub fn vdisplay_close(&self, id: String) {
+        if self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let b = self.clone();
+        b.sh.changed();
+        let _ = std::thread::Builder::new().name("vdisplay-close".into()).spawn(move || {
+            b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = b.sh.request(&format!("vdisplay-close\t{id}")) {
+                b.sh.note(Tone::Err, format!("{e:#}"));
+            }
+            b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            b.refresh();
+        });
+    }
+
+    pub fn vdisplay_driver(&self, install: bool, service_running: bool) {
+        if self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let b = self.clone();
+        b.sh.changed();
+        let _ = std::thread::Builder::new().name("vdisplay-driver".into()).spawn(move || {
+            b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
+            let res = if service_running || crate::vdisplay_driver::is_elevated() {
+                let cmd = if install { "vdisplay-install" } else { "vdisplay-uninstall" };
+                b.sh.request(cmd).map(|_| ())
+            } else {
+                run_elevated_vdisplay(install, &b.sh.key)
+            };
+            match res {
+                Ok(()) => {
+                    let msg = if install {
+                        crate::i18n::tr("虚拟屏驱动已安装", "Virtual display driver installed")
+                    } else {
+                        crate::i18n::tr("虚拟屏驱动已卸载", "Virtual display driver uninstalled")
+                    };
+                    b.sh.note(Tone::Ok, msg);
+                }
+                Err(e) => {
+                    b.sh.note(Tone::Err, format!("{e:#}"));
+                }
+            }
+            b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            b.refresh();
+        });
+    }
+
     /// The window shows (`true`) or went to the tray. Hidden, it does not
     /// count as open: connection codes are void and the temporary devices
     /// forgotten, as when it closed before there was a tray.
@@ -995,6 +1120,59 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Runs `vdisplay install` or `vdisplay uninstall` elevated (when service is not running).
+fn run_elevated_vdisplay(install: bool, key: &Path) -> Result<()> {
+    use windows::{
+        Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+            UI::{
+                Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+                WindowsAndMessaging::SW_HIDE,
+            },
+        },
+        core::{HSTRING, w},
+    };
+    let exe = install::live_exe()?;
+    let sub = if install { "install" } else { "uninstall" };
+    let params = format!("vdisplay {sub} --key \"{}\"", key.display());
+    let (file, params) = (HSTRING::from(exe.as_os_str()), HSTRING::from(params));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        lpParameters: windows::core::PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    let code = unsafe {
+        ShellExecuteExW(&mut info).map_err(|e: windows::core::Error| {
+            if e.code().0 as u32 == 0x8007_04C7 {
+                anyhow!("{}", crate::i18n::tr("已取消管理员授权", "Administrator prompt was cancelled"))
+            } else {
+                anyhow!("{e}")
+            }
+        })?;
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        code
+    };
+    if code != 0 {
+        return Err(anyhow!(
+            "{}",
+            if crate::i18n::is_en() {
+                format!("Driver {sub} exited with code {code}")
+            } else {
+                format!("驱动{}失败（退出码 {code}）", if install { "安装" } else { "卸载" })
+            }
+        ));
+    }
+    Ok(())
 }
 
 /// Runs install-service / uninstall-service elevated (one UAC prompt) and

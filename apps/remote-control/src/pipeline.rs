@@ -75,7 +75,6 @@ pub struct PipeConfig {
     pub viewer444: bool,
 }
 
-#[derive(Default)]
 pub struct PipeShared {
     pub want_key: Arc<AtomicBool>,
     pub stop: AtomicBool,
@@ -98,6 +97,46 @@ pub struct PipeShared {
     /// Optional single-window exclusive capture HWND (`0` = stream full monitor).
     pub target_window: AtomicU64,
     pub target_window_changed: AtomicBool,
+    /// Session start timestamp + last controller pointer-injection timestamp (ms since epoch),
+    /// so `cursor::watch` can distinguish host-local mouse motion from controller-driven moves.
+    pub session_epoch: Instant,
+    pub last_inject_ms: AtomicU64,
+}
+
+impl Default for PipeShared {
+    fn default() -> Self {
+        Self {
+            want_key: Arc::new(AtomicBool::new(false)),
+            stop: AtomicBool::new(false),
+            display: Mutex::new(RECT::default()),
+            monitors: crate::monitors::Selection::default(),
+            no_display: AtomicBool::new(false),
+            quality: Mutex::new(Quality::default()),
+            quality_changed: AtomicBool::new(false),
+            throttle_fps: AtomicU8::new(0),
+            viewer_away: AtomicBool::new(false),
+            target_window: AtomicU64::new(0),
+            target_window_changed: AtomicBool::new(false),
+            session_epoch: Instant::now(),
+            last_inject_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+impl PipeShared {
+    pub fn mark_pointer_inject(&self) {
+        let ms = self.session_epoch.elapsed().as_millis() as u64;
+        self.last_inject_ms.store(ms.max(1), Ordering::Relaxed);
+    }
+
+    pub fn ms_since_pointer_inject(&self) -> u64 {
+        let last = self.last_inject_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            u64::MAX
+        } else {
+            (self.session_epoch.elapsed().as_millis() as u64).saturating_sub(last)
+        }
+    }
 }
 
 /// After a screen change, the same picture is encoded again for at most this
@@ -500,18 +539,53 @@ fn can_encode_444(gpu: &Gpu) -> bool {
     ok
 }
 
+/// Number of encoder input textures rotated in a ring so an async encoder
+/// (e.g. Intel Quick Sync MFT) never races with a capture shader overwriting the
+/// texture it is still encoding.
+const PIC_RING: usize = 4;
+
+struct PicRingSlots {
+    len: usize,
+    write_idx: usize,
+    ready_idx: Option<usize>,
+}
+
+impl PicRingSlots {
+    fn new(len: usize) -> Self {
+        Self { len: len.max(1), write_idx: 0, ready_idx: None }
+    }
+
+    fn write_slot(&self) -> usize {
+        self.write_idx
+    }
+
+    fn mark_written(&mut self) {
+        self.ready_idx = Some(self.write_idx);
+    }
+
+    fn encode_slot(&self) -> usize {
+        self.ready_idx.unwrap_or(self.write_idx)
+    }
+
+    fn after_encode(&mut self, encoded_slot: usize) {
+        if encoded_slot == self.write_idx {
+            self.write_idx = (self.write_idx + 1) % self.len;
+        }
+    }
+}
+
 /// The picture for the encoder, made from the captured image.
 enum Convert {
     /// Zero-copy path for `wgc::Agent`: runs `ToNv12` straight from the
-    /// acquired shared ring texture into `pic` during grab (no intermediate
-    /// 22 MB BGRA copy into `cap.image`).
-    Nv12Agent(crate::nv12::ToNv12, Vec<crate::nv12::Nv12Views>),
-    Nv12(crate::nv12::ToNv12, crate::nv12::Nv12Views),
-    Vp(Vp, vp::VpViews),
+    /// acquired shared ring texture into `pics[pic_idx]` during grab (no
+    /// intermediate 22 MB BGRA copy into `cap.image`).
+    Nv12Agent(crate::nv12::ToNv12, Vec<Vec<crate::nv12::Nv12Views>>),
+    Nv12(crate::nv12::ToNv12, Vec<crate::nv12::Nv12Views>),
+    Vp(Vp, Vec<vp::VpViews>),
     /// Zero-copy 4:4:4 path for `wgc::Agent`: runs `ToAyuv` straight from the
-    /// acquired shared ring texture into `pic` during grab.
-    AyuvAgent(crate::yuv444::ToAyuv, Vec<crate::yuv444::AyuvViews>),
-    Ayuv(crate::yuv444::ToAyuv, crate::yuv444::AyuvViews),
+    /// acquired shared ring texture into `pics[pic_idx]` during grab.
+    AyuvAgent(crate::yuv444::ToAyuv, Vec<Vec<crate::yuv444::AyuvViews>>),
+    Ayuv(crate::yuv444::ToAyuv, Vec<crate::yuv444::AyuvViews>),
 }
 
 /// Computes the active capture pacing FPS given the encoder's configured `fps`
@@ -728,7 +802,9 @@ fn stream(
     }
     let setup_t0 = Instant::now();
     let (pic_w, pic_h) = if yuv444 { (w, h) } else { enc.preferred_input_size().unwrap_or((w, h)) };
-    let pic = yuv_texture(gpu, pic_w, pic_h, yuv444)?;
+    let pics = (0..PIC_RING)
+        .map(|_| yuv_texture(gpu, pic_w, pic_h, yuv444))
+        .collect::<Result<Vec<_>>>()?;
     let inv_sdr_white = cap.hdr_info.inv_sdr_white();
     let vp_in_cs = if cap.fp16 { vp::RGB_SCRGB } else { vp::RGB_FULL };
     let conv = if yuv444 {
@@ -736,12 +812,12 @@ fn stream(
             if let Some(ring) = cap.agent_ring() {
                 let views = ring
                     .iter()
-                    .map(|t| shader.make_views(gpu, t, &pic))
+                    .map(|t| pics.iter().map(|p| shader.make_views(gpu, t, p)).collect::<Result<Vec<_>>>())
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Convert::AyuvAgent(shader, views))
             } else {
                 let img = cap.image(gpu)?;
-                let views = shader.make_views(gpu, img, &pic)?;
+                let views = pics.iter().map(|p| shader.make_views(gpu, img, p)).collect::<Result<Vec<_>>>()?;
                 Ok(Convert::Ayuv(shader, views))
             }
         });
@@ -758,12 +834,12 @@ fn stream(
             if let Some(ring) = cap.agent_ring() {
                 let views = ring
                     .iter()
-                    .map(|t| shader.make_views(gpu, t, &pic))
+                    .map(|t| pics.iter().map(|p| shader.make_views(gpu, t, p)).collect::<Result<Vec<_>>>())
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Convert::Nv12Agent(shader, views))
             } else {
                 let img = cap.image(gpu)?;
-                let views = shader.make_views(gpu, img, &pic)?;
+                let views = pics.iter().map(|p| shader.make_views(gpu, img, p)).collect::<Result<Vec<_>>>()?;
                 Ok(Convert::Nv12(shader, views))
             }
         });
@@ -773,7 +849,7 @@ fn stream(
                 log!("nv12 shader: {e:#}; falling back to VideoProcessor");
                 let vp = Vp::new(gpu, (cap.width, cap.height), (w, h), vp_in_cs, vp::YUV_709)?;
                 let img = cap.image(gpu)?;
-                let views = vp.make_views(img, 0, &pic)?;
+                let views = pics.iter().map(|p| vp.make_views(img, 0, p)).collect::<Result<Vec<_>>>()?;
                 Convert::Vp(vp, views)
             }
         }
@@ -783,7 +859,7 @@ fn stream(
             log!("this video processor cannot rotate: the {}° display is sent sideways", cap.rotation);
         }
         let img = cap.image(gpu)?;
-        let views = vp.make_views(img, 0, &pic)?;
+        let views = pics.iter().map(|p| vp.make_views(img, 0, p)).collect::<Result<Vec<_>>>()?;
         Convert::Vp(vp, views)
     };
     log!("picture setup took {} ms", setup_t0.elapsed().as_millis());
@@ -819,14 +895,18 @@ fn stream(
     let mut cur_pace_fps = effective_pace_fps(fps, sh.throttle_fps.load(Ordering::Relaxed));
     let mut pace = Pace::new(cur_pace_fps, refresh);
     let full = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    let mut pic_slots = PicRingSlots::new(pics.len());
     // A capture that goes on from the last picture brings no new image while
     // the screen is still: start from the last one.
     let again = match &conv {
-        Convert::Nv12Agent(shader, views) => cap.again(|slot| shader.run(gpu, &views[slot])),
-        Convert::AyuvAgent(shader, views) => cap.again(|slot| shader.run_views(gpu, &views[slot])),
+        Convert::Nv12Agent(shader, views) => cap.again(|slot| shader.run(gpu, &views[slot][pic_slots.write_slot()])),
+        Convert::AyuvAgent(shader, views) => cap.again(|slot| shader.run_views(gpu, &views[slot][pic_slots.write_slot()])),
         _ => cap.has_image(),
     };
     if again {
+        if matches!(&conv, Convert::Nv12Agent(_, _) | Convert::AyuvAgent(_, _)) {
+            pic_slots.mark_written();
+        }
         log!("the new picture starts from the last image");
     }
     let mut pending: Option<i64> = again.then(qpc);
@@ -920,12 +1000,19 @@ fn stream(
         // Cap grab wait while throttled so unminimizing wakes and restores full FPS promptly.
         let wait = if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait };
         let wait_ms = wait.as_micros().div_ceil(1000) as u32;
+        let mut agent_wrote = false;
         let grab_res = match &conv {
             Convert::Nv12Agent(shader, views) => cap
-                .grab_agent_with(wait_ms, |slot| shader.run(gpu, &views[slot]))
+                .grab_agent_with(wait_ms, |slot| {
+                    shader.run(gpu, &views[slot][pic_slots.write_slot()]);
+                    agent_wrote = true;
+                })
                 .expect("Nv12Agent is only constructed for Agent capture"),
             Convert::AyuvAgent(shader, views) => cap
-                .grab_agent_with(wait_ms, |slot| shader.run_views(gpu, &views[slot]))
+                .grab_agent_with(wait_ms, |slot| {
+                    shader.run_views(gpu, &views[slot][pic_slots.write_slot()]);
+                    agent_wrote = true;
+                })
                 .expect("AyuvAgent is only constructed for Agent capture"),
             _ => cap.grab(gpu, wait_ms),
         };
@@ -947,6 +1034,9 @@ fn stream(
         };
         match grab {
             Grab::New { present_qpc } => {
+                if agent_wrote {
+                    pic_slots.mark_written();
+                }
                 pending = Some(present_qpc);
                 have_image = true;
                 pic_dirty = true;
@@ -1045,24 +1135,37 @@ fn stream(
         }
         let t_enc = Instant::now();
         let enc_start_qpc = qpc();
+        let mut just_converted = false;
         match &conv {
             Convert::Nv12Agent(_, _) | Convert::AyuvAgent(_, _) => pic_dirty = false,
             Convert::Nv12(s, views) if pic_dirty => {
-                s.run(gpu, views);
+                s.run(gpu, &views[pic_slots.write_slot()]);
+                pic_slots.mark_written();
                 pic_dirty = false;
+                just_converted = true;
             }
             Convert::Vp(v, views) if pic_dirty => {
-                v.blt_views(views, full)?;
+                v.blt_views(&views[pic_slots.write_slot()], full)?;
+                pic_slots.mark_written();
                 pic_dirty = false;
+                just_converted = true;
             }
             Convert::Ayuv(a, views) if pic_dirty => {
-                a.run_views(gpu, views);
+                a.run_views(gpu, &views[pic_slots.write_slot()]);
+                pic_slots.mark_written();
                 pic_dirty = false;
+                just_converted = true;
             }
             Convert::Nv12(_, _) | Convert::Vp(_, _) | Convert::Ayuv(_, _) => {}
         }
+        if just_converted {
+            unsafe { gpu.ctx.Flush() };
+        }
         pending = None;
-        let r = match enc.encode(&pic, Duration::from_millis(100), None) {
+        let encode_idx = pic_slots.encode_slot();
+        let enc_res = enc.encode(&pics[encode_idx], Duration::from_millis(100), None);
+        pic_slots.after_encode(encode_idx);
+        let r = match enc_res {
             Ok(None) if no_output_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) => {
                 Err(anyhow!("the encoder gave no frame for 1 s"))
             }
@@ -1400,5 +1503,40 @@ mod tests {
             let got = sent_per_second(fps, hz);
             assert!((got - want).abs() <= 1.0, "{fps} fps from a {hz} Hz display: {got} a second");
         }
+    }
+
+    #[test]
+    fn pic_ring_slots_never_overwrite_in_flight_texture() {
+        let mut s = super::PicRingSlots::new(4);
+        assert_eq!(s.write_slot(), 0);
+        // Frame 1 captured and skipped before encode: stays on write slot 0.
+        s.mark_written();
+        assert_eq!(s.write_slot(), 0);
+        s.mark_written();
+        assert_eq!(s.encode_slot(), 0);
+        // Submitting slot 0 advances write_slot to 1 while slot 0 stays ready for refines.
+        s.after_encode(0);
+        assert_eq!(s.write_slot(), 1);
+        assert_eq!(s.encode_slot(), 0);
+        // Still-screen refine re-encodes slot 0 without moving write_slot off idle slot 1.
+        s.after_encode(s.encode_slot());
+        assert_eq!(s.write_slot(), 1);
+        assert_eq!(s.encode_slot(), 0);
+        // Next motion frame writes to slot 1 (distinct from slot 0), encodes it, advances to 2.
+        assert_eq!(s.write_slot(), 1);
+        s.mark_written();
+        let idx = s.encode_slot();
+        assert_eq!(idx, 1);
+        s.after_encode(idx);
+        assert_eq!(s.write_slot(), 2);
+        // Wraps cleanly around the 4-slot ring.
+        for expected in [2, 3, 0] {
+            assert_eq!(s.write_slot(), expected);
+            s.mark_written();
+            let e = s.encode_slot();
+            assert_eq!(e, expected);
+            s.after_encode(e);
+        }
+        assert_eq!(s.write_slot(), 1);
     }
 }

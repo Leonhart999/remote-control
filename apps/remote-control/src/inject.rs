@@ -1134,7 +1134,7 @@ fn stream_to_desktop(d: &RECT, x: u16, y: u16) -> (i32, i32) {
 }
 
 /// Desktop pixel to stream position, clamped to `display`.
-fn desktop_to_stream(d: &RECT, px: i32, py: i32) -> (u16, u16) {
+pub fn desktop_to_stream(d: &RECT, px: i32, py: i32) -> (u16, u16) {
     let w = (d.right - d.left - 1).max(1) as i64;
     let h = (d.bottom - d.top - 1).max(1) as i64;
     let x = ((px - d.left).clamp(0, w as i32) as i64 * 65535 / w) as u16;

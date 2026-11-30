@@ -1,6 +1,7 @@
 package com.rc.android.model
 
 import androidx.compose.ui.graphics.ImageBitmap
+import java.util.Locale
 
 enum class AppLayer {
     Devices,
@@ -64,18 +65,48 @@ data class DeviceItem(
         }
 }
 
+const val VDISP_KIND_NONE = 0
+const val VDISP_KIND_PERSISTENT = 1
+const val VDISP_KIND_TEMP = 2
+const val VDISP_KIND_AUTO = 3
+
+const val VDRIVER_NOT_INSTALLED = 0
+const val VDRIVER_INSTALLING = 1
+const val VDRIVER_INSTALLED = 2
+const val VDRIVER_FAILED = 3
+
+const val HINT_NO_DISPLAY = 1
+const val MAX_VIRTUAL_DISPLAYS = 4
+
 data class MonitorInfo(
     val index: Int,
     val name: String,
+    val id: String = "",
     val x: Int,
     val y: Int,
     val width: Int,
     val height: Int,
     val primary: Boolean,
     val rotation: Int,
+    val hz: Int = 60,
+    val isVirtual: Boolean = false,
+    val kind: Int = VDISP_KIND_NONE,
+    val slot: Int = 0,
 ) {
     val displayTitle: String
-        get() = if (primary) "主屏 ${index + 1}" else "副屏 ${index + 1}"
+        get() = when {
+            isVirtual -> if (slot > 0) "虚拟屏 $slot" else "虚拟屏 ${index + 1}"
+            primary -> "主屏 ${index + 1}"
+            else -> "屏幕 ${index + 1}"
+        }
+
+    val kindLabel: String
+        get() = when (kind) {
+            VDISP_KIND_PERSISTENT -> "常驻"
+            VDISP_KIND_TEMP -> "临时"
+            VDISP_KIND_AUTO -> "自动"
+            else -> ""
+        }
 
     val shortRes: String
         get() {
@@ -135,12 +166,67 @@ data class QualityPrefs(
     val showStatsHud: Boolean = false,
 )
 
-data class VirtualDisplayState(
-    val active: Boolean = false,
-    val width: Int = 0,
-    val height: Int = 0,
-    val dpiPercent: Int = 0,
+data class AudioState(
+    val enabled: Boolean = true,
+    val volume: Int = 100,
+    val lastNonzeroVol: Int = 100,
+    val channels: Int = 2,
+    val muteHost: Boolean = false,
+    val lossless: Boolean = false,
+    val activeRateHz: Int = 48_000,
+) {
+    val displayVolume: Int
+        get() = if (enabled) volume.coerceIn(0, 100) else 0
+
+    val statusSummary: String
+        get() {
+            if (!enabled || volume <= 0) {
+                return if (muteHost) "未传回本机 · 对方已静音" else "未传回本机"
+            }
+            val parts = ArrayList<String>(4)
+            parts.add(if (lossless) "无损 PCM" else "Opus")
+            parts.add(if (channels == 1) "单声道" else "立体声")
+            if (activeRateHz > 0) {
+                val rateText = if (activeRateHz % 1000 == 0) {
+                    "${activeRateHz / 1000} kHz"
+                } else {
+                    String.format(Locale.US, "%.1f kHz", activeRateHz / 1000.0)
+                }
+                parts.add(rateText)
+            }
+            if (muteHost) {
+                parts.add("对方已静音")
+            }
+            return parts.joinToString(" · ")
+        }
+}
+
+data class VdisplayPref(
+    val lastDisplayId: String = "",
+    val hasAuto: Boolean = false,
+    val autoMode: Boolean = true,
+    val customW: Int = 1920,
+    val customH: Int = 1080,
+    val customHz: Int = 60,
 )
+
+data class PhoneDisplaySpec(
+    val width: Int = 1920,
+    val height: Int = 1080,
+    val hz: Int = 60,
+)
+
+fun normalizePhoneDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneDisplaySpec {
+    val long = maxOf(screenW, screenH)
+    val short = minOf(screenW, screenH)
+    val (w, h) = if (long >= 640 && short >= 480) {
+        (long.coerceIn(1280, 3840) and 1.inv()) to (short.coerceIn(720, 2160) and 1.inv())
+    } else {
+        1920 to 1080
+    }
+    val hz = if (screenHz >= 60) screenHz.coerceIn(60, 240) else 60
+    return PhoneDisplaySpec(width = w, height = h, hz = hz)
+}
 
 data class PasteFeedback(
     val ok: Boolean,
@@ -192,11 +278,19 @@ data class RcUiState(
     val sessionMessage: String = "",
     val streamMeta: StreamMeta = StreamMeta(),
     val quality: QualityPrefs = QualityPrefs(),
+    val audio: AudioState = AudioState(),
     val monitors: List<MonitorInfo> = emptyList(),
     val currentMonitorIndex: Int = 0,
     val windows: List<RunningWindowItem> = emptyList(),
     val activeWindow: RunningWindowItem? = null,
-    val virtualDisplay: VirtualDisplayState = VirtualDisplayState(),
+    val vdriverStatus: Int = VDRIVER_NOT_INSTALLED,
+    val vdriverError: String = "",
+    val vdisplayError: String? = null,
+    val vdisplayPref: VdisplayPref = VdisplayPref(),
+    val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
+    val createDisplayOpen: Boolean = false,
+    val createDisplayForNoDisplay: Boolean = false,
+    val noDisplayDismissed: Boolean = false,
     val appIcons: Map<String, ImageBitmap> = emptyMap(),
     val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
     val liveStats: LiveStats = LiveStats(),
@@ -210,6 +304,9 @@ data class RcUiState(
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val hostCursorVisible: Boolean = false,
+    val hostCursorNormX: Float = 0.5f,
+    val hostCursorNormY: Float = 0.5f,
     val remoteEditable: Boolean = false,
     val remoteEditableTick: Long = 0L,
     val toastMessage: String? = null,

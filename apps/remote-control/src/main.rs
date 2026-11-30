@@ -61,6 +61,7 @@ mod torgb;
 mod trace;
 mod update;
 mod vdisplay;
+mod vdisplay_driver;
 mod video_rx;
 mod video_tx;
 mod view;
@@ -163,6 +164,8 @@ enum Cmd {
     },
     /// Show whether the service is installed and running, and its device id.
     ServiceStatus,
+    /// Manage the SudoVDA virtual display driver and local virtual displays.
+    Vdisplay(cli::VdisplayArgs),
     /// Check for a newer release and optionally download and install it.
     Update(update::UpdateArgs),
     /// Diagnose P2P hole-punching, IPv6, proxy/TUN, firewall and relay connectivity.
@@ -301,6 +304,7 @@ fn main() -> Result<()> {
             install::uninstall(from_lobby.as_deref(), lobby_pid)
         }
         Cmd::ServiceStatus => install::status(),
+        Cmd::Vdisplay(a) => cli::vdisplay(a),
         Cmd::Update(a) => update::run_cli(a),
         Cmd::Doctor(a) => doctor::run_cli(a),
         Cmd::FixNet(a) => doctor::run_fix_net(a),

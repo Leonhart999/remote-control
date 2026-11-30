@@ -23,14 +23,17 @@ use windows::{
             DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
             MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
         },
-        UI::WindowsAndMessaging::GetCursorPos,
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::GetCursorPos,
+        },
     },
     core::PCWSTR,
 };
 
 use crate::{
     log,
-    proto::{Msg, Quality, Streaming},
+    proto::{Msg, Quality, Streaming, VdisplayHello, VdisplaySpec},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +93,8 @@ pub struct Screen {
     pub size: (u16, u16),
     /// Refresh rate; 0 if Windows did not say.
     pub hz: u16,
+    /// DPI scaling in percent (100, 125, 150, ...).
+    pub dpi_percent: u16,
 }
 
 struct State {
@@ -203,13 +208,19 @@ fn screen_of(m: HMONITOR) -> Screen {
     let mut mi = MONITORINFOEXW::default();
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     if !unsafe { GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
-        return Screen { size: (0, 0), hz: 0 };
+        return Screen { size: (0, 0), hz: 0, dpi_percent: 100 };
     }
     let r = mi.monitorInfo.rcMonitor;
     let size = ((r.right - r.left).clamp(0, 65535) as u16, (r.bottom - r.top).clamp(0, 65535) as u16);
     let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
     let ok = unsafe { EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
-    Screen { size, hz: if ok { dm.dmDisplayFrequency.min(1000) as u16 } else { 0 } }
+    let (mut dx, mut dy) = (96u32, 96u32);
+    let dpi_percent = if unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() && dx > 0 {
+        ((dx * 100 + 48) / 96).clamp(100, 300) as u16
+    } else {
+        100
+    };
+    Screen { size, hz: if ok { dm.dmDisplayFrequency.min(1000) as u16 } else { 0 }, dpi_percent }
 }
 
 /// The saved choice for `device` (before connecting: its 线路).
@@ -262,7 +273,146 @@ pub fn choice() -> Choice {
 
 /// The screen the session window is on (the one under the pointer before it opens).
 pub fn screen() -> Screen {
-    STATE.lock().unwrap().as_ref().map_or(Screen { size: (0, 0), hz: 0 }, |s| s.screen)
+    STATE.lock().unwrap().as_ref().map_or(Screen { size: (0, 0), hz: 0, dpi_percent: 100 }, |s| s.screen)
+}
+
+/// "Follow controller" virtual display spec matching the monitor holding the viewer window
+/// (clamped to 1280..=3840 long side, 720..=2160 short side, 60..=240 Hz, even pixels).
+pub fn follow_vdisplay_spec() -> VdisplaySpec {
+    let s = screen();
+    let (mut w, mut h) = if s.size.0 >= 640 && s.size.1 >= 480 { s.size } else { (1920, 1080) };
+    if w >= h {
+        w = (w.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
+        h = (h.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
+    } else {
+        w = (w.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
+        h = (h.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
+    }
+    let hz = if s.hz >= crate::vdisplay::MIN_HZ {
+        s.hz.clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ)
+    } else {
+        60
+    };
+    VdisplaySpec { width: w, height: h, hz, dpi_percent: s.dpi_percent.clamp(100, 300) }
+}
+
+/// Per-host virtual display preferences saved on the Windows controller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VdisplayPref {
+    pub last_display_id: String,
+    pub has_auto: bool,
+    pub auto_mode: bool,
+    pub custom_w: u16,
+    pub custom_h: u16,
+    pub custom_hz: u16,
+}
+
+impl Default for VdisplayPref {
+    fn default() -> Self {
+        Self {
+            last_display_id: String::new(),
+            has_auto: false,
+            auto_mode: true,
+            custom_w: crate::vdisplay::DEFAULT_WIDTH,
+            custom_h: crate::vdisplay::DEFAULT_HEIGHT,
+            custom_hz: crate::vdisplay::DEFAULT_HZ,
+        }
+    }
+}
+
+fn vdisp_pref_path() -> PathBuf {
+    crate::net::default_key_path().with_file_name("vdisplay-view.txt")
+}
+
+fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
+    let f: Vec<&str> = line.trim_end().split('\t').collect();
+    if f.len() < 6 {
+        return None;
+    }
+    let dev = f[0];
+    if dev.is_empty() {
+        return None;
+    }
+    Some((
+        dev,
+        VdisplayPref {
+            last_display_id: f[1].to_string(),
+            has_auto: f[2] == "1",
+            auto_mode: f[3] != "0",
+            custom_w: f[4].parse().unwrap_or(crate::vdisplay::DEFAULT_WIDTH),
+            custom_h: f[5].parse().unwrap_or(crate::vdisplay::DEFAULT_HEIGHT),
+            custom_hz: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(crate::vdisplay::DEFAULT_HZ),
+        },
+    ))
+}
+
+pub fn vdisp_pref(device: &str) -> VdisplayPref {
+    let Ok(text) = std::fs::read_to_string(vdisp_pref_path()) else {
+        return VdisplayPref::default();
+    };
+    text.lines()
+        .filter_map(parse_vdisp_pref_line)
+        .find(|(d, _)| *d == device)
+        .map(|(_, p)| p)
+        .unwrap_or_default()
+}
+
+pub fn current_device_id() -> Option<String> {
+    STATE.lock().unwrap().as_ref().map(|s| s.device.clone())
+}
+
+pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
+    let mut p = vdisp_pref(device);
+    let before = p.clone();
+    f(&mut p);
+    if p == before {
+        return;
+    }
+    let path = vdisp_pref_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out: String = text
+        .lines()
+        .filter(|l| parse_vdisp_pref_line(l).is_some_and(|(d, _)| d != device))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
+    out += &format!(
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\n",
+        p.has_auto as u8, p.auto_mode as u8, p.custom_w, p.custom_h, p.custom_hz
+    );
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub fn build_vdisp_hello(device: &str, controller_id: &str, read_only: bool) -> VdisplayHello {
+    let pref = vdisp_pref(device);
+    let follow = follow_vdisplay_spec();
+    let custom = VdisplaySpec {
+        width: pref.custom_w,
+        height: pref.custom_h,
+        hz: pref.custom_hz,
+        dpi_percent: follow.dpi_percent,
+    };
+    let auto_mode = if !pref.has_auto {
+        0
+    } else if pref.auto_mode {
+        1
+    } else {
+        2
+    };
+    VdisplayHello {
+        auto_spec: follow,
+        auto_mode,
+        saved_spec: custom,
+        controller_id: controller_id.to_string(),
+        last_display_id: pref.last_display_id,
+        read_only,
+    }
 }
 
 /// The menu changed the choice: keep it and tell the host, or for 线路 the
@@ -389,7 +539,7 @@ mod tests {
 
     #[test]
     fn what_the_host_is_asked_for() {
-        let screen = Screen { size: (2560, 1440), hz: 165 };
+        let screen = Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 };
         let q = Choice::default().quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 144, 0, false, true));
         let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false }.quality(screen);
@@ -401,12 +551,12 @@ mod tests {
     #[test]
     fn auto_frame_rate_follows_the_screen() {
         let auto = Choice::default();
-        assert_eq!(auto.fps_on(Screen { size: (2880, 1920), hz: 120 }), 120);
-        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 59 }), 59);
-        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 240 }), 144, "at most the menu's highest");
-        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 0 }), 60, "unknown");
-        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 1 }), 60, "the hardware's default");
+        assert_eq!(auto.fps_on(Screen { size: (2880, 1920), hz: 120, dpi_percent: 100 }), 120);
+        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 59, dpi_percent: 100 }), 59);
+        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 240, dpi_percent: 100 }), 144, "at most the menu's highest");
+        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 0, dpi_percent: 100 }), 60, "unknown");
+        assert_eq!(auto.fps_on(Screen { size: (1920, 1080), hz: 1, dpi_percent: 100 }), 60, "the hardware's default");
         let fixed = Choice { fps: 30, ..auto };
-        assert_eq!(fixed.fps_on(Screen { size: (1920, 1080), hz: 120 }), 30);
+        assert_eq!(fixed.fps_on(Screen { size: (1920, 1080), hz: 120, dpi_percent: 100 }), 30);
     }
 }

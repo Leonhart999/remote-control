@@ -16,7 +16,6 @@ internal enum class PadGesture {
     Dragging,
     LongPressed,
     TwoPending,
-    TwoPinchRemote,
     TwoPinchLocal,
     TwoScroll,
     ThreePending,
@@ -36,12 +35,10 @@ internal enum class DirectGesture {
 
 internal interface TrackpadCallbacks {
     fun currentCursor(): Pair<Float, Float>
-    fun isVirtualDisplayActive(): Boolean
     fun sendMouseMove(nx: Float, ny: Float)
     fun sendMouseButton(button: Int, down: Boolean)
     fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean)
     fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float)
-    fun sendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int)
     fun sendWheel(delta: Int, horizontal: Boolean)
     fun onTapDragArmedHaptic()
     fun onLongPressRightBuzz()
@@ -62,7 +59,7 @@ internal interface TrackpadCallbacks {
  * - Single-finger long-press ([longPressTimeoutMs]) is strictly right-click on lift (never drag).
  * - Two-finger tap is also right-click. No cursor fling on lift.
  * - Two-finger parallel drag always scrolls naturally (vertical & horizontal), even when zoomed in.
- * - Two-finger pinch zooms & pans the canvas (or sends remote PTP pinch on a virtual display).
+ * - Two-finger pinch zooms & pans the canvas.
  * - Three-finger tap toggles the keyboard bar.
  */
 internal class TrackpadGestureController(
@@ -98,7 +95,6 @@ internal class TrackpadGestureController(
     private var downTime = 0L
     private var prevSinglePos = Offset.Zero
     private var prevMoveMs = 0L
-    private var ptpPinchActive = false
 
     private var multiDownMs = 0L
     private var multiStartCentroid = Offset.Zero
@@ -144,7 +140,6 @@ internal class TrackpadGestureController(
         prevSinglePos = pos
         prevMoveMs = nowMs
         leftButtonDown = false
-        ptpPinchActive = false
         prevCentroid = null
         prevPinchSpan = 0f
         scrollEmitter.reset()
@@ -193,7 +188,6 @@ internal class TrackpadGestureController(
         // 3+ fingers: quick 3-finger tap = toggle keyboard
         if (pressed.size >= 3) {
             releaseLeftIfHeld()
-            endPtpIfActive()
             val centroid = centroidOf(pressed)
             if (mode != PadGesture.ThreePending && mode != PadGesture.Done) {
                 mode = PadGesture.ThreePending
@@ -221,7 +215,6 @@ internal class TrackpadGestureController(
                 PadGesture.TapDragArmed,
                 PadGesture.Dragging,
                 PadGesture.LongPressed -> {
-                    endPtpIfActive()
                     mode = PadGesture.TwoPending
                     multiDownMs = nowMs
                     multiStartCentroid = centroid
@@ -236,14 +229,8 @@ internal class TrackpadGestureController(
                     if (spanDiff > twoDecisionSlop || moveDist > twoDecisionSlop) {
                         val isPinch = spanDiff >= moveDist * 0.65f && spanDiff > touchSlop
                         if (isPinch) {
-                            if (callbacks.isVirtualDisplayActive()) {
-                                mode = PadGesture.TwoPinchRemote
-                                callbacks.sendTouchpad(3, 0, 0, 1000)
-                                ptpPinchActive = true
-                            } else {
-                                mode = PadGesture.TwoPinchLocal
-                                callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
-                            }
+                            mode = PadGesture.TwoPinchLocal
+                            callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
                         } else {
                             mode = PadGesture.TwoScroll
                             scrollEmitter.reset()
@@ -256,16 +243,6 @@ internal class TrackpadGestureController(
                         prevCentroid = centroid
                         prevPinchSpan = span
                     }
-                }
-                PadGesture.TwoPinchRemote -> {
-                    val ratio = if (multiStartSpan > 1f) {
-                        (span / multiStartSpan).coerceIn(0.25f, 4.0f)
-                    } else {
-                        1f
-                    }
-                    callbacks.sendTouchpad(4, 0, 0, (ratio * 1000).toInt())
-                    prevCentroid = centroid
-                    prevPinchSpan = span
                 }
                 PadGesture.TwoPinchLocal -> {
                     callbacks.onLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
@@ -294,10 +271,6 @@ internal class TrackpadGestureController(
         when (mode) {
             PadGesture.TwoPending, PadGesture.ThreePending -> {
                 // Wait for the remaining finger to lift cleanly so tap-count completes.
-            }
-            PadGesture.TwoPinchRemote -> {
-                endPtpIfActive()
-                mode = PadGesture.Done
             }
             PadGesture.TwoPinchLocal, PadGesture.TwoScroll -> {
                 mode = PadGesture.Done
@@ -412,9 +385,7 @@ internal class TrackpadGestureController(
                     callbacks.onToggleKeyboard()
                 }
             }
-            PadGesture.TwoPinchRemote, PadGesture.TwoPinchLocal, PadGesture.TwoScroll, PadGesture.Done -> {
-                endPtpIfActive()
-            }
+            PadGesture.TwoPinchLocal, PadGesture.TwoScroll, PadGesture.Done -> {}
         }
         mode = PadGesture.Done
     }
@@ -422,7 +393,6 @@ internal class TrackpadGestureController(
     /** Called from `finally` if the gesture coroutine is cancelled mid-gesture. */
     fun onGestureFinally() {
         releaseLeftIfHeld()
-        endPtpIfActive()
         mode = PadGesture.Done
     }
 
@@ -430,13 +400,6 @@ internal class TrackpadGestureController(
         if (leftButtonDown) {
             callbacks.sendMouseButton(0, false)
             leftButtonDown = false
-        }
-    }
-
-    private fun endPtpIfActive() {
-        if (ptpPinchActive) {
-            callbacks.sendTouchpad(5, 0, 0, 1000)
-            ptpPinchActive = false
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Persistent device key, saved computers, and claimed self-hosted relays on Android.
 
 use std::{
+    collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -8,6 +9,102 @@ use std::{
 use anyhow::{Context, Result};
 use iroh::{EndpointId, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+fn default_vdisp_w() -> u16 {
+    1920
+}
+fn default_vdisp_h() -> u16 {
+    1080
+}
+fn default_vdisp_hz() -> u16 {
+    60
+}
+fn default_audio_vol() -> u8 {
+    100
+}
+fn default_audio_ch() -> u8 {
+    2
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPref {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_audio_vol")]
+    pub volume: u8,
+    #[serde(default = "default_audio_ch")]
+    pub channels: u8,
+    #[serde(default)]
+    pub mute_host: bool,
+    #[serde(default)]
+    pub lossless: bool,
+}
+
+impl Default for AudioPref {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 100,
+            channels: 2,
+            mute_host: false,
+            lossless: false,
+        }
+    }
+}
+
+impl AudioPref {
+    pub fn normalized(mut self) -> Self {
+        self.volume = if self.volume == 0 {
+            100
+        } else {
+            self.volume.min(100)
+        };
+        self.channels = self.channels.clamp(1, 2);
+        self
+    }
+
+    pub fn to_cfg(&self, max_rate_hz: u32) -> rc_proto::proto::AudioCfg {
+        rc_proto::proto::AudioCfg {
+            enabled: self.enabled,
+            channels: self.channels.clamp(1, 2),
+            mute_host: self.mute_host,
+            lossless: self.lossless,
+            max_rate_hz,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VdisplayPref {
+    #[serde(default)]
+    pub last_display_id: String,
+    #[serde(default)]
+    pub has_auto: bool,
+    #[serde(default = "default_true")]
+    pub auto_mode: bool,
+    #[serde(default = "default_vdisp_w")]
+    pub custom_w: u16,
+    #[serde(default = "default_vdisp_h")]
+    pub custom_h: u16,
+    #[serde(default = "default_vdisp_hz")]
+    pub custom_hz: u16,
+}
+
+impl Default for VdisplayPref {
+    fn default() -> Self {
+        Self {
+            last_display_id: String::new(),
+            has_auto: false,
+            auto_mode: true,
+            custom_w: 1920,
+            custom_h: 1080,
+            custom_hz: 60,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SavedDevice {
@@ -36,6 +133,10 @@ pub struct StoreData {
     pub primary_relay: Option<String>,
     #[serde(default)]
     pub forgotten: Vec<String>,
+    #[serde(default)]
+    pub vdisplay_prefs: BTreeMap<String, VdisplayPref>,
+    #[serde(default)]
+    pub audio_prefs: BTreeMap<String, AudioPref>,
 }
 
 pub struct Store {
@@ -280,5 +381,53 @@ impl Store {
         self.data.devices.retain(|d| d.id != id_str);
         self.data.forgotten.retain(|x| x != &id_str);
         self.save();
+    }
+
+    pub fn vdisplay_pref(&self, device_id: &str) -> VdisplayPref {
+        self.data
+            .vdisplay_prefs
+            .get(device_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn save_vdisplay_pref(
+        &mut self,
+        device_id: &str,
+        f: impl FnOnce(&mut VdisplayPref),
+    ) -> VdisplayPref {
+        let mut p = self.vdisplay_pref(device_id);
+        let before = p.clone();
+        f(&mut p);
+        if p != before {
+            self.data.vdisplay_prefs.insert(device_id.to_string(), p.clone());
+            self.save();
+        }
+        p
+    }
+
+    pub fn audio_pref(&self, id: &str) -> AudioPref {
+        self.data
+            .audio_prefs
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    pub fn save_audio_pref(
+        &mut self,
+        id: &str,
+        f: impl FnOnce(&mut AudioPref),
+    ) -> AudioPref {
+        let mut p = self.audio_pref(id);
+        let before = p.clone();
+        f(&mut p);
+        p = p.normalized();
+        if p != before {
+            self.data.audio_prefs.insert(id.to_string(), p.clone());
+            self.save();
+        }
+        p
     }
 }
