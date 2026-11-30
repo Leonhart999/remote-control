@@ -1,9 +1,169 @@
 import CoreGraphics
+import Foundation
 import XCTest
 
-/// Logic ported from the Android app in v0.3.0: hub layout, sticky modifiers, quality presets,
-/// window and relay JSON, the network check payload and the PC keyboard rows.
+/// Cross-platform device, update, session geometry, and input behavior.
 final class ParityLogicTests: XCTestCase {
+    // MARK: Device status and path
+
+    func testDevicePathLabels() throws {
+        let cases: [(path: String, lan: Bool, expected: String)] = [
+            ("public", false, "正在尝试直连"),
+            ("direct", true, "局域网直连"),
+            ("direct", false, "直连"),
+            ("relay", true, "自建中转"),
+            ("relay", false, "自建中转"),
+            ("none", true, "局域网"),
+            ("none", false, ""),
+        ]
+        for entry in cases {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "id": "host", "path": entry.path, "on_lan": entry.lan,
+            ])
+            let device = try JSONDecoder().decode(DeviceItem.self, from: data)
+            XCTAssertEqual(device.pathLabel, entry.expected, "\(entry.path), LAN=\(entry.lan)")
+        }
+    }
+
+    func testDecodesUnreachableDeviceWithoutTreatingItAsOnline() throws {
+        let json = #"{"id":"host","status":"unreachable"}"#
+        let device = try JSONDecoder().decode(DeviceItem.self, from: Data(json.utf8))
+        XCTAssertEqual(device.status, "unreachable")
+        XCTAssertFalse(device.isOnline)
+        XCTAssertEqual(device.path, "none")
+        XCTAssertEqual(device.pathLabel, "")
+    }
+
+    // MARK: Release updates
+
+    func testVersionComparisonUsesNumericComponentsAndZeroPadding() {
+        XCTAssertEqual(AppUpdateParser.compareVersions("0.4", "0.4.0"), 0)
+        XCTAssertEqual(AppUpdateParser.compareVersions("0.4.0", "0.4.1"), -1)
+        XCTAssertEqual(AppUpdateParser.compareVersions("0.4.1", "0.4"), 1)
+        XCTAssertEqual(AppUpdateParser.compareVersions("ios-v0.10-beta.2", "v0.10.0"), 0)
+        XCTAssertEqual(AppUpdateParser.compareVersions("v0.4.1+build-7", "ios-v0.4.0"), 1)
+        XCTAssertEqual(AppUpdateParser.compareVersions("0.10", "0.9.99"), 1)
+        XCTAssertEqual(AppUpdateParser.compareVersions("000.004.000", "0.4"), 0)
+        XCTAssertEqual(AppUpdateParser.compareVersions("0.999999999999999999999", "0.10"), 1)
+    }
+
+    func testSelectsHighestPublishedIOSVersionFromUnsortedReleases() throws {
+        let data = try JSONSerialization.data(withJSONObject: [
+            release("ios-v2.0", draft: true), release("v3"), release("ios-v0.9"),
+            release("ios-v0.10"), release("ios-v0.8"), release("ios-v99..1"),
+            release("ios-v4.0", url: "/releases/relative"),
+        ])
+        let selected = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.8").get())
+        XCTAssertEqual(selected.tag, "ios-v0.10")
+        XCTAssertEqual(selected.version, "0.10")
+        XCTAssertEqual(selected.notes, "Notes")
+        XCTAssertEqual(selected.htmlURL.absoluteString, "https://github.com/example/releases/tag/ios-v0.10")
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "v0.10.0").get())
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "ios-v0.10.0").get())
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.11").get())
+    }
+
+    func testPrefersFinalReleaseOverPrereleaseWithSameNumericBase() throws {
+        let prerelease = release("ios-v0.4.1-beta.2")
+        let final = release("ios-v0.4.1+build")
+        let previewOnly = try JSONSerialization.data(withJSONObject: [prerelease])
+        let preview = try AppUpdateParser.latestIOSRelease(from: previewOnly, currentVersion: "0.4").get()
+        XCTAssertEqual(preview?.tag, "ios-v0.4.1-beta.2")
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: previewOnly, currentVersion: "0.4.1").get())
+        for releases in [[prerelease, final], [final, prerelease]] {
+            let data = try JSONSerialization.data(withJSONObject: releases)
+            let latest = try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.4").get()
+            XCTAssertEqual(latest?.tag, "ios-v0.4.1+build")
+            let fromPreview = try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.4.1-beta.2").get()
+            XCTAssertEqual(fromPreview?.tag, "ios-v0.4.1+build")
+        }
+    }
+
+    func testEmptyAndInvalidReleaseResponses() throws {
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: Data("[]".utf8), currentVersion: "0.4").get())
+        for data in [Data(), Data("{}".utf8), Data("[".utf8)] {
+            XCTAssertEqual(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.4"), .failure(.invalidJSON))
+        }
+        XCTAssertEqual(AppUpdateParser.latestIOSRelease(from: Data("[]".utf8), currentVersion: "?"),
+                       .failure(.invalidCurrentVersion))
+    }
+
+    private func release(_ tag: String, draft: Bool = false, url: String? = nil) -> [String: Any] {
+        ["tag_name": tag, "draft": draft, "body": "Notes",
+         "html_url": url ?? "https://github.com/example/releases/tag/\(tag)"]
+    }
+
+    // MARK: Keyboard occlusion and lift
+
+    func testImeLiftKeepsFocusInSafeBandAndCapsBothDirections() {
+        XCTAssertEqual(lift(0.5), 0)
+        XCTAssertEqual(lift(0.75), -30)
+        XCTAssertEqual(lift(1), -60)
+        XCTAssertEqual(lift(0.25), 10)
+        XCTAssertEqual(lift(0), 40)
+        XCTAssertEqual(lift(1, top: 0, bottom: 0), 0)
+        XCTAssertEqual(lift(0, top: 0, bottom: 0), 0)
+    }
+
+    func testImeLiftUsesZoomAndPan() {
+        let pan = CGPoint(x: 15, y: 10)
+        XCTAssertEqual(lift(0.625, scale: 2, pan: pan), -40)
+        XCTAssertEqual(lift(0.625, scale: 2, pan: CGPoint(x: 15, y: -30)), 0)
+        XCTAssertEqual(lift(0.5, scale: 2, pan: pan), 0)
+    }
+
+    func testImeLiftCollapsesNarrowBandToItsTopEdge() {
+        // The top safe edge is y=100, and the bottom edge clamps to the same point.
+        XCTAssertEqual(lift(0.5, top: 80, bottom: 100), 0)
+        XCTAssertEqual(lift(0.25, top: 80, bottom: 100), 50)
+        XCTAssertEqual(lift(0.75, top: 80, bottom: 100), -50)
+    }
+
+    func testKeyboardOcclusionUsesIntersectionWithDesktopBounds() {
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 200)
+        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: -20, y: 140, width: 340, height: 100),
+                                              bounds: bounds), 60)
+        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: 50, y: 80, width: 130, height: 90),
+                                              bounds: bounds), 0)
+        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: 50, y: 140, width: 130, height: 60),
+                                              bounds: bounds), 0)
+        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: 0, y: 200, width: 300, height: 90),
+                                              bounds: bounds), 0)
+    }
+
+    private func lift(_ y: CGFloat, top: CGFloat = 40, bottom: CGFloat = 60,
+                      scale: CGFloat = 1, pan: CGPoint = .zero) -> CGFloat {
+        let size = CGSize(width: 200, height: 200)
+        return ImeLift.compute(focusNorm: CGPoint(x: 0.5, y: y), container: size, stream: size,
+                               scale: scale, pan: pan, topCovered: top, bottomCovered: bottom)
+    }
+
+    // MARK: Pencil tilt
+
+    func testPencilTiltInViewCoordinates() {
+        assertTilt(.pi / 2, dx: 1, dy: 1, x: 0, y: 0)
+        assertTilt(.pi / 3, dx: 2, dy: 0, x: 30, y: 0)
+        assertTilt(.pi / 4, dx: 0, dy: -1, x: 0, y: -45)
+        assertTilt(.pi / 4, dx: 1, dy: -1, x: 35, y: -35)
+        assertTilt(0, dx: -1, dy: 1, x: -90, y: 90)
+        assertTilt(.pi / 4, dx: 0, dy: 0, x: 0, y: 0)
+    }
+
+    func testPencilTiltClampsAltitudeAndRejectsNonFiniteInput() {
+        assertTilt(-0.1, dx: 1, dy: -1, x: 90, y: -90)
+        assertTilt(.pi / 2 + 0.1, dx: 1, dy: 1, x: 0, y: 0)
+        assertTilt(.nan, dx: 1, dy: 0, x: 0, y: 0)
+        assertTilt(.infinity, dx: 1, dy: 0, x: 0, y: 0)
+        assertTilt(.pi / 4, dx: .nan, dy: 1, x: 0, y: 0)
+    }
+
+    private func assertTilt(_ altitude: CGFloat, dx: CGFloat, dy: CGFloat, x: Int, y: Int,
+                            file: StaticString = #filePath, line: UInt = #line) {
+        let tilt = PencilTilt.tiltDegrees(altitudeAngle: altitude, azimuthUnitVector: CGVector(dx: dx, dy: dy))
+        XCTAssertEqual(tilt.x, x, file: file, line: line)
+        XCTAssertEqual(tilt.y, y, file: file, line: line)
+    }
+
     // MARK: HubLayout
 
     func testHubLayoutPicksSideBySideOnWideTablet() {

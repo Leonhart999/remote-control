@@ -53,6 +53,18 @@ struct HubView: View {
                     }
                     .padding(.horizontal, Self.padH)
                     .padding(.top, 4)
+                    .overlay(alignment: .top) {
+                        if let req = model.incomingRememberRequest {
+                            RememberRequestBanner(
+                                device: req,
+                                onAgree: { model.agreeRemember(req) },
+                                onRefuse: { model.refuseRemember(req) }
+                            )
+                            .padding(.horizontal, Self.padH)
+                            .padding(.top, 10)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                    }
                 }
                 if showDock {
                     HubDock(
@@ -68,7 +80,11 @@ struct HubView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+            .overlay {
+                SessionToast(message: model.toast, clearsWheel: showDock)
+            }
             .animation(Theme.Motion.gentle, value: showDock)
+            .animation(Theme.Motion.quick, value: model.incomingRememberRequest?.id)
         }
         .background(Theme.Colors.canvas.ignoresSafeArea())
         .onChange(of: model.windows) { list in
@@ -145,9 +161,11 @@ struct HubTopBar: View {
     let wide: Bool
     let compact: Bool
 
+    @State private var lastBackTap: TimeInterval?
+
     var body: some View {
         HStack(spacing: 10) {
-            Button(action: model.disconnect) {
+            Button(action: handleBackTap) {
                 Label("断开并返回", systemImage: "chevron.left")
                     .labelStyle(.iconOnly)
                     .font(.body.weight(.semibold))
@@ -196,6 +214,30 @@ struct HubTopBar: View {
         }
         .padding(.horizontal, compact ? 8 : 10)
         .frame(minHeight: compact ? 42 : 48)
+        .onChange(of: model.activeDevice?.id) { _ in lastBackTap = nil }
+    }
+
+    private func handleBackTap() {
+        let leavesAtOnce: Bool
+        switch model.phase {
+        case .idle, .disconnected, .error, .waitingConsent:
+            leavesAtOnce = true
+        case .connecting, .connected, .paused:
+            leavesAtOnce = false
+        }
+        if leavesAtOnce {
+            lastBackTap = nil
+            model.disconnect()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let prev = lastBackTap, now - prev <= 2.5 {
+            lastBackTap = nil
+            model.disconnect()
+        } else {
+            lastBackTap = now
+            model.showToast("再点一次断开并返回电脑列表")
+        }
     }
 
     private func rotate() {
@@ -339,5 +381,37 @@ struct HubDesktopTile: View {
             .padding(.horizontal, 24)
             .environment(\.colorScheme, .dark)
         }
+    }
+}
+
+/// Floating top banner shown on the hub when a computer asks to remember this device.
+struct RememberRequestBanner: View {
+    let device: DeviceItem
+    let onAgree: () -> Void
+    let onRefuse: () -> Void
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.s) {
+            Text("「\(device.displayName)」想记住这台设备")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button("拒绝", action: onRefuse)
+                .font(.caption.weight(.medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+            Button("同意", action: onAgree)
+                .font(.caption.weight(.medium))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 460)
+        .floatingGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .accessibilityElement(children: .contain)
     }
 }

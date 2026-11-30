@@ -5,6 +5,7 @@ import UIKit
 @MainActor
 final class ScreenController: ObservableObject {
     @Published var zoomed = false
+    @Published var zoomScale: CGFloat = 1
     weak var view: RemoteScreenView?
 
     func resetZoom() { view?.resetZoom() }
@@ -39,7 +40,7 @@ final class RemoteScreenView: UIView {
     // Inputs from SwiftUI.
     var streamSize = CGSize(width: 1920, height: 1080) { didSet { if streamSize != oldValue { relayout() } } }
     var monitorSize: CGSize?
-    var touchMode: TouchMode = .trackpad { didSet { if touchMode != oldValue { updateCursor() } } }
+    var touchMode: TouchMode = .trackpad { didSet { if touchMode != oldValue { relayout() } } }
     var virtualDisplayActive = false
     var cursorGlyph: CursorGlyph? { didSet { updateCursor() } }
     var cursorVisible = true { didSet { if cursorVisible != oldValue { updateCursor() } } }
@@ -49,6 +50,14 @@ final class RemoteScreenView: UIView {
     var releaseModifiersHandler: () -> Void = {}
     /// True for a modifier scan code the key bar holds down on the computer.
     var latchedModifier: (Int) -> Bool = { _ in false }
+    /// Restarts the toolbar's idle timer.
+    var onScreenInteraction: () -> Void = {}
+    /// Shows a brief toast when Apple Pencil double-tap toggles eraser mode.
+    var onToast: (String) -> Void = { _ in }
+    /// Top area covered by the open key bar (points), for IME lift calculation.
+    var topCoveredInset: CGFloat = 0 { didSet { if topCoveredInset != oldValue { setNeedsLayout() } } }
+    /// Keyboard frame in the screen's coordinate space.
+    var keyboardFrame: CGRect? { didSet { if keyboardFrame != oldValue { setNeedsLayout() } } }
     weak var controller: ScreenController?
 
     private let bridge = RcBridge.shared
@@ -58,8 +67,14 @@ final class RemoteScreenView: UIView {
     // Local view of the picture.
     private var zoom: CGFloat = 1
     private var pan = CGPoint.zero
+    /// The exact pan used by the video frame, including IME lift.
+    private var drawPan = CGPoint.zero
     private var cursorNorm = CGPoint(x: 0.5, y: 0.5)
     private var lastTapNorm = CGPoint(x: 0.5, y: 0.5)
+    private var pendingDirectFocus: CGPoint?
+    private var pencilEraserMode = false
+    private var pencilStrokeFlags = 0
+    private var lastPenNorm = CGPoint(x: 0.5, y: 0.5)
 
     // Tuning in points (Android uses the same numbers in dp).
     private let touchSlop: CGFloat = 8
@@ -132,6 +147,10 @@ final class RemoteScreenView: UIView {
         scroll.allowedScrollTypesMask = .all
         scroll.maximumNumberOfTouches = 0 // trackpad / mouse wheel only, never fingers
         addGestureRecognizer(scroll)
+
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        addInteraction(pencilInteraction)
     }
 
     @available(*, unavailable)
@@ -161,16 +180,34 @@ final class RemoteScreenView: UIView {
 
     private var container: CGSize { bounds.size }
 
+    private var hasTypingOverlay: Bool { topCoveredInset > 0 || keyboardFrame != nil }
+
+    private var bottomCoveredInset: CGFloat {
+        guard let keyboardFrame, let window else { return 0 }
+        let localFrame = window.screen.coordinateSpace.convert(keyboardFrame, to: self)
+        return ImeLift.bottomOcclusion(keyboard: localFrame, bounds: bounds)
+    }
+
     private func relayout() {
-        let clamped = ViewMapping.clampPan(pan, scale: zoom, container: container, stream: streamSize)
-        pan = clamped
+        pan = ViewMapping.clampPan(pan, scale: zoom, container: container, stream: streamSize)
+        let focus = touchMode == .direct ? lastTapNorm : cursorNorm
+        let lift = ImeLift.compute(
+            focusNorm: focus,
+            container: container,
+            stream: streamSize,
+            scale: zoom,
+            pan: pan,
+            topCovered: topCoveredInset,
+            bottomCovered: bottomCoveredInset
+        )
+        drawPan = CGPoint(x: pan.x, y: pan.y + lift)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // The hub preview shares the video layer; take it back when this view shows.
         if videoLayer.superlayer !== layer {
             layer.insertSublayer(videoLayer, at: 0)
         }
-        if let f = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: pan) {
+        if let f = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan) {
             videoLayer.frame = f
         }
         videoLayer.cornerRadius = 0
@@ -178,6 +215,10 @@ final class RemoteScreenView: UIView {
         updateCursor()
         let z = zoom > 1.02
         if controller?.zoomed != z { controller?.zoomed = z }
+        let badgeScale = (zoom * 10).rounded() / 10
+        if let ctrl = controller, ctrl.zoomScale != badgeScale {
+            ctrl.zoomScale = badgeScale
+        }
     }
 
     func resetZoom() {
@@ -191,11 +232,11 @@ final class RemoteScreenView: UIView {
     }
 
     private func toStream(_ p: CGPoint) -> CGPoint? {
-        ViewMapping.screenToStream(p, container: container, stream: streamSize, scale: zoom, pan: pan)
+        ViewMapping.screenToStream(p, container: container, stream: streamSize, scale: zoom, pan: drawPan)
     }
 
     private func toScreen(_ n: CGPoint) -> CGPoint? {
-        ViewMapping.streamToScreen(n, container: container, stream: streamSize, scale: zoom, pan: pan)
+        ViewMapping.streamToScreen(n, container: container, stream: streamSize, scale: zoom, pan: drawPan)
     }
 
     private func updateCursor() {
@@ -286,12 +327,18 @@ final class RemoteScreenView: UIView {
         )
         autoPanForCursor()
         mouseMoveThrottled(cursorNorm, force: force)
-        updateCursor()
+        if hasTypingOverlay {
+            relayout()
+        } else {
+            updateCursor()
+        }
     }
 
     /// Keeps the trackpad cursor inside the view while zoomed by sliding the picture.
     private func autoPanForCursor() {
-        guard zoom > 1.02, let pos = toScreen(cursorNorm) else { return }
+        guard zoom > 1.02,
+              let pos = ViewMapping.streamToScreen(cursorNorm, container: container, stream: streamSize,
+                                                   scale: zoom, pan: pan) else { return }
         var next = pan
         if pos.x < autoPanMargin { next.x += autoPanMargin - pos.x }
         else if pos.x > container.width - autoPanMargin { next.x -= pos.x - (container.width - autoPanMargin) }
@@ -329,7 +376,7 @@ final class RemoteScreenView: UIView {
         if !onScreen, let c = toStream(CGPoint(x: container.width * 0.5, y: container.height * 0.5)) {
             cursorNorm = c
             bridge.mouseMove(c.x, c.y)
-            updateCursor()
+            if hasTypingOverlay { relayout() } else { updateCursor() }
         }
     }
 
@@ -354,7 +401,8 @@ final class RemoteScreenView: UIView {
 
     private func mouseTo(_ p: CGPoint) {
         guard let n = toStream(p) else { return }
-        lastTapNorm = n
+        // Apply a direct gesture's new typing focus after the gesture ends.
+        pendingDirectFocus = n
         bridge.mouseMove(n.x, n.y)
     }
 
@@ -395,6 +443,7 @@ final class RemoteScreenView: UIView {
     // MARK: - UIKit touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onScreenInteraction()
         var added: [UITouch] = []
         for t in touches {
             switch t.type {
@@ -417,6 +466,7 @@ final class RemoteScreenView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onScreenInteraction()
         var moved: [UITouch] = []
         for t in touches {
             if t === penTouch { penMoved(t) }
@@ -435,6 +485,7 @@ final class RemoteScreenView: UIView {
     }
 
     private func lifted(_ touches: Set<UITouch>, cancelled: Bool) {
+        onScreenInteraction()
         var gone: [UITouch] = []
         for t in touches {
             if t === penTouch { penEnded(t) }
@@ -501,6 +552,11 @@ final class RemoteScreenView: UIView {
         longPressTimer = nil
         stopEdgeTimer()
         route = .none
+        if let focus = pendingDirectFocus {
+            pendingDirectFocus = nil
+            lastTapNorm = focus
+            if hasTypingOverlay { relayout() }
+        }
         // A press that ended any way (also a drag turned into a pinch) was the click armed
         // modifiers were waiting for.
         if pressedInGesture {
@@ -516,9 +572,11 @@ final class RemoteScreenView: UIView {
     func cancelInput() {
         cancelGesture()
         trackpad.cancelPendingTap()
+        finishPenStroke(at: lastPenNorm, tilt: (0, 0))
     }
 
     private func cancelGesture() {
+        pendingDirectFocus = nil
         switch route {
         case .trackpad: trackpad.onGestureFinally()
         case .direct: direct.onGestureFinally()
@@ -635,7 +693,7 @@ final class RemoteScreenView: UIView {
         }
         guard active.isEmpty else { return }
         if stillTap && Self.nowMs() - nativeDownMs <= 350, let n = toStream(nativeStart) {
-            lastTapNorm = n
+            pendingDirectFocus = n
             releaseModifiersHandler()
         }
         cancelNativeTouches()
@@ -651,27 +709,41 @@ final class RemoteScreenView: UIView {
         slotNorm = [:]
     }
 
-    // MARK: - Apple Pencil (pen input with pressure, both modes)
+    // MARK: - Apple Pencil (pen input with pressure, tilt, and double-tap eraser toggle)
 
     private func penPressure(_ t: UITouch) -> CGFloat {
         t.maximumPossibleForce > 0 ? t.force / t.maximumPossibleForce : 0.5
+    }
+
+    private func penTilt(_ t: UITouch) -> (x: Int, y: Int) {
+        PencilTilt.tiltDegrees(altitudeAngle: t.altitudeAngle, azimuthUnitVector: t.azimuthUnitVector(in: self))
     }
 
     private func penBegan(_ t: UITouch) {
         guard penTouch == nil, let n = toStream(t.location(in: self)) else { return }
         trackpad.flushPendingTap()
         penTouch = t
-        bridge.pen(phase: 1, n.x, n.y, pressure: penPressure(t))
+        lastPenNorm = n
+        // Windows consumes the eraser flag on the whole contact, from down through up.
+        pencilStrokeFlags = pencilEraserMode ? 2 : 0
+        let tilt = penTilt(t)
+        bridge.pen(phase: 1, n.x, n.y, pressure: penPressure(t), tiltX: tilt.x, tiltY: tilt.y, flags: pencilStrokeFlags)
     }
 
     private func penMoved(_ t: UITouch) {
         guard let n = toStream(t.location(in: self)) else { return }
-        bridge.pen(phase: 2, n.x, n.y, pressure: penPressure(t))
+        lastPenNorm = n
+        let tilt = penTilt(t)
+        bridge.pen(phase: 2, n.x, n.y, pressure: penPressure(t), tiltX: tilt.x, tiltY: tilt.y, flags: pencilStrokeFlags)
     }
 
     private func penEnded(_ t: UITouch) {
-        let n = toStream(t.location(in: self)) ?? CGPoint(x: 0.5, y: 0.5)
-        bridge.pen(phase: 3, n.x, n.y, pressure: 0)
+        finishPenStroke(at: toStream(t.location(in: self)) ?? lastPenNorm, tilt: penTilt(t))
+    }
+
+    private func finishPenStroke(at n: CGPoint, tilt: (x: Int, y: Int)) {
+        guard penTouch != nil else { return }
+        bridge.pen(phase: 3, n.x, n.y, pressure: 0, tiltX: tilt.x, tiltY: tilt.y, flags: pencilStrokeFlags)
         penTouch = nil
     }
 
@@ -708,11 +780,14 @@ final class RemoteScreenView: UIView {
         bridge.mouseButton(pointerButton, down: false)
         pointerTouch = nil
         releaseModifiersHandler()
+        if hasTypingOverlay { relayout() }
     }
 
     @objc private func onHover(_ g: UIHoverGestureRecognizer) {
         switch g.state {
-        case .began, .changed: pointerAt(g.location(in: self))
+        case .began, .changed:
+            onScreenInteraction()
+            pointerAt(g.location(in: self))
         default: break
         }
     }
@@ -720,9 +795,11 @@ final class RemoteScreenView: UIView {
     @objc private func onScroll(_ g: UIPanGestureRecognizer) {
         switch g.state {
         case .began:
+            onScreenInteraction()
             scrollRemainder = .zero
             prepareWheel()
         case .changed:
+            onScreenInteraction()
             let t = g.translation(in: self)
             g.setTranslation(.zero, in: self)
             // About 40 points of two-finger travel per wheel notch (120).
@@ -761,8 +838,7 @@ final class RemoteScreenView: UIView {
             _ = becomeFirstResponder()
             setNeedsLayout()
         } else {
-            cancelGesture()
-            trackpad.cancelPendingTap()
+            cancelInput()
             pendingTapTimer?.invalidate()
             pendingTapTimer = nil
         }
@@ -897,12 +973,34 @@ extension RemoteScreenView: DirectCallbacks {
     func onRipple(pos: CGPoint, isRight: Bool) { ripple(at: pos, right: isRight) }
 }
 
+extension RemoteScreenView: UIPencilInteractionDelegate {
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        togglePencilEraser()
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        togglePencilEraser()
+    }
+
+    private func togglePencilEraser() {
+        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
+        pencilEraserMode.toggle()
+        selectionHaptic.selectionChanged()
+        onScreenInteraction()
+        onToast(pencilEraserMode ? "Apple Pencil：橡皮擦" : "Apple Pencil：画笔")
+    }
+}
+
 /// SwiftUI host for [RemoteScreenView].
 struct RemoteScreen: UIViewRepresentable {
     @ObservedObject var model: AppModel
     let controller: ScreenController
+    let topCoveredInset: CGFloat
+    let keyboardFrame: CGRect?
     let onToggleKeyboard: () -> Void
     let onReleaseModifiers: () -> Void
+    let onScreenInteraction: () -> Void
     let latchedModifier: (Int) -> Bool
 
     func makeUIView(context: Context) -> RemoteScreenView {
@@ -915,7 +1013,11 @@ struct RemoteScreen: UIViewRepresentable {
     func updateUIView(_ v: RemoteScreenView, context: Context) {
         v.toggleKeyboardHandler = onToggleKeyboard
         v.releaseModifiersHandler = onReleaseModifiers
+        v.onScreenInteraction = onScreenInteraction
+        v.onToast = { [weak model] msg in model?.showToast(msg) }
         v.latchedModifier = latchedModifier
+        v.topCoveredInset = topCoveredInset
+        v.keyboardFrame = keyboardFrame
         v.streamSize = model.streamSize
         if let m = model.monitors.first(where: { $0.index == model.currentMonitor }) {
             v.monitorSize = CGSize(width: m.width, height: m.height)

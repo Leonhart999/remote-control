@@ -5,7 +5,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
     var id: String
     var shortId: String
     var name: String
-    /// "online", "checking", "offline", "refused"
+    /// "online", "checking", "offline", "refused", "unreachable"
     var status: String
     var rttMs: Int
     /// "direct", "relay", "public", "none"
@@ -23,7 +23,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
         switch path {
         case "direct": return onLan ? "局域网直连" : "直连"
         case "relay": return "自建中转"
-        case "public": return "公共中转"
+        case "public": return "正在尝试直连"
         default: return onLan ? "局域网" : ""
         }
     }

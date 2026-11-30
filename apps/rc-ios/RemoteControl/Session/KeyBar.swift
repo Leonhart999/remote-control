@@ -14,10 +14,9 @@ struct KeyBar: View {
     let onClose: () -> Void
 
     @State private var draft = ""
-    /// The draft as it was before the last edit, to tell what was just typed.
-    @State private var draftBefore = ""
     @State private var pcKeyboardOpen = false
-    @FocusState private var focused: Bool
+    @State private var focused = false
+    @State private var isComposing = false
 
     struct Key: Identifiable {
         let label: String
@@ -85,11 +84,16 @@ struct KeyBar: View {
     var body: some View {
         VStack(spacing: Theme.Spacing.s) {
             HStack(spacing: Theme.Spacing.s) {
-                if pcKeyboardOpen {
-                    keyRow
-                } else {
-                    draftField
-                    sendButtons
+                ZStack {
+                    // Keep the field mounted so resigning focus can finish marked text.
+                    HStack(spacing: Theme.Spacing.s) {
+                        draftField
+                        sendButtons
+                    }
+                    .opacity(pcKeyboardOpen ? 0 : 1)
+                    .allowsHitTesting(!pcKeyboardOpen)
+                    .accessibilityHidden(pcKeyboardOpen)
+                    if pcKeyboardOpen { keyRow }
                 }
                 toggleButtons
             }
@@ -109,35 +113,28 @@ struct KeyBar: View {
     }
 
     private var draftField: some View {
-        TextField("输入文字发送到电脑", text: $draft)
-            .textFieldStyle(.plain)
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            .focused($focused)
-            .accessibilityLabel("文字输入框")
-            .accessibilityHint("输入后点发送；按住修饰键时输入的字符直接作为组合键发出")
-            .submitLabel(.send)
-            .onSubmit { submitFromKeyboard() }
-            .onChange(of: draft) { text in
-                // With a modifier held, the characters just typed are keys: Ctrl + "c" is the
-                // real Ctrl+C. Text already in the draft is never sent that way.
-                if modifiers.anyActive, let typed = ModifierLatch.appended(old: draftBefore, new: text) {
-                    draft = draftBefore
-                    sendAsKeys(typed)
-                    return
-                }
-                draftBefore = text
-            }
-            .padding(.horizontal, Theme.Spacing.m)
-            .frame(minHeight: Theme.Size.hit)
-            .background(
-                Theme.Colors.onGlassFill,
-                in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
-                    .strokeBorder(focused ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
-            }
+        DraftTextField(
+            placeholder: "输入文字发送到电脑",
+            text: $draft,
+            isFocused: $focused,
+            isComposing: $isComposing,
+            modifierActive: { modifiers.anyActive },
+            onModifierText: { sendAsKeys($0) },
+            onEmptyBackspace: { tapKey(Scan.backspace) },
+            onSubmit: { submitFromKeyboard() }
+        )
+        .accessibilityLabel("文字输入框")
+        .accessibilityHint("输入后点发送；为空时退格直接发给电脑；按住修饰键时输入的字符直接作为组合键发出")
+        .padding(.horizontal, Theme.Spacing.m)
+        .frame(height: Theme.Size.hit)
+        .background(
+            Theme.Colors.onGlassFill,
+            in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
+                .strokeBorder(focused ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+        }
     }
 
     private var sendButtons: some View {
@@ -149,7 +146,7 @@ struct KeyBar: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: Theme.Radius.inner))
-            .disabled(draft.isEmpty)
+            .disabled(draft.isEmpty || isComposing)
             .accessibilityHint("只发文字，不按回车")
 
             Button(action: sendWithEnter) {
@@ -164,6 +161,7 @@ struct KeyBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isComposing)
             .accessibilityHint(draft.isEmpty ? "直接向电脑发送回车键" : "发送输入框里的文字，再按回车")
         }
     }
@@ -255,6 +253,7 @@ struct KeyBar: View {
                     HStack(spacing: Theme.Spacing.xs) {
                         ForEach(Self.clusters[index]) { key in
                             KeyCap(key: key, state: key.mod ? modifiers.state(key.scan) : .off) { tap(key) }
+                                .disabled(key.scan == Scan.backspace && isComposing)
                         }
                     }
                 }
@@ -297,10 +296,12 @@ struct KeyBar: View {
             modifiers.toggle(k.scan)
             return
         }
-        if k.scan == Scan.backspace && !draft.isEmpty {
-            draft.removeLast()
-            draftBefore = draft
-            return
+        if k.scan == Scan.backspace {
+            guard !isComposing else { return }
+            if !draft.isEmpty {
+                draft.removeLast()
+                return
+            }
         }
         if let c = k.chord {
             if modifiers.latch.shortcutNeedsModifier(c) {
@@ -355,7 +356,6 @@ struct KeyBar: View {
     private func sendDraft(withEnter: Bool) {
         let text = draft
         draft = ""
-        draftBefore = ""
         // Newlines and tabs go as real Enter / Tab keys, everything else as text.
         var run = ""
         for ch in text {

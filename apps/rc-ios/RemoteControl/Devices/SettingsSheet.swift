@@ -64,6 +64,7 @@ struct SettingsSheet: View {
                     } label: {
                         Label("版本", systemImage: "info.circle")
                     }
+                    UpdateCheckRow(model: model)
                     if !model.localDeviceId.isEmpty {
                         LabeledContent {
                             Text(String(model.localDeviceId.prefix(10)))
@@ -147,10 +148,16 @@ struct SettingsSheet: View {
     }
 }
 
-/// Read-only network check (IPv6, NAT, relays), with a copyable report.
+/// Read-only network check (IPv6, NAT, relays), collapsible with a copyable report.
 struct NetworkCheckSection: View {
     @ObservedObject var model: AppModel
     @State private var copied = false
+    @State private var collapsed = false
+
+    private var hasItems: Bool {
+        if case .done(let report) = model.networkCheck { return !report.checks.isEmpty }
+        return false
+    }
 
     var body: some View {
         Section {
@@ -168,9 +175,17 @@ struct NetworkCheckSection: View {
                 Spacer(minLength: 0)
                 actions
             }
-            if case .done(let report) = model.networkCheck {
+            if case .done(let report) = model.networkCheck, !collapsed {
                 ForEach(report.checks) { item in
                     checkRow(item)
+                }
+                if !report.plainText.isEmpty {
+                    HStack {
+                        Spacer()
+                        Button(copied ? "已复制" : "复制诊断报告", action: copyReport)
+                            .buttonStyle(.bordered)
+                            .disabled(copied)
+                    }
                 }
             }
         } header: {
@@ -178,27 +193,49 @@ struct NetworkCheckSection: View {
         } footer: {
             Text("仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制报告排查")
         }
+        .onChange(of: model.networkCheck) { phase in
+            if case .running = phase {
+                collapsed = false
+                copied = false
+            }
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            do {
+                try await Task.sleep(nanoseconds: 1_600_000_000)
+                copied = false
+            } catch {
+                // A new report or dismissal cancels the confirmation.
+            }
+        }
     }
 
     @ViewBuilder
     private var actions: some View {
         switch model.networkCheck {
         case .idle:
-            Button("开始检测", action: model.runNetworkCheck)
+            Button("开始检测") { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         case .running:
             ProgressView()
                 .accessibilityHidden(true)
         case .done:
             HStack(spacing: Theme.Spacing.s) {
-                Button(copied ? "已复制" : "复制报告", action: copyReport)
+                if hasItems {
+                    Button {
+                        withAnimation(Theme.Motion.quick) { collapsed.toggle() }
+                    } label: {
+                        Text(collapsed ? "展开" : "收起")
+                    }
                     .buttonStyle(.bordered)
-                Button("重测", action: model.runNetworkCheck)
+                    .accessibilityLabel(collapsed ? "展开诊断详情" : "收起诊断详情")
+                }
+                Button("重测") { model.runNetworkCheck() }
                     .buttonStyle(.bordered)
                     .accessibilityLabel("重新检测")
             }
         case .failed:
-            Button("重试", action: model.runNetworkCheck)
+            Button("重试") { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         }
     }
@@ -219,7 +256,6 @@ struct NetworkCheckSection: View {
         model.copyNetworkReport()
         copied = true
         UIAccessibility.post(notification: .announcement, argument: "已复制检测报告")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
     }
 
     private var statusColor: Color {
@@ -275,6 +311,67 @@ struct NetworkCheckSection: View {
         case .info: return "信息"
         case .warn: return "注意"
         case .error: return "异常"
+        }
+    }
+}
+
+/// Manual check against GitHub Releases (`ios-v*` tags); opens the release page in Safari to
+/// download the latest IPA for sideloading.
+struct UpdateCheckRow: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.m) {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("检查更新")
+                    Text(statusText)
+                        .font(.footnote)
+                        .foregroundStyle(statusColor)
+                }
+            } icon: {
+                Image(systemName: "arrow.down.circle")
+            }
+            Spacer(minLength: 0)
+            actionButton
+        }
+    }
+
+    @ViewBuilder
+    private var actionButton: some View {
+        switch model.updatePhase {
+        case .idle, .upToDate:
+            Button("检查") { model.checkForUpdates() }
+                .buttonStyle(.bordered)
+        case .checking:
+            ProgressView()
+                .accessibilityHidden(true)
+        case .available(let release):
+            Button("前往下载") { openURL(release.htmlURL) }
+                .buttonStyle(.borderedProminent)
+        case .failed:
+            Button("重试") { model.checkForUpdates() }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private var statusText: String {
+        switch model.updatePhase {
+        case .idle: return "手动检查 GitHub 最新版本"
+        case .checking: return "正在检查更新…"
+        case .upToDate: return "已是最新版本"
+        case .available(let release): return "发现新版本 v\(release.version)"
+        case .failed(let message): return message
+        }
+    }
+
+    private var statusColor: Color {
+        switch model.updatePhase {
+        case .available: return .accentColor
+        case .upToDate: return .green
+        case .failed: return .red
+        default: return .secondary
         }
     }
 }

@@ -1,4 +1,13 @@
 import SwiftUI
+import UIKit
+
+/// Preference key reporting the bottom edge of the open key bar in global coordinates.
+private struct TopControlsBottomKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
 
 /// Full-screen remote desktop with the floating toolbar, key bar and the two wheels.
 struct SessionView: View {
@@ -6,6 +15,11 @@ struct SessionView: View {
     @StateObject private var screen = ScreenController()
     @StateObject private var modifiers = KeyModifiers()
     @State private var keyBarOpen = false
+    @State private var toolbarDimmed = false
+    @State private var dimWork: DispatchWorkItem?
+    @State private var lastToolbarWake: TimeInterval = 0
+    @State private var keyboardFrame: CGRect?
+    @State private var topControlsBottom: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
 
@@ -17,8 +31,11 @@ struct SessionView: View {
                 RemoteScreen(
                     model: model,
                     controller: screen,
+                    topCoveredInset: keyBarOpen ? max(0, topControlsBottom - geo.frame(in: .global).minY) : 0,
+                    keyboardFrame: keyBarOpen ? keyboardFrame : nil,
                     onToggleKeyboard: { toggleKeyBar() },
                     onReleaseModifiers: { modifiers.releaseArmed() },
+                    onScreenInteraction: { wakeToolbar() },
                     latchedModifier: { scan in modifiers.state(scan) != .off }
                 )
                 .onAppear { model.updateViewport(geo.size, scale: displayScale) }
@@ -39,13 +56,23 @@ struct SessionView: View {
                 // the container spacing is below the stack spacing, so they stay separate at rest.
                 GlassGroup(spacing: Theme.Spacing.s) {
                     VStack(spacing: Theme.Spacing.m) {
-                        SessionToolbar(model: model, screen: screen, keyBarOpen: keyBarOpen) {
-                            toggleKeyBar()
-                        }
+                        SessionToolbar(
+                            model: model,
+                            screen: screen,
+                            keyBarOpen: keyBarOpen,
+                            dimmed: toolbarDimmed,
+                            onTouch: { wakeToolbar() },
+                            onKeyboard: { toggleKeyBar() }
+                        )
                         if keyBarOpen {
                             KeyBar(model: model, modifiers: modifiers) { closeKeyBar() }
                                 .glassMaterializeTransition(fallback: keyBarFallbackTransition)
                         }
+                    }
+                }
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: TopControlsBottomKey.self, value: proxy.frame(in: .global).maxY)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -59,6 +86,7 @@ struct SessionView: View {
             .padding(.top, Theme.Spacing.s)
             .padding(.horizontal, Theme.Spacing.m)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onPreferenceChange(TopControlsBottomKey.self) { topControlsBottom = $0 }
 
             if isStreaming {
                 wheels
@@ -66,6 +94,7 @@ struct SessionView: View {
 
             SessionToast(message: model.toast, clearsWheel: isStreaming)
         }
+        .ignoresSafeArea(.keyboard)
         .environment(\.colorScheme, .dark)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -75,12 +104,23 @@ struct SessionView: View {
             model.onReleasedAll = { [weak m = modifiers] in m?.forget() }
             model.onPictureChange = { [weak s = screen] in s?.cancelInput() }
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
+            wakeToolbar()
         }
         .onDisappear {
+            dimWork?.cancel()
+            dimWork = nil
             modifiers.releaseAll()
             model.onReleasedAll = {}
             model.onPictureChange = {}
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard keyBarOpen, isKeyboardNotificationForScreen(note) else { return }
+            keyboardFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+            if isKeyboardNotificationForScreen(note) { keyboardFrame = nil }
+        }
+        .onChange(of: keyBarOpen) { _ in wakeToolbar() }
     }
 
     /// Bottom left: pan wheel while zoomed. Bottom right: scroll wheel. Both stay up while typing.
@@ -88,7 +128,10 @@ struct SessionView: View {
         HStack(alignment: .bottom) {
             if screen.zoomed {
                 PanWheel(
-                    onPan: { nx, ny, dt in screen.panStep(nx: nx, ny: ny, dt: dt) },
+                    onPan: { nx, ny, dt in
+                        wakeToolbar()
+                        screen.panStep(nx: nx, ny: ny, dt: dt)
+                    },
                     onEnd: { screen.panEnded() }
                 )
                 .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
@@ -96,8 +139,14 @@ struct SessionView: View {
             }
             Spacer(minLength: 0)
             ScrollWheel(
-                onStart: { screen.prepareWheel() },
-                onStep: { delta, horizontal in model.bridge.wheel(delta, horizontal: horizontal) }
+                onStart: {
+                    wakeToolbar()
+                    screen.prepareWheel()
+                },
+                onStep: { delta, horizontal in
+                    wakeToolbar()
+                    model.bridge.wheel(delta, horizontal: horizontal)
+                }
             )
             .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
         }
@@ -136,7 +185,34 @@ struct SessionView: View {
         withAnimation(keyBarAnimation) {
             keyBarOpen = false
         }
+        keyboardFrame = nil
         modifiers.releaseAll()
         screen.focusScreen()
+    }
+
+    private func wakeToolbar() {
+        if toolbarDimmed { toolbarDimmed = false }
+        if keyBarOpen {
+            dimWork?.cancel()
+            dimWork = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Pointer movement and wheel repeats can arrive every frame.
+        if dimWork != nil && now - lastToolbarWake < 0.1 { return }
+        lastToolbarWake = now
+        dimWork?.cancel()
+        let work = DispatchWorkItem {
+            toolbarDimmed = true
+            dimWork = nil
+        }
+        dimWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    private func isKeyboardNotificationForScreen(_ note: Notification) -> Bool {
+        // From iOS 16.1 onwards the notification object identifies the keyboard's screen.
+        guard let kbScreen = note.object as? UIScreen else { return true }
+        return kbScreen === screen.view?.window?.screen
     }
 }

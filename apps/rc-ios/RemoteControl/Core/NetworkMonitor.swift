@@ -7,9 +7,10 @@ import UIKit
 /// Watches the default network and tells the engine when it really changed (Wi-Fi to cellular,
 /// VPN on or off, new addresses). Path updates come in bursts during a switch, so it waits
 /// until they settle, as Android does (RcViewModel.watchNetwork).
+@MainActor
 final class NetworkMonitor {
     /// Main queue, once per settled change.
-    var onChange: () -> Void = {}
+    var onChange: @MainActor () -> Void = {}
     /// Main queue, every update: the latest path for the network check.
     private(set) var lastPath: NWPath?
 
@@ -36,10 +37,12 @@ final class NetworkMonitor {
             lastKey = key
             return
         }
-        guard key != previous else { return }
         settleWork?.cancel()
+        settleWork = nil
+        guard key != previous else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, let p = self.lastPath else { return }
+            self.settleWork = nil
             let settled = Self.key(p)
             guard settled != self.lastKey else { return }
             self.lastKey = settled
@@ -51,9 +54,11 @@ final class NetworkMonitor {
 
     /// What the engine cares about: reachability, interface kinds and the device's addresses.
     private static func key(_ path: NWPath) -> String {
-        let kinds = path.availableInterfaces.map { "\($0.type)-\($0.name)" }.joined(separator: ",")
+        let kinds = path.availableInterfaces.map { "\($0.type)-\($0.name)" }.sorted().joined(separator: ",")
+        let active = NetEnvCollector.transportName(for: path)
+        let vpn = path.status == .satisfied && NetEnvCollector.vpnActive()
         let addrs = LocalAddresses.read()
-        return "\(path.status)|\(kinds)|\(addrs.v4.joined(separator: ","))|\(addrs.v6.joined(separator: ","))"
+        return "\(path.status)|\(active)|\(vpn)|\(kinds)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
     }
 }
 
@@ -97,26 +102,26 @@ enum LocalAddresses {
 }
 
 /// The device snapshot the engine's network check takes.
+@MainActor
 enum NetEnvCollector {
+    static func transportName(for path: NWPath) -> String {
+        let known: [(NWInterface.InterfaceType, String)] = [
+            (.wifi, "wifi"), (.cellular, "cellular"), (.wiredEthernet, "ethernet")
+        ]
+        if let active = known.first(where: { path.usesInterfaceType($0.0) }) { return active.1 }
+        if path.status == .satisfied { return "other" }
+        // During a switch there can be an interface waiting for a usable route.
+        return known.first(where: { entry in
+            path.availableInterfaces.contains { $0.type == entry.0 }
+        })?.1 ?? "none"
+    }
+
     static func collect(path: NWPath?, appVersion: String) -> NetEnvInfo {
-        var transport = "none"
-        var hasInternet = false
-        if let path, path.status == .satisfied {
-            hasInternet = true
-            if path.usesInterfaceType(.wifi) {
-                transport = "wifi"
-            } else if path.usesInterfaceType(.cellular) {
-                transport = "cellular"
-            } else if path.usesInterfaceType(.wiredEthernet) {
-                transport = "ethernet"
-            } else {
-                transport = "other"
-            }
-        }
-        let addrs = LocalAddresses.read()
+        let hasInternet = path?.status == .satisfied
+        let addrs: (v4: [String], v6: [String]) = hasInternet ? LocalAddresses.read() : ([], [])
         return NetEnvInfo(
-            transport: transport,
-            hasVpn: vpnActive(),
+            transport: path.map { transportName(for: $0) } ?? "none",
+            hasVpn: hasInternet && vpnActive(),
             hasInternet: hasInternet,
             localV4: addrs.v4,
             localV6: addrs.v6,
@@ -126,9 +131,7 @@ enum NetEnvCollector {
         )
     }
 
-    /// True when a VPN carries traffic. iOS keeps several utun interfaces of its own (iCloud
-    /// Private Relay, Continuity), so interface names alone would report a VPN on every device;
-    /// the per-interface proxy settings list only the tunnels in use.
+    /// A scoped tunnel is a VPN hint. System services can also create utun interfaces.
     static func vpnActive() -> Bool {
         guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
               let scoped = settings["__SCOPED__"] as? [String: Any] else { return false }

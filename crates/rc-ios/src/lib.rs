@@ -346,10 +346,23 @@ pub extern "C" fn rc_on_background() {
 /// The shared report is written for Android; name the platform the app really runs on.
 /// `platform` is "iOS" or "iPadOS".
 fn retitle_report(mut report: DoctorReport, platform: &str) -> DoctorReport {
-    report.plain_text = report
-        .plain_text
-        .replacen("Remote Control Android ", &format!("Remote Control {platform} "), 1)
-        .replacen(" · Android ", &format!(" · {platform} "), 1);
+    let mut text = String::with_capacity(report.plain_text.len());
+    for (index, line) in report.plain_text.split_inclusive('\n').enumerate() {
+        if index == 0 {
+            if let Some(title) = line.strip_prefix("Remote Control Android ") {
+                text.push_str(&format!("Remote Control {platform} {title}"));
+                continue;
+            }
+        }
+        if index == 1 && line.starts_with("设备: ") {
+            if let Some((device, version)) = line.rsplit_once(" · Android ") {
+                text.push_str(&format!("{device} · {platform} {version}"));
+                continue;
+            }
+        }
+        text.push_str(line);
+    }
+    report.plain_text = text;
     report
 }
 
@@ -623,5 +636,23 @@ mod tests {
             text,
             "Remote Control iPadOS 网络检测报告 (v0.3.0)\n设备: iPad13,4 · iPadOS 26.1\n正文提到 Android 不改\n"
         );
+    }
+
+    #[test]
+    fn retitle_mid_switch_report_without_device_line_preserves_diagnostics() {
+        let report = DoctorReport {
+            ok: false,
+            level: Level::Warn,
+            summary: "网络正在切换".into(),
+            elapsed_ms: 0,
+            checks: Vec::new(),
+            plain_text: "Remote Control Android 网络检测报告 (v0.4.0)\n结论: 网络正在切换\n详情: Wi-Fi · Android 中继".into(),
+        };
+        let updated = retitle_report(report, "iOS");
+        assert_eq!(
+            updated.plain_text,
+            "Remote Control iOS 网络检测报告 (v0.4.0)\n结论: 网络正在切换\n详情: Wi-Fi · Android 中继"
+        );
+        assert_eq!(updated.summary, "网络正在切换");
     }
 }

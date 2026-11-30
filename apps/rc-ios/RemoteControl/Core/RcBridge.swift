@@ -150,9 +150,12 @@ final class RcBridge {
     }
 
     /// `phase`: 1 down, 2 move, 3 up. `pressure` 0…1.
-    func pen(phase: Int, _ nx: CGFloat, _ ny: CGFloat, pressure: CGFloat, flags: Int = 0) {
-        let p = Int32((min(max(pressure, 0), 1) * 1024).rounded())
-        rc_send_pen(Int32(phase), RcBridge.u16(nx), RcBridge.u16(ny), p, 0, 0, Int32(flags))
+    func pen(phase: Int, _ nx: CGFloat, _ ny: CGFloat, pressure: CGFloat,
+             tiltX: Int = 0, tiltY: Int = 0, flags: Int = 0) {
+        let normalizedPressure = pressure.isFinite ? min(max(pressure, 0), 1) : 0
+        let p = Int32((normalizedPressure * 1024).rounded())
+        rc_send_pen(Int32(phase), RcBridge.u16(nx), RcBridge.u16(ny), p,
+                    Int32(min(max(tiltX, -90), 90)), Int32(min(max(tiltY, -90), 90)), Int32(flags))
     }
 
     func wheel(_ delta: Int, horizontal: Bool) { rc_send_wheel(Int32(delta), horizontal) }

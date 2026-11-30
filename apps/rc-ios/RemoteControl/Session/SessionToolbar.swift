@@ -8,10 +8,13 @@ struct SessionToolbar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var screen: ScreenController
     let keyBarOpen: Bool
+    let dimmed: Bool
+    let onTouch: () -> Void
     let onKeyboard: () -> Void
 
     @Namespace private var glassNamespace
     @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
@@ -23,7 +26,10 @@ struct SessionToolbar: View {
         }
         // The controls have fixed 44 pt frames, so cap the glyph size at large text sizes.
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .opacity(dimmed && !keyBarOpen ? 0.36 : 1)
+        .scaleEffect(dimmed && !keyBarOpen && !reduceMotion ? 0.94 : 1)
         .animation(Theme.Motion.quick, value: screen.zoomed)
+        .animation(Theme.Motion.fade, value: dimmed)
     }
 
     // MARK: - Layouts
@@ -44,8 +50,8 @@ struct SessionToolbar: View {
 
             if screen.zoomed {
                 resetZoomButton
-                    .overlay { borderIfNeeded(Circle()) }
-                    .floatingGlass(in: Circle(), interactive: true)
+                    .overlay { borderIfNeeded(Capsule()) }
+                    .floatingGlass(in: Capsule(), interactive: true)
                     .glassID("resetZoom", in: glassNamespace)
             }
 
@@ -86,7 +92,10 @@ struct SessionToolbar: View {
     // MARK: - Controls
 
     private var backButton: some View {
-        Button(action: model.returnToHub) {
+        Button {
+            onTouch()
+            model.returnToHub()
+        } label: {
             iconLabel("返回导播台", systemImage: "chevron.left")
         }
         .buttonStyle(.plain)
@@ -115,14 +124,25 @@ struct SessionToolbar: View {
 
     private var resetZoomButton: some View {
         Button(action: resetZoom) {
-            iconLabel("恢复原大小", systemImage: "arrow.down.right.and.arrow.up.left")
+            Text(String(format: "%.1f×", Double(screen.zoomScale)))
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, Theme.Spacing.m)
+                .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("恢复原大小")
+        .accessibilityValue(String(format: "%.1f 倍", Double(screen.zoomScale)))
         .accessibilityHint("把放大的画面还原为 1 倍")
     }
 
     private var keyboardButton: some View {
-        Button(action: onKeyboard) {
+        Button {
+            onTouch()
+            onKeyboard()
+        } label: {
             iconLabel("键盘", systemImage: keyBarOpen ? "keyboard.chevron.compact.down" : "keyboard")
         }
         .buttonStyle(.plain)
@@ -149,6 +169,7 @@ struct SessionToolbar: View {
                 Section("显示器") {
                     ForEach(model.monitors) { monitor in
                         Button {
+                            onTouch()
                             model.selectMonitor(monitor.index)
                         } label: {
                             if monitor.index == model.currentMonitor {
@@ -176,6 +197,7 @@ struct SessionToolbar: View {
         } label: {
             iconLabel("更多选项", systemImage: "ellipsis")
         }
+        .simultaneousGesture(TapGesture().onEnded { _ in onTouch() })
         .accessibilityHint("连接信息、画质、显示器、只走中转和断开连接")
     }
 
@@ -267,6 +289,7 @@ struct SessionToolbar: View {
 
     private var resBinding: Binding<Int> {
         Binding(get: { model.quality.resPreset }, set: { v in
+            onTouch()
             var q = model.quality
             q.resPreset = v
             model.setQuality(q)
@@ -275,6 +298,7 @@ struct SessionToolbar: View {
 
     private var fpsBinding: Binding<Int> {
         Binding(get: { model.quality.fpsPreset }, set: { v in
+            onTouch()
             var q = model.quality
             q.fpsPreset = v
             model.setQuality(q)
@@ -283,6 +307,7 @@ struct SessionToolbar: View {
 
     private var mbpsBinding: Binding<Int> {
         Binding(get: { model.quality.mbpsPreset }, set: { v in
+            onTouch()
             var q = model.quality
             q.mbpsPreset = v
             model.setQuality(q)
@@ -290,11 +315,17 @@ struct SessionToolbar: View {
     }
 
     private var relayOnlyBinding: Binding<Bool> {
-        Binding(get: { model.relayOnly }, set: { model.setRelayOnly($0) })
+        Binding(get: { model.relayOnly }, set: {
+            onTouch()
+            model.setRelayOnly($0)
+        })
     }
 
     private var statsHudBinding: Binding<Bool> {
-        Binding(get: { model.showStatsHud }, set: { model.setShowStatsHud($0) })
+        Binding(get: { model.showStatsHud }, set: {
+            onTouch()
+            model.setShowStatsHud($0)
+        })
     }
 
     // MARK: - Actions
@@ -304,15 +335,18 @@ struct SessionToolbar: View {
     }
 
     private func toggleOrientation() {
+        onTouch()
         let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
         model.toggleOrientation(in: scene)
     }
 
     private func toggleTouchMode() {
+        onTouch()
         model.setTouchMode(model.touchMode == .trackpad ? .direct : .trackpad)
     }
 
     private func resetZoom() {
+        onTouch()
         screen.resetZoom()
     }
 }

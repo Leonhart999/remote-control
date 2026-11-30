@@ -20,6 +20,7 @@ struct LiveStats: Equatable {
         switch pathKind {
         case "direct": return "直连"
         case "relay": return "中转"
+        case "public": return "等待直连"
         case "": return ""
         default: return pathKind
         }
@@ -69,6 +70,7 @@ final class AppModel: ObservableObject {
     @Published var showStatsHud = false
     @Published var quality = QualityPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
+    @Published var updatePhase: AppUpdatePhase = .idle
     /// Interface orientations the app allows right now (the ⟳ button locks one).
     @Published private(set) var orientationLock: UIInterfaceOrientationMask = .all
 
@@ -90,7 +92,7 @@ final class AppModel: ObservableObject {
     /// The network check blocks for seconds; it must never hold up input on `io`.
     private let checkQueue = DispatchQueue(label: "rc.netcheck", qos: .userInitiated)
     private let defaults = UserDefaults.standard
-    private let networkMonitor = NetworkMonitor()
+    private let networkMonitor: NetworkMonitor
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundSince: Date?
 
@@ -98,7 +100,9 @@ final class AppModel: ObservableObject {
     /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
     static let backgroundLimit: TimeInterval = 180
 
+    @MainActor
     init() {
+        networkMonitor = NetworkMonitor()
         modelName = UIDevice.current.model // "iPad" / "iPhone"
         customName = defaults.string(forKey: "device_name") ?? ""
         relayOnly = defaults.bool(forKey: "relay_only")
@@ -120,6 +124,10 @@ final class AppModel: ObservableObject {
 
     var deviceName: String { customName.isEmpty ? modelName : customName }
 
+    var incomingRememberRequest: DeviceItem? {
+        layer == .hub ? devices.first(where: { $0.ask == "in" }) : nil
+    }
+
     /// True while a session exists (dialing, waiting, live or paused).
     var inSession: Bool { layer != .devices }
 
@@ -128,6 +136,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - Lifecycle
 
+    @MainActor
     func start() {
         if started {
             refreshLan()
@@ -137,13 +146,12 @@ final class AppModel: ObservableObject {
         networkMonitor.start()
         let dir = Self.filesDir()
         let name = deviceName
-        let lan = LanTargets.csv()
         io.async {
             if let err = self.bridge.start(filesDir: dir, deviceName: name) {
                 DispatchQueue.main.async { self.initError = err }
                 return
             }
-            if !lan.isEmpty { self.bridge.setLanTargets(lan) }
+            self.bridge.setLanTargets(LanTargets.csv())
             self.bridge.triggerScan()
         }
     }
@@ -151,11 +159,12 @@ final class AppModel: ObservableObject {
     func refreshLan() {
         let lan = LanTargets.csv()
         io.async {
-            if !lan.isEmpty { self.bridge.setLanTargets(lan) }
+            self.bridge.setLanTargets(lan)
             self.bridge.triggerScan()
         }
     }
 
+    @MainActor
     private func networkChanged() {
         // Empty too: the old Wi-Fi's addresses are no use on cellular.
         let lan = LanTargets.csv()
@@ -193,7 +202,7 @@ final class AppModel: ObservableObject {
         }
         let lan = LanTargets.csv()
         io.async {
-            if !lan.isEmpty { self.bridge.setLanTargets(lan) }
+            self.bridge.setLanTargets(lan)
             self.bridge.onForeground()
         }
         if inSession { bridge.video.recover() }
@@ -271,6 +280,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - Network check
 
+    @MainActor
     func runNetworkCheck() {
         if case .running = networkCheck { return }
         networkCheck = .running
@@ -297,6 +307,17 @@ final class AppModel: ObservableObject {
 
     static var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+    }
+
+    @MainActor
+    func checkForUpdates() {
+        guard updatePhase != .checking else { return }
+        updatePhase = .checking
+        let version = Self.appVersion
+        Task { [weak self] in
+            let phase = await UpdateChecker.check(currentVersion: version)
+            self?.updatePhase = phase
+        }
     }
 
     // MARK: - Session
