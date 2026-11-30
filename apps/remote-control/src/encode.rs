@@ -186,14 +186,21 @@ impl Default for EncOptions {
     }
 }
 
-/// Intel Quick Sync encodes key frames at a quantiser set by the rate buffer
-/// alone (QP 17 at one frame; the bitrate does not move it), so its key frames
-/// are 4-6 times a frame's budget. Three quarters of a frame makes them a
-/// quarter smaller for 0.3 dB on the frames between. Half a frame halves
-/// them, but then the encoder dies after bitrate changes in sessions. NVIDIA
-/// loses 2 dB on its key frames at three quarters, so it keeps one frame.
-fn default_vbv_frames(encoder: &str) -> f64 {
-    if encoder.contains("Intel") { 0.75 } else { 1.0 }
+/// Legacy Intel Quick Sync MFTs (used when oneVPL is unavailable, e.g. Haswell)
+/// clamp/truncate the encoded bitstream when `CODECAPI_AVEncCommonBufferSize`
+/// is too small (at 10 Mbps / 30 fps, 0.75–2 frames hard-truncates full-screen
+/// scene changes at 84 KB, leaving the bottom half corrupted until a keyframe).
+/// Half a second of buffer with a 250 KB floor prevents truncation across low
+/// and high bitrates while keeping key frames ~60–85 KB and eliminating idle
+/// CBR filler padding. NVIDIA/AMD keep one frame.
+const INTEL_MF_MIN_VBV_BITS: u32 = 2_000_000;
+
+fn default_vbv_frames(encoder: &str, fps: u32) -> f64 {
+    if encoder.contains("Intel") {
+        (fps.max(1) as f64 * 0.5).max(15.0)
+    } else {
+        1.0
+    }
 }
 
 /// Auto quality-vs-speed preset when `EncOptions::speed` is `None`.
@@ -272,7 +279,8 @@ impl Encoder {
             bail!("refusing untrusted Intel Media Foundation HEVC MFT");
         };
         let name = mf::friendly_name(act);
-        let vbv_frames = opts.vbv_frames.unwrap_or_else(|| default_vbv_frames(&name));
+        let vbv_frames = opts.vbv_frames.unwrap_or_else(|| default_vbv_frames(&name, fps));
+        let intel_default_vbv = opts.vbv_frames.is_none() && name.contains("Intel");
         unsafe {
             let mft: IMFTransform = act.ActivateObject().context("ActivateObject")?;
             let attrs = mft.GetAttributes()?;
@@ -293,7 +301,7 @@ impl Encoder {
             // bitrate. With the default (often a second's worth) one frame
             // after a still period can be hundreds of kilobytes, which a slow
             // link needs a long time to carry.
-            match mf::set_u32(&codec, &CODECAPI_AVEncCommonBufferSize, vbv_bits(bitrate, fps, vbv_frames)) {
+            match mf::set_u32(&codec, &CODECAPI_AVEncCommonBufferSize, vbv_bits(bitrate, fps, vbv_frames, intel_default_vbv)) {
                 Ok(()) => crate::log!("encoder rate buffer: {vbv_frames} frame(s)"),
                 Err(e) => crate::log!("encoder ignores the rate buffer size: {e}"),
             }
@@ -611,8 +619,9 @@ impl Drop for MfEncoder {
     }
 }
 
-fn vbv_bits(bitrate: u32, fps: u32, frames: f64) -> u32 {
-    (bitrate as f64 / fps.max(1) as f64 * frames).max(8_000.0) as u32
+fn vbv_bits(bitrate: u32, fps: u32, frames: f64, intel_default: bool) -> u32 {
+    let min = if intel_default { INTEL_MF_MIN_VBV_BITS as f64 } else { 8_000.0 };
+    (bitrate as f64 / fps.max(1) as f64 * frames).max(min) as u32
 }
 
 /// SPS/PPS the encoder publishes on its output type, if any.
@@ -630,7 +639,7 @@ fn sequence_header(mft: &IMFTransform) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::default_speed;
+    use super::{INTEL_MF_MIN_VBV_BITS, default_speed, default_vbv_frames, vbv_bits};
 
     #[test]
     fn default_speed_balances_quality_and_high_refresh() {
@@ -639,5 +648,19 @@ mod tests {
         assert_eq!(default_speed("NVIDIA H.264 Encoder MFT", 60), 50);
         assert_eq!(default_speed("NVIDIA H.264 Encoder MFT", 90), 33);
         assert_eq!(default_speed("NVIDIA H.264 Encoder MFT", 144), 20);
+    }
+
+    #[test]
+    fn intel_mf_vbv_avoids_legacy_truncation_floor() {
+        let intel = "Intel® Quick Sync Video H.264 Encoder MFT";
+        assert_eq!(default_vbv_frames(intel, 30), 15.0);
+        assert_eq!(default_vbv_frames(intel, 60), 30.0);
+        assert_eq!(default_vbv_frames("NVIDIA H.264 Encoder MFT", 60), 1.0);
+        // Low bitrate still respects the 250 KB (2 Mbit) floor on Intel MF.
+        assert_eq!(vbv_bits(2_000_000, 30, default_vbv_frames(intel, 30), true), INTEL_MF_MIN_VBV_BITS);
+        // Normal bitrate scales to half a second of buffer.
+        assert_eq!(vbv_bits(10_000_000, 30, default_vbv_frames(intel, 30), true), 5_000_000);
+        // Explicit override or non-Intel stays unfloored.
+        assert_eq!(vbv_bits(10_000_000, 30, 1.0, false), 333_333);
     }
 }
