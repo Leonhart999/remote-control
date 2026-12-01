@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
 
-use bytes::Bytes;
 use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
 
-pub use rc_proto::audio::{RedFrame, decode_audio_datagram};
+pub use rc_proto::audio::decode_audio_datagram;
 
 /// Maximum total datagram size (in bytes) when attaching redundant audio copies.
 ///
@@ -42,6 +41,7 @@ impl RedEncoder {
         self.last_ch = None;
     }
 
+    #[cfg(test)]
     pub fn encode(
         &mut self,
         seq: u16,
@@ -225,6 +225,9 @@ impl RedLevelCtrl {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use rc_proto::audio::RedFrame;
+
     use super::*;
 
     #[test]

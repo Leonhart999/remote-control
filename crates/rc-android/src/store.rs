@@ -41,9 +41,6 @@ pub struct AudioPref {
     pub volume: u8,
     #[serde(default = "default_audio_ch")]
     pub channels: u8,
-    /// Host mute in files from before `host_volume`; `normalized` turns it into `host_volume` 0.
-    #[serde(default, rename = "mute_host", skip_serializing)]
-    pub legacy_mute_host: bool,
     #[serde(default)]
     pub lossless: bool,
     #[serde(default = "default_host_volume")]
@@ -56,7 +53,6 @@ impl Default for AudioPref {
             enabled: true,
             volume: 100,
             channels: 2,
-            legacy_mute_host: false,
             lossless: false,
             host_volume: HOST_VOL_UNCHANGED,
         }
@@ -72,9 +68,8 @@ impl AudioPref {
         };
         self.channels = self.channels.clamp(1, 2);
         if self.host_volume > 100 {
-            self.host_volume = if self.legacy_mute_host { 0 } else { HOST_VOL_UNCHANGED };
+            self.host_volume = HOST_VOL_UNCHANGED;
         }
-        self.legacy_mute_host = false;
         self
     }
 

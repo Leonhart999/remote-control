@@ -630,7 +630,6 @@ mod tests {
                 enabled: true,
                 volume: 100,
                 channels: 2,
-                legacy_mute_host: false,
                 lossless: false,
                 host_volume: HOST_VOL_UNCHANGED,
             }
@@ -639,7 +638,7 @@ mod tests {
         assert_eq!(empty_cfg.host_volume, HOST_VOL_UNCHANGED);
 
         let zero_vol: AudioPref =
-            serde_json::from_str(r#"{"enabled":false,"volume":0,"channels":9,"mute_host":true,"lossless":true}"#)
+            serde_json::from_str(r#"{"enabled":false,"volume":0,"channels":9,"host_volume":0,"lossless":true}"#)
                 .unwrap();
         let norm = zero_vol.normalized();
         assert!(!norm.enabled);
@@ -655,15 +654,13 @@ mod tests {
         assert!(cfg.lossless);
         assert_eq!(cfg.max_rate_hz, 96_000);
 
-        let explicit: AudioPref =
-            serde_json::from_str(r#"{"host_volume":40,"mute_host":true}"#).unwrap();
+        let explicit: AudioPref = serde_json::from_str(r#"{"host_volume":40}"#).unwrap();
         let norm_explicit = explicit.normalized();
         assert_eq!(norm_explicit.host_volume, 40);
         let cfg_explicit = norm_explicit.to_cfg(48_000);
         assert_eq!(cfg_explicit.host_volume, 40);
 
-        // The old flag is read but never written back.
-        let saved = serde_json::to_string(&norm).unwrap();
-        assert!(!saved.contains("mute_host"), "{saved}");
+        let out_of_range: AudioPref = serde_json::from_str(r#"{"host_volume":200}"#).unwrap();
+        assert_eq!(out_of_range.normalized().host_volume, HOST_VOL_UNCHANGED);
     }
 }

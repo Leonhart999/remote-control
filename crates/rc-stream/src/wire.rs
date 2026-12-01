@@ -37,8 +37,8 @@ pub const PROBE_HDR: usize = 3;
 pub const PROBE_RESULT_LEN: usize = 1 + 2 + 4 + 4;
 
 pub const SHARD_HDR: usize = 1 + 4 + 2 + 2 + 2 + 4;
-pub const ACK_EXT_LEN: usize = 10;
-pub const REPORT_EXT_LEN: usize = 1 + 4 + 4 + 2 + 2 + 2 + 1;
+pub const ACK_LEN: usize = 10;
+pub const REPORT_LEN: usize = 1 + 4 + 4 + 2 + 2 + 2 + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardHeader {
@@ -105,8 +105,8 @@ pub struct Ack {
 }
 
 impl Ack {
-    pub fn encode(&self) -> [u8; ACK_EXT_LEN] {
-        let mut out = [0u8; ACK_EXT_LEN];
+    pub fn encode(&self) -> [u8; ACK_LEN] {
+        let mut out = [0u8; ACK_LEN];
         out[0] = T_ACK;
         out[1..5].copy_from_slice(&self.frame.to_be_bytes());
         out[5] = self.recovered as u8 | (self.resent as u8) << 1;
@@ -115,7 +115,7 @@ impl Ack {
     }
 
     pub fn parse(b: &[u8]) -> Option<Ack> {
-        if b.len() < ACK_EXT_LEN || b[0] != T_ACK {
+        if b.len() < ACK_LEN || b[0] != T_ACK {
             return None;
         }
         Some(Ack {
@@ -173,7 +173,7 @@ pub struct Report {
 
 impl Report {
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(REPORT_EXT_LEN);
+        let mut v = Vec::with_capacity(REPORT_LEN);
         v.push(T_REPORT);
         v.extend_from_slice(&self.shards_expected.to_be_bytes());
         v.extend_from_slice(&self.shards_received.to_be_bytes());
@@ -185,7 +185,7 @@ impl Report {
     }
 
     pub fn parse(b: &[u8]) -> Option<Report> {
-        if b.len() < REPORT_EXT_LEN || b[0] != T_REPORT {
+        if b.len() < REPORT_LEN || b[0] != T_REPORT {
             return None;
         }
         Some(Report {
@@ -306,14 +306,14 @@ mod tests {
     #[test]
     fn acks_and_reports_need_their_full_length() {
         let a = Ack { frame: 42, recovered: true, resent: false, prev_mask: 0b1010_0101 }.encode();
-        assert_eq!(a.len(), ACK_EXT_LEN);
-        assert!(Ack::parse(&a[..ACK_EXT_LEN - 1]).is_none());
+        assert_eq!(a.len(), ACK_LEN);
+        assert!(Ack::parse(&a[..ACK_LEN - 1]).is_none());
         let mut wrong = a;
         wrong[0] = T_REPORT;
         assert!(Ack::parse(&wrong).is_none());
 
         let r = Report { shards_expected: 10, ..Default::default() }.encode();
-        assert_eq!(r.len(), REPORT_EXT_LEN);
-        assert!(Report::parse(&r[..REPORT_EXT_LEN - 1]).is_none());
+        assert_eq!(r.len(), REPORT_LEN);
+        assert!(Report::parse(&r[..REPORT_LEN - 1]).is_none());
     }
 }
