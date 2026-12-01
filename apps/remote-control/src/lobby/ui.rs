@@ -307,7 +307,6 @@ mod ic {
     pub const RENAME: char = '\u{E8AC}';
     pub const TERM: char = '\u{E756}';
     pub const CHECK: char = '\u{E73E}';
-    pub const ADD: char = '\u{E8FA}';
     pub const WARN: char = '\u{E7BA}';
     pub const INFO: char = '\u{E946}';
     pub const OK: char = '\u{E930}';
