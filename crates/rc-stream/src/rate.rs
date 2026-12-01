@@ -105,11 +105,9 @@ const MAX_RANDOM_LOSS: f64 = 0.35;
 /// about `PROBE_ABORT_MS` there.
 const PROBE_EVERY: Duration = Duration::from_secs(5);
 const PROBE_AGAIN: Duration = Duration::from_millis(500);
-/// A probe not answered within this time (or three round trips) is given up;
-/// after `MAX_UNANSWERED` in a row the viewer is taken not to answer probes
-/// at all (an older version).
+/// A probe not answered within this time (or three round trips) is given up,
+/// and the next one waits `PROBE_EVERY`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_UNANSWERED: u32 = 3;
 /// The sender stops a probe early once the round trip has grown this much
 /// since it started: the link is full, and more padding only queues. On a
 /// link that had dropped to a third unseen, a whole probe queued 400 ms.
@@ -167,7 +165,6 @@ pub struct RateController {
     probe_id: u16,
     /// No probe before then (`None`: as soon as the link can be judged).
     next_probe: Option<Instant>,
-    unanswered: u32,
     /// The link before frames last read it lower, and when: tried again by
     /// the next probe (see `lower_link`).
     before_drop: Option<(f64, Instant)>,
@@ -220,7 +217,6 @@ impl RateController {
             probing: None,
             probe_id: 0,
             next_probe: None,
-            unanswered: 0,
             before_drop: None,
             warm: false,
             calm: false,
@@ -286,7 +282,6 @@ impl RateController {
         self.loss = 0.0;
         self.burst_pct = 0.0;
         self.run = 0.0;
-        self.unanswered = 0;
     }
 
     /// A new highest rate (the viewer chose another picture). A higher one is
@@ -334,7 +329,6 @@ impl RateController {
                 return None;
             }
             self.probing = None;
-            self.unanswered += 1;
             self.next_probe = Some(now + PROBE_EVERY);
         }
         let ceiling = self.cfg.max_bps / HEADROOM;
@@ -343,7 +337,7 @@ impl RateController {
             Some(l) => l < ceiling && (retry.is_some() || self.rate >= 0.98 * self.top()),
             None => true,
         };
-        if !(self.warm && self.calm && wanted && self.unanswered < MAX_UNANSWERED && self.next_probe.is_none_or(|t| now >= t)) {
+        if !(self.warm && self.calm && wanted && self.next_probe.is_none_or(|t| now >= t)) {
             return None;
         }
         let bps = match self.link {
@@ -365,7 +359,6 @@ impl RateController {
             return;
         }
         self.probing = None;
-        self.unanswered = 0;
         let retried = self.before_drop.take().is_some();
         // More arriving than was sent is a queue draining (a phone hotspot
         // catching up after a hiccup read 22 Mbps on a 0.7 Mbps probe):
@@ -1191,22 +1184,6 @@ mod tests {
     }
 
     #[test]
-    fn probes_stop_when_the_viewer_never_answers() {
-        let mut t = Instant::now();
-        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 30.0 * MBPS), t);
-        let mut probes = 0;
-        for _ in 0..600 {
-            t += Duration::from_millis(100);
-            c.on_frame_offered(1_000);
-            c.on_frame_acked(20.0, 1_000);
-            c.update(t);
-            probes += c.probe(t).is_some() as u32;
-        }
-        assert_eq!(probes, MAX_UNANSWERED);
-        assert_eq!(c.bitrate(), 30.0 * MBPS, "nothing measured: the rate is left alone");
-    }
-
-    #[test]
     fn late_ack_counts_delivery_without_polluting_rtt() {
         let mut t = Instant::now();
         let mut c = RateController::new(RateConfig::new(2.0 * MBPS, 20.0 * MBPS), t);
@@ -1443,7 +1420,6 @@ mod tests {
         assert_eq!(c.loss, 0.0);
         assert_eq!(c.burst_pct, 0.0);
         assert_eq!(c.run, 0.0);
-        assert_eq!(c.unanswered, 0);
     }
 
     #[test]

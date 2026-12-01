@@ -272,7 +272,7 @@ pub async fn run(
 /// the bytes after the probe's first datagram up to its last, and the time
 /// between them. `p`: number, first arrival and byte count, last ones.
 /// Returns the answer, to be sent once more a report interval later: it is
-/// one datagram, and the host stops probing after three go unanswered.
+/// one datagram, and a lost answer wastes the probe.
 fn send_probe_result(conn: &Connection, p: (u16, Instant, u64, Instant, u64)) -> Option<ProbeResult> {
     let (id, first, first_total, last, last_total) = p;
     let span = last.duration_since(first);
