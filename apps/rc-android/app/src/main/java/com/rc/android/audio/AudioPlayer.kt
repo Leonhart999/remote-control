@@ -19,6 +19,9 @@ class AudioPlayer {
     private var currentChannels: Int = 0
     /** Frames written into [track]; wraps like its playback head. */
     private var framesWritten: Int = 0
+    /** Dropping packets until the queue is down to [LOW_QUEUED_MS]; how many so far. */
+    private var draining = false
+    private var dropped = 0
 
     fun writePcm(sampleRate: Int, channels: Int, pcm16: ByteArray) {
         if (sampleRate <= 0 || channels !in 1..2 || pcm16.isEmpty()) return
@@ -34,9 +37,22 @@ class AudioPlayer {
                 }
                 // The native side keeps at most 80 ms queued, but it counts from the first write:
                 // an output that starts late (a speaker wakes up in 70-160 ms) leaves what came
-                // meanwhile in the track as lasting delay. Drop packets until it is back.
+                // meanwhile in the track as lasting delay. Over MAX_QUEUED_MS, drop packets down to
+                // LOW_QUEUED_MS: cut only to the limit, the queue stays on it and every burst drops again.
                 val head = activeTrack.playbackHeadPosition
-                if (head != 0 && framesWritten - head > sampleRate / 1000 * MAX_QUEUED_MS) return
+                if (head != 0) {
+                    val queuedMs = (framesWritten - head) / (sampleRate / 1000)
+                    if (queuedMs > MAX_QUEUED_MS) draining = true
+                    if (draining) {
+                        if (queuedMs > LOW_QUEUED_MS) {
+                            dropped++
+                            return
+                        }
+                        Log.i(TAG, "dropped $dropped packet(s) to bring the queue down to $queuedMs ms")
+                        draining = false
+                        dropped = 0
+                    }
+                }
                 val written = activeTrack.write(
                     pcm16,
                     0,
@@ -118,6 +134,8 @@ class AudioPlayer {
 
         track = built
         framesWritten = 0
+        draining = false
+        dropped = 0
         currentSampleRate = sampleRate
         currentChannels = channels
         return built
@@ -187,5 +205,6 @@ class AudioPlayer {
     companion object {
         private const val TAG = "AudioPlayer"
         private const val MAX_QUEUED_MS = 100
+        private const val LOW_QUEUED_MS = 60
     }
 }
