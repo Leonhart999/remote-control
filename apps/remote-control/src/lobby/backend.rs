@@ -107,6 +107,7 @@ pub struct Note {
 pub struct Code {
     pub token: String,
     pub age_s: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,31 +154,50 @@ fn preview_snap() -> String {
     t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
-    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone)
+    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone, form)
     let devs = [
-        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0"),
-        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1"),
-        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0"),
-        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0"),
-        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0"),
-        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0"),
+        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0", "2"),
+        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1", "3"),
+        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0", "1"),
+        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0", "1"),
+        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0", "1"),
+        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0", "2"),
     ];
     // `RC_PREVIEW_EMPTY=1`: no devices (the empty page); `RC_PREVIEW_STATES=1`:
     // more of what a card can show (see `Backend::start`).
     if std::env::var_os("RC_PREVIEW_EMPTY").is_some() {
         return t;
     }
-    for (n, listed, auto, st, rtt, path, lan, name, ask, phone) in devs {
-        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\n", id(n)));
+    for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form) in devs {
+        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", id(n)));
     }
     if std::env::var_os("RC_PREVIEW_STATES").is_some() {
-        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\n", id(7)));
-        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\n", id(8)));
+        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\n", id(7)));
+        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\n", id(8)));
         t.push_str("asking\t台式机\n");
-        t.push_str("code\tpreview-a\t40\n");
-        t.push_str("code\tpreview-b\t900\n");
+        let (tok_a, txt_a) = preview_make_code([0xA1; 8]);
+        let (tok_b, txt_b) = preview_make_code([0xB2; 8]);
+        t.push_str(&format!("code\t{tok_a}\t40\t{txt_a}\n"));
+        t.push_str(&format!("code\t{tok_b}\t900\t{txt_b}\n"));
     }
     t
+}
+
+/// Builds a structurally valid `rc1...` connection code for preview builds.
+fn preview_make_code(token: [u8; 8]) -> (String, String) {
+    let device = SecretKey::from_bytes(&[9; 32]).public();
+    let code = rc_ident::conn_code::ConnCode {
+        device,
+        token,
+        find: rc_ident::conn_code::Find::Public(0),
+        addrs: vec!["192.168.1.42:51420".parse().unwrap()],
+    };
+    let mut tok_hex = String::with_capacity(16);
+    for b in token {
+        use std::fmt::Write;
+        let _ = write!(&mut tok_hex, "{b:02x}");
+    }
+    (tok_hex, code.encode())
 }
 
 fn parse_snap(text: &str) -> (Snap, bool, bool) {
@@ -215,7 +235,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool) {
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),
             "suggest" => s.suggest = Some(g(1)),
-            "code" => s.codes.push(Code { token: g(1), age_s: g(2).parse().unwrap_or(0) }),
+            "code" => s.codes.push(Code { token: g(1), age_s: g(2).parse().unwrap_or(0), text: g(3) }),
             "dev" => {
                 let Ok(id) = g(1).parse() else { continue };
                 let st = g(5);
@@ -738,6 +758,13 @@ impl Backend {
 
     /// A request whose answer only matters if it failed (shown as a notice).
     pub fn act(&self, line: &str) {
+        if PREVIEW
+            && let Some(tok) = line.strip_prefix("revoke\t")
+        {
+            self.sh.snap.lock().unwrap().codes.retain(|c| c.token != tok);
+            self.sh.changed();
+            return;
+        }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = self.sh.request(line) {
             self.sh.note(Tone::Err, format!("{e:#}"));
@@ -746,6 +773,14 @@ impl Backend {
     }
 
     pub fn request(&self, line: &str) -> Result<String> {
+        if PREVIEW && line == "code" {
+            let mut token = [0u8; 8];
+            let _ = getrandom::fill(&mut token);
+            let (tok_hex, text) = preview_make_code(token);
+            self.sh.snap.lock().unwrap().codes.push(Code { token: tok_hex, age_s: 0, text: text.clone() });
+            self.sh.changed();
+            return Ok(text);
+        }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         let r = self.sh.request(line);
         self.refresh();

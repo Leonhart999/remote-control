@@ -20,13 +20,16 @@ use egui::{
 };
 use iroh::EndpointId;
 use rc_ident::conn_code::ConnCode;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{
+        SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    },
 };
 
 use super::{
     backend::{Ask, Backend, Dev, SessionInfo, SessionState, Snap, Status, Tone, Undoable},
-    host,
+    host, qr,
 };
 use crate::{
     i18n::{self, LangPref, is_en, tr},
@@ -562,11 +565,25 @@ impl SelfUpdate {
     }
 }
 
+struct QrPop {
+    code: String,
+    matrix: qr::QrCode,
+    split_rect: Rect,
+    opened_at: Instant,
+    fresh_at: Instant,
+    copied_text_at: Option<Instant>,
+    copied_img_at: Option<Instant>,
+    seen_in_snap: bool,
+    just_opened: bool,
+}
+
 pub struct App {
+    hwnd: HWND,
     b: Backend,
     page: Page,
     paste: String,
     copied: Option<Instant>,
+    qr: Option<QrPop>,
     toasts: Vec<Toast>,
     next_id: u64,
     /// The node's notice already shown.
@@ -615,15 +632,17 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             min_inner_size: [720.0, 496.0],
             hidden,
         },
-        move |ctx, _hwnd| {
+        move |ctx, hwnd| {
             setup(ctx);
             let repaint_ctx = ctx.clone();
             b.on_change(move || repaint_ctx.request_repaint());
             App {
+                hwnd,
                 b,
                 page: Page::Devices,
                 paste: String::new(),
                 copied: None,
+                qr: None,
                 toasts: Vec::new(),
                 next_id: 1,
                 seen_notice: None,
@@ -3238,8 +3257,6 @@ enum DevLook {
     Warm,
     /// `button.soft`: a tint and blue text (添加).
     Soft,
-    /// `.copied`: green.
-    Copied,
 }
 
 /// A button in the demo's sizes for this page (28 high on cards, 38 in the
@@ -3269,11 +3286,6 @@ impl<'a> DevBtn<'a> {
 
     fn radius(mut self, r: f32) -> Self {
         self.radius = Some(r);
-        self
-    }
-
-    fn enabled(mut self, on: bool) -> Self {
-        self.enabled = on;
         self
     }
 
@@ -3355,11 +3367,6 @@ impl<'a> DevBtn<'a> {
                 dev_edge_light(&p, rect, rad, c.btn_rim.gamma_multiply(fade), true);
                 dev_blue_text()
             }
-            DevLook::Copied => {
-                p.rect_filled(rect, rad, c.green_tint);
-                p.rect_stroke(rect, rad, Stroke::new(1.0, c.green_tint), StrokeKind::Inside);
-                c.green
-            }
         };
         let fg = fg.gamma_multiply(fade);
         let g = dev_text(ui, self.text, self.size, false, fg);
@@ -3367,15 +3374,7 @@ impl<'a> DevBtn<'a> {
         let mut x = rect.center().x - (icon_w + g.size().x) / 2.0;
         if let Some(ch) = self.icon {
             let at = pos2(x + 7.0, rect.center().y);
-            // `.copied svg.ic`: the tick pops in, turning, 0.4 s `--spring`.
-            let copied = self.look == DevLook::Copied;
-            let pop = if copied { dev_spring(dev_enter(&ctx, id.with("pop"), true, 0.4)) } else { 1.0 };
-            if !copied {
-                dev_enter(&ctx, id.with("pop"), false, 0.4);
-            }
-            let mark = dev_mark(ui);
-            dev_glyph(&p, at, ch, 14.0, fg.gamma_multiply(pop.clamp(0.0, 1.0)), (-30.0f32 * (1.0 - pop)).to_radians());
-            dev_transform_since(ui, mark, dev_scale_about(at, 0.3 + 0.7 * pop), false);
+            dev_glyph(&p, at, ch, 14.0, fg, 0.0);
             x += icon_w;
         }
         p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, fg);
@@ -3435,10 +3434,9 @@ fn dev_spin(ui: &egui::Ui, at: Pos2) {
     ui.ctx().request_repaint();
 }
 
-/// `.tip-box` of 复制本机连接码: under the button's right end once the
-/// pointer has rested on it 0.35 s, dropping in (`--spring`).
-fn dev_copy_tip(ctx: &egui::Context, r: &egui::Response) {
-    let id = Id::new("dev-copy-tip");
+/// `.tip-box` of the top split code capsule: under the hovered half's right end
+/// once the pointer has rested on it 0.35 s, dropping in (`--spring`).
+fn dev_hover_tip(ctx: &egui::Context, id: Id, r: &egui::Response, text: &str) {
     let now = ctx.input(|i| i.time);
     let on = if r.hovered() {
         let t0 = ctx.data_mut(|d| *d.get_temp_mut_or(id.with("t0"), now));
@@ -3457,10 +3455,6 @@ fn dev_copy_tip(ctx: &egui::Context, r: &egui::Response) {
         return;
     }
     let c = pal();
-    let text = tr(
-        "一次性有效（1 小时），对方连入时会弹窗等你允许",
-        "Single-use (valid 1 hr); prompts for approval when peer connects",
-    );
     let anchor = pos2(r.rect.right(), r.rect.bottom() + 8.0);
     egui::Area::new(id).order(Order::Tooltip).fixed_pos(anchor).interactable(false).show(ctx, |ui| {
         ui.multiply_opacity(o.clamp(0.0, 1.0));
@@ -3478,6 +3472,87 @@ fn dev_copy_tip(ctx: &egui::Context, r: &egui::Response) {
         let t = egui::emath::TSTransform::from_translation(vec2(0.0, -6.0 * (1.0 - s))) * dev_scale_about(anchor, 0.96 + 0.04 * s);
         dev_transform_since(ui, mark, t, false);
     });
+}
+
+/// Crisp 16×16 vector QR icon matching the prototype (`SVG.qr`).
+fn paint_qr_icon(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let k = size / 16.0;
+    let o = center - vec2(size * 0.5, size * 0.5);
+    let st = Stroke::new((1.55 * k).max(1.1), color);
+    let rrect = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(o + vec2(x * k, y * k), vec2(w * k, h * k));
+    for (x, y) in [(2.0, 2.0), (9.2, 2.0), (2.0, 9.2)] {
+        p.rect_stroke(rrect(x, y, 4.8, 4.8), 1.0 * k, st, StrokeKind::Middle);
+    }
+    p.rect_filled(rrect(9.0, 9.0, 2.3, 2.3), 0.5 * k, color);
+    p.rect_filled(rrect(12.2, 9.0, 2.1, 1.8), 0.4 * k, color);
+    p.rect_filled(rrect(9.0, 12.6, 2.5, 1.7), 0.4 * k, color);
+    p.rect_filled(rrect(12.5, 11.8, 1.8, 2.5), 0.4 * k, color);
+}
+
+/// Crisp 16×16 vector picture icon matching the prototype (`SVG.img`).
+fn paint_img_icon(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let k = size / 16.0;
+    let o = center - vec2(size * 0.5, size * 0.5);
+    let pt = |x: f32, y: f32| o + vec2(x * k, y * k);
+    let st = Stroke::new((1.45 * k).max(1.0), color);
+    p.rect_stroke(Rect::from_min_size(pt(2.0, 3.0), vec2(12.0 * k, 10.0 * k)), 1.8 * k, st, StrokeKind::Middle);
+    p.circle_filled(pt(5.8, 6.4), 1.15 * k, color);
+    p.add(egui::Shape::line(vec![pt(2.6, 11.4), pt(5.7, 8.5), pt(8.1, 10.6), pt(9.9, 9.0), pt(13.4, 12.0)], st));
+}
+
+/// Crisp vector close cross (`×`).
+fn paint_close_x(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.34;
+    let st = Stroke::new(1.5, color);
+    p.line_segment([center + vec2(-r, -r), center + vec2(r, r)], st);
+    p.line_segment([center + vec2(r, -r), center + vec2(-r, r)], st);
+}
+
+/// Paints an ISO/IEC 18004 QR code inside `rect` with rounded finder patterns and
+/// subtly rounded `#14161c` modules on a crisp `#ffffff` stage (matching `RC_QR.toSvg`).
+fn paint_qr_matrix(p: &egui::Painter, rect: Rect, qr: &qr::QrCode, alpha: f32) {
+    let pad = 2.0f32;
+    let n = qr.size as f32;
+    let cell = rect.width() / (n + pad * 2.0);
+    let fg = hex(0x14161c).gamma_multiply(alpha);
+    let bg = Color32::WHITE.gamma_multiply(alpha);
+    let inset = if qr.size <= 37 { 0.05 } else { 0.02 };
+    let mod_r = if qr.size <= 37 { cell * 0.24 } else { cell * 0.14 };
+
+    for r in 0..qr.size {
+        for c in 0..qr.size {
+            if !qr.get(r, c) || qr.is_finder(r, c) {
+                continue;
+            }
+            let x = rect.left() + (c as f32 + pad + inset) * cell;
+            let y = rect.top() + (r as f32 + pad + inset) * cell;
+            let s = (1.0 - 2.0 * inset) * cell;
+            p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(s, s)), mod_r, fg);
+        }
+    }
+
+    for (fr, fc) in [(0usize, 0usize), (0, qr.size - 7), (qr.size - 7, 0)] {
+        let x = rect.left() + (fc as f32 + pad) * cell;
+        let y = rect.top() + (fr as f32 + pad) * cell;
+        p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(7.0 * cell, 7.0 * cell)), 1.55 * cell, fg);
+        p.rect_filled(Rect::from_min_size(pos2(x + cell, y + cell), vec2(5.0 * cell, 5.0 * cell)), 0.90 * cell, bg);
+        p.rect_filled(
+            Rect::from_min_size(pos2(x + 2.0 * cell, y + 2.0 * cell), vec2(3.0 * cell, 3.0 * cell)),
+            0.70 * cell,
+            fg,
+        );
+    }
+}
+
+/// Truncates a long `rc1...` connection code as `rc1xxxxxxxxx…xxxxxx` for the pill display.
+fn short_qr_code(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    if chars.len() <= 21 {
+        return code.to_string();
+    }
+    let head: String = chars[..12].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 /// A banner of the devices page: in place at once while it holds, sliding
@@ -3611,11 +3686,14 @@ impl host::LobbyApp for App {
         let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if esc && self.confirm.is_some() {
             self.confirm = None;
+        } else if esc && self.qr.is_some() {
+            self.qr = None;
         } else if esc && self.page == Page::Settings {
             self.set_page(Page::Devices);
         }
         if self.page != Page::Devices {
             self.renaming = None;
+            self.qr = None;
         }
 
         egui::Panel::top("chrome-title")
@@ -3689,6 +3767,7 @@ impl host::LobbyApp for App {
             })
             .response
             .rect;
+        self.qr_popover(&ctx, &snap);
         self.toasts(&ctx, content);
         self.confirm_dialog(&ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -3702,6 +3781,7 @@ impl App {
         self.toasts.clear();
         self.renaming = None;
         self.confirm = None;
+        self.qr = None;
         self.update_later = false;
         super::tray::hide();
         self.b.set_visible(false);
@@ -4156,8 +4236,8 @@ impl App {
         });
     }
 
-    /// `.head.devhead`: the title, the field for the other side's code and
-    /// 复制本机连接码 in one line, 38 high.
+    /// `.head.devhead`: the title, the field for the other side's code and the
+    /// split 「复制本机连接码 | QR」 capsule in one line, 38 high.
     fn dev_head(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         let c = pal();
         let ctx = ui.ctx().clone();
@@ -4167,33 +4247,487 @@ impl App {
         let title_w = title.size().x;
         ui.painter().galley(pos2(row.left(), row.center().y - title.size().y / 2.0), title, c.text);
 
+        let enabled = !snap.me.is_empty();
+        let fade = if enabled { 1.0 } else { 0.42 };
         let done = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         if done {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-        let copy = if done {
-            DevBtn::new(tr("已复制，1 小时内有效", "Copied (valid 1 hr)"), DevLook::Copied, 38.0, 13.0, 16.0).icon(ic::CHECK)
+
+        let main_label = if done {
+            tr("已复制，1 小时内有效", "Copied (valid 1 hr)")
         } else {
-            DevBtn::new(tr("复制本机连接码", "Copy Connection Code"), DevLook::Normal, 38.0, 13.0, 16.0)
-                .icon(ic::COPY)
-                .enabled(!snap.me.is_empty())
+            tr("复制本机连接码", "Copy Connection Code")
         };
-        let r = copy.show_at(ui, Id::new("dev-copy"), row.right(), row.center().y);
-        if !done && r.clicked() {
+        let label_g = dev_text(ui, main_label, 13.0, false, c.text);
+        let main_w = (15.0 + 14.0 + 7.0 + label_g.size().x + 14.0).ceil();
+        const SEP_W: f32 = 1.0;
+        const QR_W: f32 = 39.0;
+        let split_w = main_w + SEP_W + QR_W;
+        let split_rect = Rect::from_min_size(pos2(row.right() - split_w, row.top()), vec2(split_w, 38.0));
+        let main_rect = Rect::from_min_size(split_rect.min, vec2(main_w, 38.0));
+        let qr_rect = Rect::from_min_size(pos2(split_rect.right() - QR_W, split_rect.top()), vec2(QR_W, 38.0));
+
+        if let Some(q) = &mut self.qr {
+            q.split_rect = split_rect;
+        }
+
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let main_id = Id::new("dev-copy");
+        let qr_id = Id::new("dev-qr-toggle");
+        let r_main = ui.interact(main_rect, main_id, sense);
+        r_main.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, main_label));
+        let r_qr = ui.interact(qr_rect, qr_id, sense);
+        r_qr.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, tr("显示二维码", "Show QR code")));
+
+        let main_ht = dev_tween(&ctx, main_id.with("hot"), (enabled && r_main.hovered()) as u8 as f32, 0.18, dev_ease);
+        let qr_ht = dev_tween(&ctx, qr_id.with("hot"), (enabled && r_qr.hovered()) as u8 as f32, 0.18, dev_ease);
+        let qr_down = enabled && r_qr.is_pointer_button_down_on();
+        let qr_scale = dev_tween(&ctx, qr_id.with("press"), if qr_down { 0.90 } else { 1.0 }, if qr_down { 0.08 } else { 0.35 }, dev_spring);
+        let qr_open = self.qr.is_some();
+
+        let p = ui.painter().clone();
+        let light = theme::light();
+        // Unified `.code-split` pill container.
+        let (pill_bg, pill_stroke, pill_rim, sh_dy, sh_blur, sh_spread, sh_col) = if light {
+            (rgba(0xffffff, 0.86), rgba(0x0f172a, 0.09), rgba(0xffffff, 0.95), 2.0, 8.0, -2.0, rgba(0x181e30, 0.12))
+        } else {
+            (rgba(0xffffff, 0.075), rgba(0xffffff, 0.11), rgba(0xffffff, 0.14), 4.0, 14.0, -4.0, rgba(0x000000, 0.45))
+        };
+        dev_shadow(&p, split_rect, 19.0, sh_dy, sh_blur, sh_spread, sh_col.gamma_multiply(fade));
+        p.rect_filled(split_rect, 19.0, pill_bg.gamma_multiply(fade));
+
+        // Left half (`split-main`) hover / copied background.
+        let left_cr = CornerRadius { nw: 19, sw: 19, ne: 0, se: 0 };
+        if done {
+            p.rect_filled(main_rect, left_cr, c.green_tint);
+        } else if main_ht > 0.0 {
+            p.rect_filled(main_rect, left_cr, c.fill_hover.gamma_multiply(main_ht * fade));
+        }
+
+        // Right half (`split-qr`) active / hover background.
+        let right_cr = CornerRadius { nw: 0, sw: 0, ne: 19, se: 19 };
+        if qr_open {
+            let open_bg = if light { rgba(0x007aff, 0.14) } else { rgba(0x0a84ff, 0.22) };
+            p.rect_filled(qr_rect, right_cr, open_bg);
+        } else if qr_ht > 0.0 {
+            p.rect_filled(qr_rect, right_cr, c.fill_hover.gamma_multiply(qr_ht * fade));
+        }
+
+        // Outer pill stroke, top specular rim, and vertical divider.
+        p.rect_stroke(split_rect, 19.0, Stroke::new(1.0, pill_stroke.gamma_multiply(fade)), StrokeKind::Inside);
+        dev_edge_light(&p, split_rect, 19.0, pill_rim.gamma_multiply(fade), true);
+        let sep_x = main_rect.right() + 0.5;
+        p.vline(sep_x, (split_rect.top() + 8.0)..=(split_rect.bottom() - 8.0), Stroke::new(1.0, c.sep.gamma_multiply(fade)));
+
+        // Left half icon + label.
+        let main_fg = if done { c.green } else { c.text.gamma_multiply(fade) };
+        let main_g = dev_text(ui, main_label, 13.0, false, main_fg);
+        let icon_center = pos2(main_rect.left() + 15.0 + 7.0, main_rect.center().y);
+        let pop = if done { dev_spring(dev_enter(&ctx, main_id.with("pop"), true, 0.4)) } else { 1.0 };
+        if !done {
+            dev_enter(&ctx, main_id.with("pop"), false, 0.4);
+        }
+        let icon_ch = if done { ic::CHECK } else { ic::COPY };
+        let mark = dev_mark(ui);
+        dev_glyph(&p, icon_center, icon_ch, 14.0, main_fg.gamma_multiply(pop.clamp(0.0, 1.0)), (-30.0f32 * (1.0 - pop)).to_radians());
+        dev_transform_since(ui, mark, dev_scale_about(icon_center, 0.3 + 0.7 * pop), false);
+        p.galley(pos2(main_rect.left() + 15.0 + 14.0 + 7.0, main_rect.center().y - main_g.size().y / 2.0), main_g, main_fg);
+
+        // Right half vector QR icon.
+        let qr_fg = if qr_open {
+            if light { hex(0x007aff) } else { hex(0x6cb6ff) }
+        } else {
+            c.text2.lerp_to_gamma(c.text, qr_ht).gamma_multiply(fade)
+        };
+        paint_qr_icon(&p, qr_rect.center(), 16.0 * qr_scale, qr_fg);
+
+        let r_main = if enabled { r_main.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r_main };
+        let r_qr = if enabled { r_qr.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r_qr };
+
+        if !done && r_main.clicked() {
             match self.b.request("code") {
                 Ok(code) => {
-                    ctx.copy_text(code);
+                    ctx.copy_text(code.clone());
                     self.copied = Some(Instant::now());
+                    if let Some(q) = &mut self.qr
+                        && let Some(matrix) = qr::QrCode::encode(&code)
+                    {
+                        q.code = code;
+                        q.matrix = matrix;
+                        q.fresh_at = Instant::now();
+                        q.copied_text_at = None;
+                        q.copied_img_at = None;
+                        q.seen_in_snap = false;
+                    }
                 }
                 Err(e) => self.toast(Tone::Err, format!("{e:#}")),
             }
         }
-        dev_copy_tip(&ctx, &r);
+        if r_qr.clicked() {
+            if self.qr.is_some() {
+                self.qr = None;
+            } else {
+                let code_res = snap
+                    .codes
+                    .iter()
+                    .rev()
+                    .find(|c| !c.text.is_empty())
+                    .map(|c| Ok(c.text.clone()))
+                    .unwrap_or_else(|| self.b.request("code"));
+                match code_res {
+                    Ok(code) => match qr::QrCode::encode(&code) {
+                        Some(matrix) => {
+                            let now = Instant::now();
+                            self.qr = Some(QrPop {
+                                code,
+                                matrix,
+                                split_rect,
+                                opened_at: now,
+                                fresh_at: now,
+                                copied_text_at: None,
+                                copied_img_at: None,
+                                seen_in_snap: false,
+                                just_opened: true,
+                            });
+                        }
+                        None => self.toast(Tone::Err, tr("连接码过长，无法生成二维码", "Connection code is too long for a QR code")),
+                    },
+                    Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+                }
+            }
+        }
+
+        dev_hover_tip(
+            &ctx,
+            Id::new("dev-copy-tip"),
+            &r_main,
+            tr("一次性有效（1 小时），对方连入时会弹窗等你允许", "Single-use (valid 1 hr); prompts for approval when peer connects"),
+        );
+        if self.qr.is_none() {
+            dev_hover_tip(
+                &ctx,
+                Id::new("dev-qr-tip"),
+                &r_qr,
+                tr("显示二维码，手机扫码或复制发给好友", "Show QR code to scan or share as image"),
+            );
+        }
         if !snap.host_only {
-            let field = Rect::from_min_max(pos2(row.left() + title_w + 14.0, row.top()), pos2(r.rect.left() - 14.0, row.bottom()));
+            let field = Rect::from_min_max(pos2(row.left() + title_w + 14.0, row.top()), pos2(split_rect.left() - 14.0, row.bottom()));
             self.connect_field(ui, field);
         }
         ui.advance_cursor_after_rect(row);
+    }
+
+    /// `.qr-pop`: frosted Liquid Glass popover showing this PC's scannable QR code,
+    /// single-use refresh, copy same text code, and copy QR share card image.
+    fn qr_popover(&mut self, ctx: &egui::Context, snap: &Snap) {
+        let Some(q) = &mut self.qr else { return };
+        if self.page != Page::Devices {
+            self.qr = None;
+            return;
+        }
+        let present = snap.codes.iter().any(|c| c.text == q.code);
+        if present {
+            q.seen_in_snap = true;
+        } else if q.seen_in_snap || q.fresh_at.elapsed() > Duration::from_secs(2) {
+            self.qr = None;
+            return;
+        }
+
+        let open_age = q.opened_at.elapsed().as_secs_f32();
+        let fresh_age = q.fresh_at.elapsed().as_secs_f32();
+        let txt_ok = q.copied_text_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1700));
+        let img_ok = q.copied_img_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1700));
+        if open_age < 0.34 || fresh_age < 0.36 {
+            ctx.request_repaint();
+        } else if txt_ok || img_ok {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+
+        let pop_w = 288.0f32;
+        let screen = ctx.content_rect();
+        let split_rect = q.split_rect;
+        let left = (split_rect.right() - pop_w).clamp(16.0, (screen.right() - pop_w - 12.0).max(16.0));
+        let top = (split_rect.bottom() + 10.0).clamp(host::CAPTION_H + 8.0, (screen.bottom() - 376.0).max(host::CAPTION_H + 8.0));
+        let c = pal();
+        let light = theme::light();
+        let self_name = if snap.name.is_empty() { tr("本机", "This PC") } else { snap.name.as_str() };
+        let short_code = short_qr_code(&q.code);
+        let full_code = q.code.clone();
+        let matrix = q.matrix.clone();
+        let just_opened = std::mem::replace(&mut q.just_opened, false);
+
+        let e_in = dev_spring_soft((open_age / 0.32).min(1.0));
+        let alpha = (open_age / 0.16).min(1.0);
+        let fresh_k = dev_ease((fresh_age / 0.34).min(1.0));
+        let qr_alpha = 0.30 + 0.70 * fresh_k;
+        let qr_scale = 0.95 + 0.05 * fresh_k;
+
+        let mut act_close = false;
+        let mut act_refresh = false;
+        let mut act_copy_text = false;
+        let mut act_copy_img = false;
+
+        let shown = egui::Area::new(Id::new("qr-pop"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(left, top))
+            .constrain(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                let bg_slot = ui.painter().add(egui::Shape::Noop);
+                let inner_w = pop_w - 30.0;
+                let frame = Frame::new().inner_margin(Margin { left: 15, right: 15, top: 14, bottom: 12 }).show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                    // 1. Header: title + subtitle on left, 26×26 circular close button on right.
+                    let hd_rect = Rect::from_min_size(ui.cursor().min, vec2(inner_w, 36.0));
+                    let close_rect = Rect::from_min_size(pos2(hd_rect.right() - 26.0, hd_rect.top()), Vec2::splat(26.0));
+                    let r_close = ui.interact(close_rect, Id::new("qr-close"), Sense::click());
+                    r_close.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("关闭", "Close")));
+                    let close_ht = dev_tween(ctx, Id::new("qr-close-ht"), r_close.hovered() as u8 as f32, 0.15, dev_ease);
+                    let p = ui.painter().clone();
+                    p.circle_filled(close_rect.center(), 13.0, c.fill.lerp_to_gamma(c.fill_hover, close_ht));
+                    paint_close_x(&p, close_rect.center(), 11.0, c.text2.lerp_to_gamma(c.text, close_ht));
+                    if r_close.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        act_close = true;
+                    }
+
+                    let title_g = dev_text(ui, tr("扫码连接这台电脑", "Scan to Connect"), 14.5, true, c.text);
+                    p.galley(hd_rect.min, title_g, c.text);
+                    let sub_y = hd_rect.top() + 22.0;
+                    p.circle_filled(pos2(hd_rect.left() + 3.0, sub_y + 6.5), 3.0, c.green);
+                    let sub_txt = format!("{self_name} · {}", tr("一次性 · 1 小时有效", "Single-use · 1 hr"));
+                    let mut sub_job = LayoutJob::default();
+                    sub_job.append(&sub_txt, 0.0, TextFormat { font_id: font(11.5), color: c.text2, ..Default::default() });
+                    sub_job.wrap.max_width = (close_rect.left() - hd_rect.left() - 18.0).max(40.0);
+                    sub_job.wrap.max_rows = 1;
+                    let sub_g = p.layout_job(sub_job);
+                    p.galley(pos2(hd_rect.left() + 11.0, sub_y), sub_g, c.text2);
+                    ui.advance_cursor_after_rect(hd_rect);
+
+                    ui.add_space(12.0);
+
+                    // 2. Centered 186×186 white rounded QR stage.
+                    let stage_row = Rect::from_min_size(ui.cursor().min, vec2(inner_w, 186.0));
+                    let stage = Rect::from_center_size(stage_row.center(), Vec2::splat(186.0));
+                    let p = ui.painter().clone();
+                    dev_shadow(&p, stage, 17.0, 8.0, 22.0, -10.0, rgba(0x0f172a, 0.22));
+                    p.rect_filled(stage, 17.0, Color32::WHITE);
+                    p.rect_stroke(stage, 17.0, Stroke::new(1.0, rgba(0x0f172a, 0.06)), StrokeKind::Inside);
+                    let qr_inner = stage.shrink(9.0);
+                    let qr_mark = dev_mark(ui);
+                    paint_qr_matrix(&p, qr_inner, &matrix, qr_alpha);
+                    if qr_scale < 0.999 {
+                        dev_transform_since(ui, qr_mark, dev_scale_about(qr_inner.center(), qr_scale), false);
+                    }
+                    ui.advance_cursor_after_rect(stage_row);
+
+                    ui.add_space(10.0);
+
+                    // 3. Monospace code pill + 「换一码」 button.
+                    let pill_rect = Rect::from_min_size(ui.cursor().min, vec2(inner_w, 34.0));
+                    let p = ui.painter().clone();
+                    p.rect_filled(pill_rect, 10.0, c.field);
+                    p.rect_stroke(pill_rect, 10.0, Stroke::new(1.0, c.sep), StrokeKind::Inside);
+
+                    let ref_label = tr("换一码", "Refresh");
+                    let ref_g = dev_text(ui, ref_label, 11.0, false, c.text2);
+                    let ref_w = (8.0 + 12.0 + 4.0 + ref_g.size().x + 8.0).ceil();
+                    let ref_rect = Rect::from_min_size(pos2(pill_rect.right() - 6.0 - ref_w, pill_rect.center().y - 12.0), vec2(ref_w, 24.0));
+                    let r_ref = ui.interact(ref_rect, Id::new("qr-refresh"), Sense::click());
+                    r_ref.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, ref_label));
+                    let ref_ht = dev_tween(ctx, Id::new("qr-ref-ht"), r_ref.hovered() as u8 as f32, 0.15, dev_ease);
+                    p.rect_filled(ref_rect, 7.0, c.fill.lerp_to_gamma(c.fill_hover, ref_ht));
+                    let ref_fg = c.text2.lerp_to_gamma(c.text, ref_ht);
+                    dev_glyph(&p, pos2(ref_rect.left() + 8.0 + 6.0, ref_rect.center().y), ic::REFRESH, 11.5, ref_fg, 0.0);
+                    let ref_g = dev_text(ui, ref_label, 11.0, false, ref_fg);
+                    p.galley(pos2(ref_rect.left() + 8.0 + 12.0 + 4.0, ref_rect.center().y - ref_g.size().y / 2.0), ref_g, ref_fg);
+                    if r_ref.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        act_refresh = true;
+                    }
+
+                    let code_rect = Rect::from_min_max(pos2(pill_rect.left() + 10.0, pill_rect.top()), pos2(ref_rect.left() - 6.0, pill_rect.bottom()));
+                    let mut code_job = LayoutJob::default();
+                    code_job.append(
+                        &short_code,
+                        0.0,
+                        TextFormat { font_id: FontId::monospace(11.5), color: c.text2, ..Default::default() },
+                    );
+                    code_job.wrap.max_width = code_rect.width().max(20.0);
+                    code_job.wrap.max_rows = 1;
+                    let code_g = p.layout_job(code_job);
+                    p.galley(pos2(code_rect.left(), code_rect.center().y - code_g.size().y / 2.0), code_g, c.text2);
+                    ui.interact(code_rect, Id::new("qr-code-text"), Sense::hover()).on_hover_text(&full_code);
+                    ui.advance_cursor_after_rect(pill_rect);
+
+                    ui.add_space(10.0);
+
+                    // 4. Action buttons: 「复制文字码」 (secondary) & 「复制二维码图」 (primary).
+                    let acts_rect = Rect::from_min_size(ui.cursor().min, vec2(inner_w, 34.0));
+                    let bw = ((inner_w - 8.0) * 0.5).floor();
+                    let b_txt_rect = Rect::from_min_size(acts_rect.min, vec2(bw, 34.0));
+                    let b_img_rect = Rect::from_min_size(pos2(acts_rect.right() - bw, acts_rect.top()), vec2(bw, 34.0));
+
+                    let r_txt = ui.interact(b_txt_rect, Id::new("qr-copy-txt"), Sense::click());
+                    let r_img = ui.interact(b_img_rect, Id::new("qr-copy-img"), Sense::click());
+                    let txt_ht = dev_tween(ctx, Id::new("qr-txt-ht"), r_txt.hovered() as u8 as f32, 0.15, dev_ease);
+                    let img_ht = dev_tween(ctx, Id::new("qr-img-ht"), r_img.hovered() as u8 as f32, 0.15, dev_ease);
+
+                    let p = ui.painter().clone();
+                    // Secondary button: 复制文字码
+                    p.rect_filled(b_txt_rect, 11.0, c.fill.lerp_to_gamma(c.fill_hover, txt_ht));
+                    p.rect_stroke(b_txt_rect, 11.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+                    let txt_lbl = if txt_ok { tr("已复制", "Copied") } else { tr("复制文字码", "Copy Text") };
+                    let txt_fg = if txt_ok { c.green } else { c.text };
+                    let txt_g = dev_text(ui, txt_lbl, 12.5, true, txt_fg);
+                    let txt_x = b_txt_rect.center().x - (14.0 + 6.0 + txt_g.size().x) * 0.5;
+                    dev_glyph(&p, pos2(txt_x + 7.0, b_txt_rect.center().y), if txt_ok { ic::CHECK } else { ic::COPY }, 13.0, txt_fg, 0.0);
+                    p.galley(pos2(txt_x + 20.0, b_txt_rect.center().y - txt_g.size().y * 0.5), txt_g, txt_fg);
+                    if r_txt.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        act_copy_text = true;
+                    }
+
+                    // Primary monochrome button: 复制二维码图
+                    let (pri_bg, pri_fg) = if light {
+                        (dev_bright(hex(0x1f1f1f), 1.0 + 0.12 * img_ht), Color32::WHITE)
+                    } else {
+                        (dev_bright(hex(0xf2f2f4), 1.0 - 0.07 * img_ht), hex(0x16171b))
+                    };
+                    p.rect_filled(b_img_rect, 11.0, pri_bg);
+                    let img_lbl = if img_ok { tr("已复制图", "Copied") } else { tr("复制二维码图", "Copy Image") };
+                    let img_fg = if img_ok { c.green } else { pri_fg };
+                    let img_g = dev_text(ui, img_lbl, 12.5, true, img_fg);
+                    let img_x = b_img_rect.center().x - (14.0 + 6.0 + img_g.size().x) * 0.5;
+                    if img_ok {
+                        dev_glyph(&p, pos2(img_x + 7.0, b_img_rect.center().y), ic::CHECK, 13.0, img_fg, 0.0);
+                    } else {
+                        paint_img_icon(&p, pos2(img_x + 7.0, b_img_rect.center().y), 14.0, img_fg);
+                    }
+                    p.galley(pos2(img_x + 20.0, b_img_rect.center().y - img_g.size().y * 0.5), img_g, img_fg);
+                    if r_img.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        act_copy_img = true;
+                    }
+                    ui.advance_cursor_after_rect(acts_rect);
+
+                    ui.add_space(9.0);
+
+                    // 5. Footer hint.
+                    let foot_txt = tr("对方连入时仍需你确认 · 可在下方随时撤销", "Still asks for approval · Revoke anytime below");
+                    let foot_g = dev_text(ui, foot_txt, 11.0, false, c.text3);
+                    let foot_rect = Rect::from_min_size(ui.cursor().min, vec2(inner_w, foot_g.size().y));
+                    ui.painter().galley(pos2(foot_rect.center().x - foot_g.size().x * 0.5, foot_rect.top()), foot_g, c.text3);
+                    ui.advance_cursor_after_rect(foot_rect);
+                });
+
+                // Paint `.qr-pop` Liquid Glass backdrop + dual shadows + specular top rim.
+                let rect = frame.response.rect;
+                let (far_sh, near_sh, bg_top, bg_bot, border_col, rim_col) = if light {
+                    (
+                        w_shadow(rect, 22.0, WShadow::outer(0.0, 20.0, 52.0, -12.0, rgba(0x121c34, 0.24))),
+                        w_shadow(rect, 22.0, WShadow::outer(0.0, 4.0, 14.0, -4.0, rgba(0x121c34, 0.10))),
+                        rgba(0xffffff, 0.97),
+                        rgba(0xf5f7fc, 0.96),
+                        rgba(0x0f172a, 0.09),
+                        rgba(0xffffff, 0.98),
+                    )
+                } else {
+                    (
+                        w_shadow(rect, 22.0, WShadow::outer(0.0, 22.0, 58.0, -12.0, rgba(0x000000, 0.68))),
+                        w_shadow(rect, 22.0, WShadow::outer(0.0, 4.0, 16.0, -4.0, rgba(0x000000, 0.36))),
+                        rgba(0x232631, 0.97),
+                        rgba(0x171922, 0.96),
+                        rgba(0xffffff, 0.13),
+                        rgba(0xffffff, 0.20),
+                    )
+                };
+                // Subtle gradient glass body via 2-step layered fill + top rim.
+                let mut shapes = vec![far_sh, near_sh];
+                shapes.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+                    rect,
+                    22.0,
+                    bg_bot,
+                    Stroke::NONE,
+                    StrokeKind::Inside,
+                )));
+                shapes.push(egui::Shape::Rect(egui::epaint::RectShape::new(
+                    rect,
+                    22.0,
+                    bg_top.gamma_multiply(0.55),
+                    Stroke::new(1.0, border_col),
+                    StrokeKind::Inside,
+                )));
+                shapes.push(chrome_top_light(rect, 22.0, rim_col));
+                ui.painter().set(bg_slot, egui::Shape::Vec(shapes));
+                rect
+            });
+
+        let pop_rect = shown.inner;
+        let s = 0.92 + 0.08 * e_in;
+        let anchor_origin = pos2(pop_rect.right(), pop_rect.top());
+        let xform = if open_age >= 0.34 {
+            egui::emath::TSTransform::IDENTITY
+        } else {
+            egui::emath::TSTransform::from_translation(vec2(0.0, -6.0 * (1.0 - e_in))) * dev_scale_about(anchor_origin, s)
+        };
+        ctx.set_transform_layer(shown.response.layer_id, xform);
+
+        // Outside-click dismiss (ignore the split capsule so toggling or re-copying works smoothly).
+        if !just_opened && ctx.input(|i| i.pointer.primary_clicked()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                && !pop_rect.contains(pos)
+                && !split_rect.expand(2.0).contains(pos)
+            {
+                act_close = true;
+            }
+        }
+
+        if act_close {
+            self.qr = None;
+            return;
+        }
+        if act_refresh {
+            match self.b.request("code") {
+                Ok(code) => match qr::QrCode::encode(&code) {
+                    Some(matrix) => {
+                        if let Some(q) = &mut self.qr {
+                            q.code = code;
+                            q.matrix = matrix;
+                            q.fresh_at = Instant::now();
+                            q.copied_text_at = None;
+                            q.copied_img_at = None;
+                            q.seen_in_snap = false;
+                        }
+                        self.toast(Tone::Info, tr("已刷新为新的一次性二维码", "Generated a fresh single-use QR code"));
+                    }
+                    None => self.toast(Tone::Err, tr("连接码过长，无法生成二维码", "Connection code is too long for a QR code")),
+                },
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            }
+        } else if act_copy_text {
+            ctx.copy_text(full_code);
+            if let Some(q) = &mut self.qr {
+                q.copied_text_at = Some(Instant::now());
+            }
+            self.toast(Tone::Ok, tr("已复制同一枚文字连接码（未重复生成）", "Copied the exact same text code"));
+        } else if act_copy_img {
+            let caption = tr("Remote Control · 扫码连接", "Remote Control · Scan to Connect");
+            let img = matrix.to_share_image(caption);
+            match crate::clipboard::copy_image(self.hwnd, &img) {
+                Ok(()) => {
+                    if let Some(q) = &mut self.qr {
+                        q.copied_img_at = Some(Instant::now());
+                    }
+                    self.toast(
+                        Tone::Ok,
+                        tr("已复制二维码图片，可直接 Ctrl+V 发到微信 / QQ", "QR image copied — paste directly into chat"),
+                    );
+                }
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            }
+        }
     }
 
     /// `.codes`: the codes copied and not used yet, each with 撤销.
@@ -4230,6 +4764,9 @@ impl App {
             p.rect_stroke(chip, 14.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
             p.galley(pos2(chip.left() + 12.0, chip.center().y - g.size().y / 2.0), g, c.text);
             if btn.show_at(ui, Id::new(("dev-revoke", &code.token)), chip.right() - 3.0, chip.center().y).clicked() {
+                if self.qr.as_ref().is_some_and(|q| !code.text.is_empty() && q.code == code.text) {
+                    self.qr = None;
+                }
                 self.b.act(&format!("revoke\t{}", code.token));
                 self.toast(Tone::Info, tr("已撤销，该连接码已失效", "Revoked — this connection code can no longer be used"));
             }

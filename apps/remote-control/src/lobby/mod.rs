@@ -4,6 +4,7 @@
 
 mod backend;
 mod host;
+mod qr;
 mod tray;
 mod ui;
 
