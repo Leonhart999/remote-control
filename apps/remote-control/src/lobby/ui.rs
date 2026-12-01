@@ -264,8 +264,6 @@ fn rim(p: &egui::Painter, rect: Rect, radius: f32) {
 }
 /// Corners of buttons and text fields.
 const CONTROL_RADIUS: u8 = 6;
-/// Corners of the cards that hold rows and settings.
-const GROUP_RADIUS: u8 = 10;
 /// How long a toast stays, and one with 撤回.
 const TOAST_LIFE: f32 = 4.5;
 const TOAST_UNDO_LIFE: f32 = 8.0;
@@ -1173,8 +1171,6 @@ enum Look {
     Normal,
     /// The main action: light on the dark theme, dark on the light one.
     Primary,
-    /// A soft tint with the accent's text: 添加 in the code field.
-    Soft,
     /// No fill until the pointer is on it.
     Ghost,
     /// Ends or deletes something.
@@ -1219,12 +1215,6 @@ impl<'a> Btn<'a> {
         self
     }
 
-    /// 22px high, as on a chip.
-    fn small(mut self) -> Self {
-        self.small = true;
-        self
-    }
-
     fn min_width(mut self, w: f32) -> Self {
         self.min_width = w;
         self
@@ -1232,11 +1222,6 @@ impl<'a> Btn<'a> {
 
     fn enabled(mut self, on: bool) -> Self {
         self.enabled = on;
-        self
-    }
-
-    fn color(mut self, c: Color32) -> Self {
-        self.color = Some(c);
         self
     }
 
@@ -1324,11 +1309,6 @@ impl<'a> Btn<'a> {
                     p.add(w_shadow(br, rad, WShadow::inset(0.0, -1.0, 0.0, 0.0, rgba(0x000000, 0.12))));
                 }
                 c.on_accent
-            }
-            Look::Soft => {
-                p.rect_filled(br, rad, w_accent_tint().lerp_to_gamma(w_accent_tint2(), ht));
-                rim_top(&p, c.btn_rim);
-                w_accent_text()
             }
             Look::Ghost => {
                 p.rect_filled(br, rad, none.lerp_to_gamma(c.fill, ht));
@@ -1468,7 +1448,6 @@ fn reveal(ui: &mut egui::Ui, id: Id, open: bool, gap: f32, add: impl FnOnce(&mut
 enum Tint {
     Red,
     Blue,
-    Amber,
 }
 
 /// What a banner or a settings line starts with.
@@ -1488,7 +1467,6 @@ fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl F
     let (fill, fg) = match tint {
         Tint::Red => (c.red_tint, c.danger),
         Tint::Blue => (w_accent_tint(), w_accent_text()),
-        Tint::Amber => (c.amber_tint, c.amber_text),
     };
     // `slide-down .4s var(--spring-soft)` when it shows up (it was not
     // drawn the frame before): 8px down into place while it fades in.
@@ -2917,18 +2895,6 @@ fn dev_quiet_banner(ui: &mut egui::Ui, name: &str) -> bool {
     r.clicked()
 }
 
-/// Brings the consent window (`consent.rs`) to the front, where it may be covered.
-fn dev_show_consent() {
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_SHOW, SetForegroundWindow, ShowWindow};
-    // SAFETY: plain window lookups with constant strings.
-    unsafe {
-        if let Ok(h) = FindWindowW(windows::core::w!("remote-control-consent"), windows::core::PCWSTR::null()) {
-            let _ = ShowWindow(h, SW_SHOW);
-            let _ = SetForegroundWindow(h);
-        }
-    }
-}
-
 fn tone_look(t: Tone) -> (char, Color32) {
     match t {
         Tone::Ok => (ic::OK, pal().green),
@@ -3493,11 +3459,7 @@ impl App {
         // `.banner.quiet { margin-bottom: 14px }`.
         dev_reveal(ui, Id::new("card-asking"), snap.asking.is_some(), 14.0, |ui| show = dev_quiet_banner(ui, &who));
         if show {
-            if super::backend::PREVIEW {
-                self.b.preview_only();
-            } else {
-                dev_show_consent();
-            }
+            crate::consent::peek();
         }
 
         let suggest = snap.suggest.is_some() && snap.hosting.is_none();
