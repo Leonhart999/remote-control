@@ -11,141 +11,20 @@ use anyhow::{Context, Result, anyhow};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     endpoint::{
-        Connection, IdleTimeout, QuicTransportConfig, presets,
+        Connection, QuicTransportConfig, presets,
     },
 };
 
 use crate::log;
 use crate::proto::ALPN;
 
-/// The free public relays run by n0 (iroh's defaults), by the number a
-/// connection code carries. They only help two devices meet and find a
-/// direct way; video and input never go through them (see `host`).
-pub const PUBLIC_RELAYS: [&str; 4] = [
-    "https://use1-1.relay.n0.iroh.link./",
-    "https://usw1-1.relay.n0.iroh.link./",
-    "https://euc1-1.relay.n0.iroh.link./",
-    "https://aps1-1.relay.n0.iroh.link./",
-];
-
-pub fn public_relays() -> Vec<RelayUrl> {
-    PUBLIC_RELAYS.iter().map(|u| u.parse().expect("valid relay URL")).collect()
-}
-
-/// The number of a public relay, if `url` is one.
-pub fn public_index(url: &RelayUrl) -> Option<u8> {
-    let host = url.host_str()?.trim_end_matches('.');
-    PUBLIC_RELAYS.iter().position(|p| p.contains(&format!("//{host}."))).map(|i| i as u8)
-}
-
-pub fn public_relay(n: u8) -> Option<RelayUrl> {
-    PUBLIC_RELAYS.get(n as usize).map(|u| u.parse().expect("valid relay URL"))
-}
-
-/// Outgoing datagram queue. Large enough for a key frame many times the size
-/// of a normal frame; the frame budget keeps it short the rest of the time.
-pub const SEND_BUFFER: usize = 4 * 1024 * 1024;
-
-/// A peer that sends nothing for this long is gone: a host killed or cut
-/// off sends no close, and quinn's default of 30 s left the viewer showing a
-/// frozen picture that long. It also bounds the handshake, and a relay can
-/// stall for 2 s or more, so 10 s; the viewer notices a silent host sooner
-/// (`view::HOST_SILENT`). Both ends use the shorter of their two values.
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const KEEP_ALIVE: Duration = Duration::from_secs(1);
-
-/// The node's own endpoint (lobby links, keepers, and the host side of
-/// sessions) pings far less: a lobby link pinging every second kept phones
-/// awake all day. iroh still pings every path each 5 s on its own
-/// (`HEARTBEAT_INTERVAL`), which keeps NAT bindings and relay paths alive, so
-/// this mostly stops the extra connection-level pings. A device that vanishes
-/// drops off the list after `MEET_IDLE_TIMEOUT`. Sessions and terminals are
-/// dialed from their own endpoints with `transport_config()`, and QUIC uses the
-/// shorter idle timeout of the two ends, so they keep 10 s and the dialer's 1 s pings.
-pub const MEET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
+// The public relays, the transport settings and the path checks Android uses too.
+pub use rc_proto::net::*;
 
 pub use rc_proto::proto::{
     CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT,
     CLOSE_NOT_MET, CLOSE_SHUTDOWN, CLOSE_STOPPED,
 };
-
-/// BBR (phase 0: far less queueing than Cubic on WiFi) kept from collapsing
-/// on a still screen (see `cc`), and a datagram queue that never drops a key frame.
-/// Desktop sessions (and only they: an idle lobby link would ping all day) also
-/// get fast direct-path failover, so a dead direct path hands over to the
-/// relay in about 2 s (see `vendor/iroh/PATCHES.md`).
-pub fn transport_config() -> QuicTransportConfig {
-    transport(IDLE_TIMEOUT, KEEP_ALIVE)
-}
-
-/// For the node's endpoint, see [`MEET_IDLE_TIMEOUT`].
-pub fn meet_transport_config() -> QuicTransportConfig {
-    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE)
-}
-
-fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
-    iroh::endpoint::set_fast_failover_alpns([crate::proto::ALPN.to_vec()]);
-    QuicTransportConfig::builder()
-        .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(crate::cc::factory())
-        .datagram_send_buffer_size(SEND_BUFFER)
-        .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
-        .keep_alive_interval(keep_alive)
-        .build()
-}
-
-/// Wait briefly for a relay connection when dialing without any direct IP addresses,
-/// so QUIC's initial RTT timer does not absorb the relay TLS/auth setup latency.
-pub async fn wait_relay_if_needed(ep: &Endpoint, has_direct: bool, has_relay: bool) {
-    if !has_direct && has_relay {
-        let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
-    }
-}
-
-/// Fast-drop, single-spike-resistant RTT filter (ms) for lobby and status display.
-#[derive(Clone, Debug, Default)]
-pub struct FastRtt {
-    value: Option<f64>,
-    prev_high: Option<f64>,
-}
-
-impl FastRtt {
-    pub fn push(&mut self, sample_ms: f64) -> f64 {
-        if !sample_ms.is_finite() || sample_ms <= 0.0 {
-            return self.value.unwrap_or(0.0);
-        }
-        let next = match self.value {
-            None => {
-                self.prev_high = None;
-                sample_ms
-            }
-            Some(cur) if sample_ms <= cur => {
-                self.prev_high = None;
-                let w = if sample_ms < cur * 0.5 { 0.8 } else { 0.65 };
-                w * sample_ms + (1.0 - w) * cur
-            }
-            Some(cur) => match self.prev_high {
-                None => {
-                    self.prev_high = Some(sample_ms);
-                    cur
-                }
-                Some(prev) => {
-                    let sustained = sample_ms.min(prev);
-                    self.prev_high = Some(sample_ms);
-                    0.25 * sustained + 0.75 * cur
-                }
-            },
-        };
-        self.value = Some(next);
-        next
-    }
-
-    pub fn reset(&mut self) {
-        self.value = None;
-        self.prev_high = None;
-    }
-}
 
 /// Which relays an endpoint keeps a connection to (its home is the fastest).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -238,45 +117,6 @@ fn builder(secret: SecretKey, alpns: &[&[u8]], transport: QuicTransportConfig) -
         None => b,
     }
 }
-
-/// The address IPv6 traffic to the internet would leave from, when that is
-/// not a public one: the default IPv6 route goes through a gateway that is
-/// not the one handing out the public prefix (a side router, often a
-/// transparent proxy). Packets from outside still arrive at the public
-/// address, but the answers take the detour and never come back as such.
-/// A device dialing such an address sends its handshake on every path it
-/// knows, this computer answers on the one that arrived first (that one),
-/// and the handshake never completes, not even through a relay; the dialing
-/// endpoint keeps the address and fails the same way until it restarts.
-/// So such a computer takes no part in IPv6. Checked again when the
-/// network changes (`node::v6_loop`): a laptop started at home behind such
-/// a router has IPv6 of its own on mobile data.
-pub fn ipv6_detour() -> Option<std::net::Ipv6Addr> {
-    // Check two distinct global IPv6 destinations (international + domestic) so a
-    // split-tunnel proxy that only routes Google's prefix through a TUN interface
-    // does not falsely disable native public IPv6 direct connections.
-    const PROBES: [&str; 2] = ["[2001:4860:4860::8888]:53", "[2400:3200::1]:53"];
-    let mut detour = None;
-    for target in PROBES {
-        let Ok(s) = std::net::UdpSocket::bind("[::]:0") else { return None };
-        if s.connect(target).is_err() {
-            continue;
-        }
-        match s.local_addr().ok() {
-            Some(SocketAddr::V6(a)) if is_public_v6(a.ip()) => return None,
-            Some(SocketAddr::V6(a)) => {
-                detour.get_or_insert(*a.ip());
-            }
-            _ => continue,
-        }
-    }
-    detour
-}
-
-fn is_public_v6(ip: &std::net::Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xe000) == 0x2000
-}
-
 
 /// The relay this endpoint is reachable through now, if any.
 pub fn home_relay(ep: &Endpoint) -> Option<RelayUrl> {
@@ -392,25 +232,6 @@ pub fn selected_path(conn: &Connection) -> (PathKind, String, f64) {
         }
     }
     (PathKind::None, String::new(), 0.0)
-}
-
-/// Whether the connection has a direct path open, selected or not.
-pub fn has_direct_path(conn: &Connection) -> bool {
-    conn.paths().iter().any(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))
-}
-
-/// Whether the connection has a path open through one of `relay`'s addresses.
-pub fn through_relay(conn: &Connection, relay: &[RelayUrl]) -> bool {
-    let same = |a: &RelayUrl, b: &RelayUrl| a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default();
-    conn.paths().iter().any(|p| matches!(p.remote_addr(), TransportAddr::Relay(u) if relay.iter().any(|r| same(r, u))))
-}
-
-/// The direct address the peer is talking from, if it talks directly.
-pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
-    conn.paths().iter().find_map(|p| match p.remote_addr() {
-        TransportAddr::Ip(sa) if p.is_selected() => Some(*sa),
-        _ => None,
-    })
 }
 
 /// A LAN address the connection reaches the other side on: the selected path

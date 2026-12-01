@@ -327,9 +327,6 @@ const REDIAL_CAP: Duration = Duration::from_secs(120);
 const FORGOTTEN_TRIES: u32 = 2;
 /// At start, the devices are tried this far apart, not all at once.
 const START_STAGGER: Duration = Duration::from_millis(250);
-/// A peer whose home is a self-hosted relay is looked for at the public
-/// relays too only every this many failed tries.
-const PUBLIC_EVERY_SELF_HOSTED: u32 = 4;
 /// Hello on a connection while the device has a newer one to this computer:
 /// this long for the answer before the newer one shows the card.
 const RIVAL_ASK_WAIT: Duration = Duration::from_secs(2);
@@ -372,21 +369,6 @@ const KEEP_WAIT_MAX: Duration = Duration::from_secs(300);
 /// 32, 64, then 120 s.
 fn redial_wait(fails: u32) -> Duration {
     REDIAL_FIRST.saturating_mul(1 << fails.saturating_sub(1).min(16)).min(REDIAL_CAP)
-}
-
-/// Whether try number `round` (0: the first) of a peer at `home` goes to
-/// the public relays too: always when its home is unknown, every other try
-/// when its home is a public relay, every `PUBLIC_EVERY_SELF_HOSTED` when it
-/// is at a self-hosted relay (it falls back to the public ones only when
-/// that relay is gone).
-fn public_round(home: &[RelayUrl], round: u32) -> bool {
-    if home.is_empty() {
-        true
-    } else if home.iter().any(|h| net::public_index(h).is_none()) {
-        round % PUBLIC_EVERY_SELF_HOSTED == PUBLIC_EVERY_SELF_HOSTED - 1
-    } else {
-        round % 2 == 1
-    }
 }
 
 fn short(id: &EndpointId) -> String {
@@ -892,7 +874,7 @@ impl Shared {
 
     /// Where to look for `id`: its addresses, and relays (its home, this
     /// computer's own relay, and the public ones every other round when its
-    /// home is unknown or did not work; only every `PUBLIC_EVERY_SELF_HOSTED`
+    /// home is unknown or did not work; only every `net::PUBLIC_EVERY_SELF_HOSTED`
     /// rounds when its home is a self-hosted relay).
     fn dial_plan(&self, st: &St, id: &EndpointId, round: u32) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let p = st.peers.get(id);
@@ -923,7 +905,7 @@ impl Shared {
         };
         relays.extend(home.iter().filter(|h| public_ok || net::public_index(h).is_none()).cloned());
         relays.extend(own_map(&st.settings, &st.relay_active).unwrap_or_default());
-        if public_ok && public_round(&home, round) {
+        if public_ok && net::public_round(&home, round) {
             relays.extend(net::public_relays());
         }
         let mut seen = BTreeSet::new();
@@ -4590,16 +4572,6 @@ mod handoff_tests {
         let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
         assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
-    }
-
-    #[test]
-    fn public_relays_rarely_for_a_self_hosted_home() {
-        let own: Vec<RelayUrl> = vec!["https://relay.example.com:7843/".parse().unwrap()];
-        let public = vec![net::public_relays()[0].clone()];
-        let rounds = |home: &[RelayUrl]| (0..8).filter(|&r| public_round(home, r)).collect::<Vec<u32>>();
-        assert_eq!(rounds(&[]), (0..8).collect::<Vec<u32>>(), "home unknown: always");
-        assert_eq!(rounds(&public), [1, 3, 5, 7], "public home: every other try");
-        assert_eq!(rounds(&own), [3, 7], "self-hosted home: every 4th try");
     }
 
     /// A desktop session lost on the way keeps the permission for the
