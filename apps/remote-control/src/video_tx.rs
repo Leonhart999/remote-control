@@ -526,7 +526,11 @@ impl VideoTx {
             let before = s.in_flight.len();
             let last_sent = (s.frame > 0).then(|| s.frame.wrapping_sub(1));
             let last_was_in_flight = last_sent.is_some_and(|f| s.in_flight.contains_key(&f));
-            s.in_flight.retain(|_, (at, _)| now.duration_since(*at) < timeout);
+            // Plus the frame's own time to leave at the current rate: a 140 KB
+            // key frame takes ~700 ms at 1.5 Mbps and is not lost at 500 ms.
+            let rate = s.rc.bitrate().max(1.0);
+            s.in_flight
+                .retain(|_, (at, b)| now.duration_since(*at) < timeout + Duration::from_secs_f64(*b as f64 * 8.0 / rate));
             let now_ms = now.saturating_duration_since(s.started_at).as_millis() as u64;
             let timed_out = before - s.in_flight.len();
             if timed_out > 0 {
@@ -661,8 +665,12 @@ impl VideoTx {
                 last = Some((Instant::now(), wire_now(sent)));
             }
         }
+        // Padding that all left within one step spans microseconds and reads
+        // as Gbit/s; such probes use the whole run instead.
         let bps = match (first, last) {
-            (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => (b1 - b0) as f64 * 8.0 / (t1 - t0).as_secs_f64(),
+            (Some((t0, b0)), Some((t1, b1))) if t1.duration_since(t0) >= PROBE_STEP => {
+                (b1 - b0) as f64 * 8.0 / (t1 - t0).as_secs_f64()
+            }
             _ => (wire_now(sent) - wire0) as f64 * 8.0 / start.elapsed().as_secs_f64().max(1e-3),
         };
         // Cut short (a Wi-Fi round trip that jumped for a moment) or sent at
