@@ -127,7 +127,6 @@ struct WindowJson<'a> {
 #[derive(Clone)]
 struct SessionViewState {
     quality: Quality,
-    monitor_index: Option<u8>,
     focus_window: Option<u64>,
     watch_windows: u8,
 }
@@ -182,7 +181,6 @@ impl ActiveSession {
                 yuv444: false,
                 auto_fps: true,
             },
-            monitor_index: None,
             focus_window: None,
             watch_windows: WIN_WATCH_FULL,
         }));
@@ -261,10 +259,7 @@ impl ActiveSession {
             let mut st = self.view_state.lock().unwrap();
             match &msg {
                 Msg::Quality(q) => st.quality = q.clone(),
-                Msg::SelectMonitor { index } => {
-                    st.monitor_index = Some(*index);
-                    st.focus_window = None;
-                }
+                Msg::SelectMonitor { .. } => st.focus_window = None,
                 Msg::FocusWindow { hwnd } => {
                     st.focus_window = Some(*hwnd).filter(|&h| h != 0);
                 }
@@ -530,11 +525,6 @@ impl Peer {
             return Err(DialErr::Retry(format!("发送握手失败: {e:#}")));
         }
         let _ = send.write_all(&Msg::Audio((self.audio.build_cfg)()).encode()).await;
-        if let Some(idx) = vs.monitor_index
-            && idx > 0
-        {
-            let _ = send.write_all(&Msg::SelectMonitor { index: idx }.encode()).await;
-        }
         if let Some(hwnd) = vs.focus_window {
             let _ = send
                 .write_all(&Msg::FocusWindow { hwnd }.encode())
@@ -1627,7 +1617,6 @@ mod tests {
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
-                monitor_index: None,
                 focus_window: None,
                 watch_windows: WIN_WATCH_FULL,
             })),

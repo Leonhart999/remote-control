@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -153,10 +153,6 @@ struct Shared {
     hint: std::sync::atomic::AtomicU8,
     /// When the host said Ctrl+Alt+Del did not go through.
     no_sas: Mutex<Option<Instant>>,
-    /// Currently streamed host monitor index (-1 if unknown).
-    current_monitor: AtomicI32,
-    /// Monitor index to restore after a handoff reconnect (-1 if none pending).
-    restore_monitor: AtomicI32,
 }
 
 /// How long "Ctrl+Alt+Del did not go through" stays up.
@@ -532,12 +528,7 @@ fn spawn_ctrl_read(
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
                         .collect();
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
-                    sh.current_monitor.store(current as i32, Ordering::SeqCst);
                     window::set_monitors(current as usize, &list);
-                    let want = sh.restore_monitor.swap(-1, Ordering::SeqCst);
-                    if want >= 0 && want as usize != current as usize && (want as usize) < list.len() {
-                        let _ = sh.ctrl.send(Msg::SelectMonitor { index: want as u8 });
-                    }
                 }
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
                 Msg::CursorPos { visible, x, y } => {
@@ -714,8 +705,6 @@ fn run_connected(
         paused: AtomicBool::new(false),
         hint: Default::default(),
         no_sas: Mutex::default(),
-        current_monitor: AtomicI32::new(-1),
-        restore_monitor: AtomicI32::new(-1),
     });
     let id = a.id.to_string();
     let controller_id = crate::ident::identify(route.link.secret.public(), &proof)
@@ -953,7 +942,6 @@ fn run_connected(
                     reason = conn.closed() => Err(reason),
                     Some(want) = line_rx.recv() => Ok(want),
                 };
-                let prev_monitor = sh.current_monitor.load(Ordering::SeqCst);
                 let handoff_wait = switch_to.is_err();
                 let mut rejoin: Option<Rejoin> = None;
                 match switch_to {
@@ -1127,7 +1115,6 @@ fn run_connected(
                     sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
                     sh.waiting.store(false, Ordering::SeqCst);
                     sh.paused.store(false, Ordering::SeqCst);
-                    sh.restore_monitor.store(prev_monitor, Ordering::SeqCst);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let new_clip = match ClipSync::start_clip(&new_conn, ctrl_tx.clone(), false, false) {
                         Ok(c) => Some(c),
