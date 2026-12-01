@@ -65,27 +65,10 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 pub const MEET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
 
-/// Application close codes on the desktop connection (0 is a normal end).
-/// The host has not met the viewer (no connection code, not on its LAN, not
-/// in its device list).
-pub const CLOSE_NOT_MET: u32 = 1;
-pub const CLOSE_BUSY: u32 = 2;
-/// The host's computer is restarting, shutting down or signing out.
-pub const CLOSE_SHUTDOWN: u32 = 3;
-/// The host program was closed or stopped (the service, the lobby, Ctrl+C).
-pub const CLOSE_STOPPED: u32 = 4;
-/// The host's user said no (now or earlier in this run).
-pub const CLOSE_DENIED: u32 = 5;
-/// Nobody answered the host's confirmation within 30 s.
-pub const CLOSE_NO_ANSWER: u32 = 6;
-/// The host is locked or at the login screen and the viewer is not one of its own computers.
-pub const CLOSE_LOCKED: u32 = 7;
-/// Only a public relay was left between the two for too long.
-pub const CLOSE_NO_DIRECT: u32 = 8;
-/// The host's user clicked "disconnect".
-pub const CLOSE_DISCONNECTED: u32 = 9;
-/// The host node is handing off to/from the background service and will be back shortly.
-pub const CLOSE_HANDOFF: u32 = 10;
+pub use rc_proto::proto::{
+    CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT,
+    CLOSE_NOT_MET, CLOSE_SHUTDOWN, CLOSE_STOPPED,
+};
 
 /// BBR (phase 0: far less queueing than Cubic on WiFi) kept from collapsing
 /// on a still screen (see `cc`), and a datagram queue that never drops a key frame.

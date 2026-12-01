@@ -49,111 +49,61 @@ use winreg::{
 
 use crate::{log, pipeline::PipeShared, proto::Msg};
 
-/// Largest cursor side sent (256 × 256 × 4 bytes is 256 KB on the control stream).
-pub const MAX_SIDE: u16 = 256;
+/// The cursor image and its size limit are shared with the Android viewer.
+pub use rc_proto::proto::{CursorImage, MAX_CURSOR_SIDE as MAX_SIDE};
 const POLL: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CursorImage {
-    pub width: u16,
-    pub height: u16,
-    pub hot_x: u16,
-    pub hot_y: u16,
-    /// True physical size rendered on the host monitor (accounts for Windows
-    /// Accessibility `CursorBaseSize` and monitor DPI bucket scaling).
-    pub disp_w: u16,
-    pub disp_h: u16,
-    /// 32-bit BGRA rows, top-down; empty for a monochrome cursor.
-    pub color: Vec<u8>,
-    /// 1-bit AND mask rows, each padded to 16 bits as CreateBitmap wants.
-    /// A monochrome cursor has its XOR mask rows after them (2 × height rows).
-    pub mask: Vec<u8>,
-}
-
-impl CursorImage {
-    pub fn stride(width: u16) -> usize {
-        (width as usize).div_ceil(16) * 2
-    }
-
-    pub fn is_color(&self) -> bool {
-        !self.color.is_empty()
-    }
-
-    pub fn mask_rows(&self) -> usize {
-        if self.is_color() { self.height as usize } else { self.height as usize * 2 }
-    }
-
-    pub fn display_size(&self) -> (u16, u16) {
-        let w = if self.disp_w > 0 { self.disp_w } else { self.width };
-        let h = if self.disp_h > 0 { self.disp_h } else { self.height };
-        (w, h)
-    }
-
-    /// Sizes agree and are within limits (the image comes from the network).
-    pub fn valid(&self) -> bool {
-        let (w, h) = (self.width as usize, self.height as usize);
-        (1..=MAX_SIDE as usize).contains(&w)
-            && (1..=MAX_SIDE as usize).contains(&h)
-            && self.hot_x < self.width
-            && self.hot_y < self.height
-            && self.disp_w <= 2048
-            && self.disp_h <= 2048
-            && (self.color.is_empty() || self.color.len() == w * h * 4)
-            && self.mask.len() == Self::stride(self.width) * self.mask_rows()
-    }
-
-    /// Converts either a color or monochrome cursor into top-down premultiplied
-    /// 32-bit BGRA pixels for the D3D11 overlay (blended with `ONE`, see `torgb`).
-    pub fn to_bgra(&self) -> Vec<u8> {
-        let (w, h) = (self.width as usize, self.height as usize);
-        let stride = Self::stride(self.width);
-        let bit = |row: usize, x: usize| -> bool {
-            self.mask
-                .get(row * stride + x / 8)
-                .is_some_and(|b| (b & (0x80 >> (x % 8))) != 0)
-        };
-        if self.is_color() {
-            let mut out = self.color.clone();
-            let has_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
-            if !has_alpha {
-                for y in 0..h {
-                    for x in 0..w {
-                        let i = (y * w + x) * 4;
-                        if bit(y, x) {
-                            out[i..i + 4].fill(0);
-                        } else {
-                            out[i + 3] = 255;
-                        }
-                    }
-                }
-            } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
-                // A color above its alpha: straight alpha, premultiply it.
-                for px in out.chunks_exact_mut(4) {
-                    let a = px[3] as u16;
-                    for c in &mut px[..3] {
-                        *c = ((*c as u16 * a + 127) / 255) as u8;
+/// Converts either a color or monochrome cursor into top-down premultiplied
+/// 32-bit BGRA pixels for the D3D11 overlay (blended with `ONE`, see `torgb`).
+pub fn to_bgra(img: &CursorImage) -> Vec<u8> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let stride = CursorImage::stride(img.width);
+    let bit = |row: usize, x: usize| -> bool {
+        img.mask
+            .get(row * stride + x / 8)
+            .is_some_and(|b| (b & (0x80 >> (x % 8))) != 0)
+    };
+    if img.is_color() {
+        let mut out = img.color.clone();
+        let has_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
+        if !has_alpha {
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    if bit(y, x) {
+                        out[i..i + 4].fill(0);
+                    } else {
+                        out[i + 3] = 255;
                     }
                 }
             }
-            return out;
-        }
-        let mut out = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let and_b = bit(y, x);
-                let xor_b = bit(h + y, x);
-                let i = (y * w + x) * 4;
-                let px = match (and_b, xor_b) {
-                    (false, false) => [0, 0, 0, 255],
-                    (false, true) => [255, 255, 255, 255],
-                    (true, false) => [0, 0, 0, 0],
-                    (true, true) => [220, 220, 220, 220],
-                };
-                out[i..i + 4].copy_from_slice(&px);
+        } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+            // A color above its alpha: straight alpha, premultiply it.
+            for px in out.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                for c in &mut px[..3] {
+                    *c = ((*c as u16 * a + 127) / 255) as u8;
+                }
             }
         }
-        out
+        return out;
     }
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let and_b = bit(y, x);
+            let xor_b = bit(h + y, x);
+            let i = (y * w + x) * 4;
+            let px = match (and_b, xor_b) {
+                (false, false) => [0, 0, 0, 255],
+                (false, true) => [255, 255, 255, 255],
+                (true, false) => [0, 0, 0, 0],
+                (true, true) => [220, 220, 220, 220],
+            };
+            out[i..i + 4].copy_from_slice(&px);
+        }
+    }
+    out
 }
 
 struct Bitmaps(ICONINFO);

@@ -261,7 +261,7 @@ pub fn host_cursor_overlay() -> Option<HostCursorOverlay> {
             });
         }
         let (disp_w, disp_h) = img.display_size();
-        let px = Arc::new(img.to_bgra());
+        let px = Arc::new(cursor::to_bgra(&img));
         *cache = Some((shown_id, img.width, img.height, disp_w, disp_h, img.hot_x, img.hot_y, px.clone()));
         return Some(HostCursorOverlay {
             x_norm,
