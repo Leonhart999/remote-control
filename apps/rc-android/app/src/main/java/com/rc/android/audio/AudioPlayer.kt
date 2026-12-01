@@ -39,6 +39,8 @@ class AudioPlayer {
                 if (written < 0) {
                     Log.w(TAG, "AudioTrack.write failed with code $written; resetting track")
                     releaseLocked()
+                } else if (written < validBytes) {
+                    Log.w(TAG, "AudioTrack buffer full: wrote $written of $validBytes bytes")
                 }
             } catch (e: IllegalStateException) {
                 Log.w(TAG, "AudioTrack write illegal state: ${e.message}")
@@ -90,6 +92,13 @@ class AudioPlayer {
         val built = buildTrack(sampleRate, channelMask, bufferSize, lowLatency = true)
             ?: buildTrack(sampleRate, channelMask, bufferSize, lowLatency = false)
             ?: return null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Outputs without a fast path (Bluetooth, many USB DACs) wait for a full buffer
+            // by default (~100 ms) before they play: start after one packet instead.
+            runCatching { built.setStartThresholdInFrames((cappedPacket / frameBytes).coerceAtLeast(1)) }
+                .onFailure { Log.w(TAG, "setStartThresholdInFrames failed: ${it.message}") }
+        }
 
         try {
             built.play()
