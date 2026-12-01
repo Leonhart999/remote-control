@@ -12,8 +12,6 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -22,7 +20,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -39,7 +36,6 @@ class GlVideoSurfaceView(
     private val onDecoderSurfaceReady: (Surface) -> Unit,
     private val onDecoderSurfaceDestroyed: (Surface) -> Unit,
     ambient: Boolean = false,
-    onAmbientColors: ((top: Int, right: Int, bottom: Int, left: Int) -> Unit)? = null,
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
     @Volatile private var streamWidth: Int = 1920
@@ -52,10 +48,7 @@ class GlVideoSurfaceView(
     @Volatile private var bgG: Float = 0f
     @Volatile private var bgB: Float = 0f
     @Volatile private var ambientEnabled: Boolean = ambient
-    @Volatile private var ambientColorsCallback: ((top: Int, right: Int, bottom: Int, left: Int) -> Unit)? =
-        onAmbientColors
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private var renderThread: RenderThread? = null
 
     init {
@@ -73,7 +66,6 @@ class GlVideoSurfaceView(
         outsideG: Float = 0f,
         outsideB: Float = 0f,
         ambient: Boolean = ambientEnabled,
-        onAmbientColors: ((top: Int, right: Int, bottom: Int, left: Int) -> Unit)? = ambientColorsCallback,
     ) {
         val changed = streamWidth != streamW ||
             streamHeight != streamH ||
@@ -95,7 +87,6 @@ class GlVideoSurfaceView(
         bgG = outsideG.coerceIn(0f, 1f)
         bgB = outsideB.coerceIn(0f, 1f)
         ambientEnabled = ambient
-        ambientColorsCallback = onAmbientColors
         if (changed) {
             renderThread?.requestRender()
         }
@@ -124,7 +115,6 @@ class GlVideoSurfaceView(
         val rt = renderThread
         renderThread = null
         rt?.shutdownAndJoin()
-        mainHandler.removeCallbacksAndMessages(null)
     }
 
     private inner class RenderThread(
@@ -172,14 +162,7 @@ class GlVideoSurfaceView(
         private var ambientTexId = 0
         private var ambientFboW = 0
         private var ambientFboH = 0
-        private var ambientReadBuffer: ByteBuffer? = null
         private var ambientInitFailed = false
-        private var lastAmbientSampleMs = 0L
-        private var hasLastAmbientColors = false
-        private var lastTopColor = 0
-        private var lastRightColor = 0
-        private var lastBottomColor = 0
-        private var lastLeftColor = 0
 
         private val quadBuffer: FloatBuffer = ByteBuffer
             .allocateDirect(4 * 4 * 4)
@@ -397,9 +380,6 @@ class GlVideoSurfaceView(
                     coverScaleX = viewAspect / streamAspect
                     coverScaleY = 1f
                 }
-            } else {
-                hasLastAmbientColors = false
-                lastAmbientSampleMs = 0L
             }
 
             GLES20.glViewport(0, 0, vw, vh)
@@ -530,7 +510,6 @@ class GlVideoSurfaceView(
                 }
                 ambientFboW = targetW
                 ambientFboH = targetH
-                ambientReadBuffer = ByteBuffer.allocateDirect(targetW * targetH * 4).order(ByteOrder.nativeOrder())
             }
             return true
         }
@@ -562,96 +541,8 @@ class GlVideoSurfaceView(
             GLES20.glDisableVertexAttribArray(ambATexLoc)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
-            maybeSampleAmbientEdges(targetW, targetH)
-
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             return true
-        }
-
-        private fun maybeSampleAmbientEdges(w: Int, h: Int) {
-            if (ambientColorsCallback == null) {
-                hasLastAmbientColors = false
-                return
-            }
-            val now = SystemClock.uptimeMillis()
-            if (hasLastAmbientColors && now - lastAmbientSampleMs < AMBIENT_SAMPLE_INTERVAL_MS) {
-                return
-            }
-            val buf = ambientReadBuffer ?: return
-            buf.position(0)
-            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
-            lastAmbientSampleMs = now
-
-            val bandY = AMBIENT_EDGE_BAND.coerceAtMost(h)
-            val bandX = AMBIENT_EDGE_BAND.coerceAtMost(w)
-
-            // FBO is OpenGL bottom-left origin: y = 0 is video bottom, y = h - 1 is video top.
-            val topColor = averageRegionColor(buf, w, 0, w, h - bandY, h)
-            val bottomColor = averageRegionColor(buf, w, 0, w, 0, bandY)
-            val leftColor = averageRegionColor(buf, w, 0, bandX, 0, h)
-            val rightColor = averageRegionColor(buf, w, w - bandX, w, 0, h)
-
-            val changed = !hasLastAmbientColors ||
-                colorChangedNoticeably(topColor, lastTopColor) ||
-                colorChangedNoticeably(rightColor, lastRightColor) ||
-                colorChangedNoticeably(bottomColor, lastBottomColor) ||
-                colorChangedNoticeably(leftColor, lastLeftColor)
-            if (!changed) return
-
-            lastTopColor = topColor
-            lastRightColor = rightColor
-            lastBottomColor = bottomColor
-            lastLeftColor = leftColor
-            hasLastAmbientColors = true
-
-            mainHandler.post {
-                ambientColorsCallback?.invoke(topColor, rightColor, bottomColor, leftColor)
-            }
-        }
-
-        private fun averageRegionColor(
-            buf: ByteBuffer,
-            strideW: Int,
-            x0: Int,
-            x1: Int,
-            y0: Int,
-            y1: Int,
-        ): Int {
-            var sumR = 0L
-            var sumG = 0L
-            var sumB = 0L
-            var count = 0
-            for (y in y0 until y1) {
-                var off = (y * strideW + x0) * 4
-                for (x in x0 until x1) {
-                    sumR += (buf.get(off).toInt() and 0xFF)
-                    sumG += (buf.get(off + 1).toInt() and 0xFF)
-                    sumB += (buf.get(off + 2).toInt() and 0xFF)
-                    off += 4
-                    count++
-                }
-            }
-            if (count == 0) return 0xFF000000.toInt()
-            val inv = 1f / (count * 255f)
-            return boostSaturationToArgb(sumR * inv, sumG * inv, sumB * inv)
-        }
-
-        private fun boostSaturationToArgb(rIn: Float, gIn: Float, bIn: Float): Int {
-            val luma = 0.2126f * rIn + 0.7152f * gIn + 0.0722f * bIn
-            val r = (luma + (rIn - luma) * AMBIENT_SATURATION).coerceIn(0f, 1f)
-            val g = (luma + (gIn - luma) * AMBIENT_SATURATION).coerceIn(0f, 1f)
-            val b = (luma + (bIn - luma) * AMBIENT_SATURATION).coerceIn(0f, 1f)
-            val ri = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val gi = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val bi = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
-            return (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
-        }
-
-        private fun colorChangedNoticeably(a: Int, b: Int): Boolean {
-            val dr = abs(((a ushr 16) and 0xFF) - ((b ushr 16) and 0xFF))
-            val dg = abs(((a ushr 8) and 0xFF) - ((b ushr 8) and 0xFF))
-            val db = abs((a and 0xFF) - (b and 0xFF))
-            return dr >= 6 || dg >= 6 || db >= 6 || (dr + dg + db) >= 12
         }
 
         private fun releaseAmbientGl() {
@@ -669,10 +560,7 @@ class GlVideoSurfaceView(
             }
             ambientFboW = 0
             ambientFboH = 0
-            ambientReadBuffer = null
             ambientInitFailed = false
-            hasLastAmbientColors = false
-            lastAmbientSampleMs = 0L
         }
 
         private fun initGl(): Boolean {
@@ -788,9 +676,6 @@ class GlVideoSurfaceView(
     companion object {
         private const val TAG = "GlVideoSurfaceView"
         private const val AMBIENT_LONG_EDGE = 32
-        private const val AMBIENT_EDGE_BAND = 3
-        private const val AMBIENT_SAMPLE_INTERVAL_MS = 300L
-        private const val AMBIENT_SATURATION = 1.4f
 
         private const val AMBIENT_VERTEX_SHADER = """
             precision mediump float;
