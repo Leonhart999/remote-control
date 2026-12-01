@@ -1503,6 +1503,7 @@ impl Node {
         let lock = tokio::task::spawn_blocking(move || net::IdLock::acquire(&key, wait)).await??;
         let settings = Settings::load(&store::settings_path(&opts.key));
         crate::i18n::set_pref(settings.language);
+        crate::theme::set_pref(settings.theme);
         let mut store = Store::load(&store::devices_path(&opts.key)).unwrap_or_else(|e| {
             log!("{e:#}; starting with an empty device list");
             Store::empty(&store::devices_path(&opts.key))
@@ -1795,6 +1796,7 @@ impl Node {
             }
             "set-name" => Ok(self.settings(|s| s.name = clean(f.get(1).copied().unwrap_or("")))),
             "set-language" => Ok(self.settings(|s| s.language = crate::i18n::LangPref::parse(f.get(1).copied().unwrap_or("")))),
+            "set-theme" => Ok(self.settings(|s| s.theme = crate::theme::ThemePref::parse(f.get(1).copied().unwrap_or("")))),
             "set-public" => Ok(self.settings(|s| s.public_relays = f.get(1) == Some(&"1"))),
             "relay-claim" => self.claim_relay(f.get(1).copied().unwrap_or("")),
             "relay-use" => self.use_relay(f.get(1).copied().unwrap_or("")),
@@ -1889,7 +1891,7 @@ impl Node {
         out += &format!("me\t{}\t{}\n", sh.me, sh.opts.service as u8);
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -1899,6 +1901,7 @@ impl Node {
             s.stay_awake as u8,
             s.language.as_str(),
             s.host_only as u8,
+            s.theme.as_str(),
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -2340,6 +2343,7 @@ impl Node {
         f(&mut st.settings);
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         crate::i18n::set_pref(st.settings.language);
+        crate::theme::set_pref(st.settings.theme);
         if self.sh.opts.service
             && before_boot != st.settings.boot_online
             && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)

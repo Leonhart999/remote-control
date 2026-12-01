@@ -32,7 +32,7 @@ use crate::{
     i18n::{self, LangPref, is_en, tr},
     meet,
     net::PathKind,
-    theme,
+    theme::{self, ThemePref},
 };
 
 const fn hex(c: u32) -> Color32 {
@@ -118,9 +118,7 @@ struct Pal {
     danger: Color32,
     /// The dot of a device or relay that is not there.
     gone: Color32,
-    /// The ring around a status dot.
-    dot_ring: Color32,
-    /// A card that asks to be remembered: warm, strong on the left.
+    /// A card that asks to be remembered: [ambient tint, sweeping wave peak, warm core].
     ask: [Color32; 3],
     ask_glow: Color32,
     scrim: Color32,
@@ -151,9 +149,9 @@ static DARK: Pal = Pal {
     shadow: rgba(0x000000, 0.35),
     pop: rgba(0x282a34, 0.96),
     nav_ind: rgba(0xffffff, 0.10),
-    btn_primary: hex(0xf2f2f4),
-    btn_primary_lo: hex(0xf2f2f4),
-    on_accent: hex(0x16171b),
+    btn_primary: hex(0x3d8eea),
+    btn_primary_lo: hex(0x2b7bd6),
+    on_accent: hex(0xffffff),
     btn_rim: rgba(0xffffff, 0.12),
     switch_on: rgba(0xffffff, 0.44),
     switch_on_lo: rgba(0xffffff, 0.28),
@@ -167,8 +165,7 @@ static DARK: Pal = Pal {
     red_tint: rgba(0xff453a, 0.16),
     danger: hex(0xff6961),
     gone: hex(0x5c5f6b),
-    dot_ring: rgba(0x10121a, 0.95),
-    ask: [rgba(0xffba40, 0.30), rgba(0xffaa32, 0.15), rgba(0xffa028, 0.06)],
+    ask: [rgba(0xffa828, 0.10), rgba(0xffba3c, 0.36), rgba(0xffda78, 0.14)],
     ask_glow: rgba(0xffa028, 0.42),
     scrim: rgba(0x020308, 0.48),
     dlg_solid: hex(0x24252c),
@@ -196,8 +193,8 @@ static LIGHT: Pal = Pal {
     shadow: rgba(0x282c36, 0.20),
     pop: rgba(0xfcfcfe, 0.97),
     nav_ind: rgba(0xffffff, 0.78),
-    btn_primary: hex(0x2c2d33),
-    btn_primary_lo: hex(0x1b1c20),
+    btn_primary: hex(0x1f84f2),
+    btn_primary_lo: hex(0x0a70e0),
     on_accent: hex(0xffffff),
     btn_rim: rgba(0xffffff, 0.90),
     switch_on: rgba(0x3c3e4a, 0.62),
@@ -212,8 +209,7 @@ static LIGHT: Pal = Pal {
     red_tint: rgba(0xff3b30, 0.10),
     danger: hex(0xe0352b),
     gone: hex(0xaeaeb2),
-    dot_ring: rgba(0xffffff, 0.95),
-    ask: [rgba(0xffb020, 0.34), rgba(0xffb028, 0.16), rgba(0xffb028, 0.06)],
+    ask: [rgba(0xffa010, 0.10), rgba(0xffa818, 0.38), rgba(0xffcc55, 0.14)],
     ask_glow: rgba(0xff9600, 0.32),
     scrim: rgba(0xe4e5e9, 0.38),
     dlg_solid: hex(0xfbfbfc),
@@ -304,6 +300,7 @@ mod ic {
     pub const ERR: char = '\u{EA39}';
     pub const REFRESH: char = '\u{E72C}';
     pub const PHONE: char = '\u{E8EA}';
+    pub const THEME: char = '\u{E790}';
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -856,7 +853,7 @@ fn w_accent_tint2() -> Color32 {
 }
 
 fn w_accent_glow() -> Color32 {
-    if theme::light() { rgba(0x000000, 0.18) } else { rgba(0xffffff, 0.22) }
+    if theme::light() { rgba(0x0a70e0, 0.28) } else { rgba(0x2b7bd6, 0.36) }
 }
 
 /// `--row-hover`: a line under the pointer.
@@ -1264,7 +1261,7 @@ impl<'a> Btn<'a> {
             14.0
         };
         let icon_size = if h >= 30.0 { 14.0 } else { 13.0 };
-        let g = ui.painter().layout_no_wrap(self.text.to_string(), bold(size), Color32::PLACEHOLDER);
+        let g = ui.painter().layout_no_wrap(self.text.to_string(), font(size), Color32::PLACEHOLDER);
         let icon_w = if self.busy {
             13.0 + 6.0
         } else if self.icon.is_some() {
@@ -1337,7 +1334,7 @@ impl<'a> Btn<'a> {
             }
         };
         let text = self.color.unwrap_or(text);
-        let g = if scale == 1.0 { g } else { p.layout_no_wrap(self.text.to_string(), bold(size * scale), Color32::PLACEHOLDER) };
+        let g = if scale == 1.0 { g } else { p.layout_no_wrap(self.text.to_string(), font(size * scale), Color32::PLACEHOLDER) };
         let icon_w = icon_w * scale;
         let mut x = br.center().x - (icon_w + g.size().x) / 2.0;
         if self.busy {
@@ -1562,7 +1559,7 @@ fn section_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right: 
     let line = if acts.min_rect().width() > 0.0 { 26.0 } else { 19.0 };
     let cy = top.y + line / 2.0;
     let p = ui.painter();
-    let g = p.layout_no_wrap(title.to_string(), bold(13.0), c.text);
+    let g = p.layout_no_wrap(title.to_string(), font(13.0), c.text);
     let tw = g.size().x;
     p.galley(pos2(top.x + 6.0, cy - g.size().y / 2.0), g, c.text);
     if let Some(n) = note {
@@ -1704,7 +1701,7 @@ fn set_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right_h: f3
     right(&mut acts);
     let end = if acts.min_rect().width() > 0.0 { acts.min_rect().left() - 8.0 } else { row.right() };
     let p = ui.painter();
-    let t = p.layout_no_wrap(title.to_string(), bold(13.0), c.text);
+    let t = p.layout_no_wrap(title.to_string(), font(13.0), c.text);
     let tw = t.size().x;
     p.galley(pos2(row.left(), row.center().y - t.size().y / 2.0), t, c.text);
     if let Some(n) = note {
@@ -1714,12 +1711,12 @@ fn set_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right_h: f3
     }
 }
 
-/// The settings page's title (`h1`): bold 28px, 16px above what follows.
+/// The settings page's title (`h1`): bold 22px, 14px above what follows.
 fn set_title(ui: &mut egui::Ui, title: &str) {
     let c = pal();
-    let g = ui.painter().layout_no_wrap(title.to_string(), bold(28.0), c.text);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.2 + 16.0), Sense::hover());
-    ui.painter().galley(pos2(rect.left(), rect.top() + (32.2 - g.size().y) / 2.0), g, c.text);
+    let g = ui.painter().layout_no_wrap(title.to_string(), bold(22.0), c.text);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0 + 14.0), Sense::hover());
+    ui.painter().galley(pos2(rect.left(), rect.top() + (28.0 - g.size().y) / 2.0), g, c.text);
 }
 
 /// A text field (`input.field`): the field fill with a 1px line inside;
@@ -1765,8 +1762,7 @@ fn set_seg(ui: &mut egui::Ui, labels: &[&str], on: usize) -> Option<usize> {
     let c = pal();
     let gs: Vec<_> = labels
         .iter()
-        .enumerate()
-        .map(|(i, l)| ui.painter().layout_no_wrap(l.to_string(), if i == on { bold(12.5) } else { font(12.5) }, Color32::PLACEHOLDER))
+        .map(|l| ui.painter().layout_no_wrap(l.to_string(), font(12.5), Color32::PLACEHOLDER))
         .collect();
     let widths: Vec<f32> = gs.iter().map(|g| g.size().x + 28.0).collect();
     let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 6.0;
@@ -1833,7 +1829,7 @@ impl<'a> Item<'a> {
     fn new(lead: Lead, title: &'a str) -> Self {
         Item {
             title,
-            title_font: bold(14.0),
+            title_font: font(14.0),
             title_badge: None,
             desc: None,
             desc_suffix: None,
@@ -1932,7 +1928,7 @@ impl<'a> Item<'a> {
         let y = rect.center().y - text_h / 2.0;
         p.galley(pos2(x, y), title, c.text);
         if let Some((tag, bg, fg)) = self.title_badge {
-            let g = p.layout_no_wrap(tag.to_string(), bold(10.5), fg);
+            let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg);
             let bw = g.size().x + 14.0;
             let bh = g.size().y + 2.0;
             let bx = x + title_w + 7.0;
@@ -1943,14 +1939,14 @@ impl<'a> Item<'a> {
         if let Some(g) = desc {
             p.galley(pos2(x, y + title_h), g, c.text2);
         }
-        // A 17px ring with a bold "?": brighter under the pointer or while open (.2s).
+        // A 17px ring with "?": brighter under the pointer or while open (.2s).
         let info = self.info.map(|(open, name)| {
             let at = Rect::from_min_size(pos2(x + title_w + 7.0, y + (title_line - 17.0) / 2.0), Vec2::splat(17.0));
             let r = ui.interact(at, resp.id.with("info"), Sense::click());
             r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, name));
             let k = w_anim(ui.ctx(), r.id.with("hot"), (open || r.hovered()) as u8 as f32, 0.2, W_CSS_EASE);
             p.rect_stroke(at, 8.5, Stroke::new(1.5, c.text3.lerp_to_gamma(c.text2, k)), StrokeKind::Inside);
-            p.text(at.center(), Align2::CENTER_CENTER, "?", bold(10.5), c.text2.lerp_to_gamma(c.text, k));
+            p.text(at.center(), Align2::CENTER_CENTER, "?", font(11.0), c.text2.lerp_to_gamma(c.text, k));
             r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name)
         });
         let right_rect = Rect::from_min_max(pos2(rect.right() - RIGHT - right_w, rect.top()), pos2(rect.right() - RIGHT, rect.bottom()));
@@ -2028,7 +2024,7 @@ fn set_add_row(ui: &mut egui::Ui, label: &str, indent: f32, first: bool, note: O
     let col = if on { w_accent_text() } else { c.text3 };
     let p = ui.painter();
     w_glyph(p, pos2(rect.left() + indent + 9.0, rect.center().y), ic::PLUS, 17.0 * (1.0 + 0.15 * k), col, k * std::f32::consts::FRAC_PI_2);
-    p.text(pos2(rect.left() + indent + 32.0, rect.center().y), Align2::LEFT_CENTER, label, bold(14.0), col);
+    p.text(pos2(rect.left() + indent + 32.0, rect.center().y), Align2::LEFT_CENTER, label, font(14.0), col);
     if let Some(n) = note {
         p.text(pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, n, font(12.0), c.text3);
     }
@@ -2055,7 +2051,7 @@ fn set_vd_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
 /// primary fill. It shrinks while pressed and springs back.
 fn set_chip(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     let c = pal();
-    let f = if on { bold(12.0) } else { font(12.0) };
+    let f = font(12.0);
     let g = ui.painter().layout_no_wrap(text.to_string(), f.clone(), Color32::PLACEHOLDER);
     let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 28.0), Sense::click());
     r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, text));
@@ -2112,10 +2108,10 @@ fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -
         } else {
             glyph(p, icon_at, c, 16.0 * icon_k, icon_color);
         }
-        let f = if on { bold(14.0) } else { font(14.0) };
-        p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, f, pal().text);
+        let label_color = pal().text2.lerp_to_gamma(pal().text, on_t.max(bg * 0.7));
+        p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, font(14.0), label_color);
         if let Some(n) = count {
-            let g = p.layout_no_wrap(n.to_string(), bold(11.5), Color32::PLACEHOLDER);
+            let g = p.layout_no_wrap(n.to_string(), font(11.5), Color32::PLACEHOLDER);
             let w = (g.size().x + 14.0).max(22.0);
             let pill = Rect::from_center_size(pos2(rect.right() - 12.0 - w / 2.0, rect.center().y), vec2(w, 20.0));
             let (fill, color) = if on { (chrome_count_on(), pal().text) } else { (pal().fill, pal().text2) };
@@ -2188,7 +2184,7 @@ fn menu_sep(ui: &mut egui::Ui) {
 fn menu_head(ui: &mut egui::Ui, text: &str) {
     chrome_menu_motion(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.7), Sense::hover());
-    ui.painter().text(pos2(rect.left() + 10.0, rect.top() + 5.0 + 8.3), Align2::LEFT_CENTER, text, bold(11.5), pal().text3);
+    ui.painter().text(pos2(rect.left() + 10.0, rect.top() + 5.0 + 8.3), Align2::LEFT_CENTER, text, font(11.5), pal().text3);
 }
 
 /// What every popup menu does once a frame, from its first line: the light
@@ -2543,30 +2539,43 @@ fn chrome_scrollbar(ui: &mut egui::Ui, out: &egui::scroll_area::ScrollAreaOutput
     }
 }
 
-/// A toast's icon and its colour (`.toast.ok` …): the island is dark in
-/// both themes.
+/// A toast's icon and its colour, tuned for both the light and dark capsules.
 fn chrome_toast_tone(t: Tone) -> (char, Color32) {
-    match t {
-        Tone::Ok => (ic::OK, hex(0x30d158)),
-        Tone::Info => (ic::INFO, hex(0x64b5ff)),
-        Tone::Warn => (ic::WARN, hex(0xffb340)),
-        Tone::Err => (ic::ERR, hex(0xff6961)),
+    if theme::light() {
+        match t {
+            Tone::Ok => (ic::OK, hex(0x24a148)),
+            Tone::Info => (ic::INFO, hex(0x0066d6)),
+            Tone::Warn => (ic::WARN, hex(0xd97706)),
+            Tone::Err => (ic::ERR, hex(0xe0352b)),
+        }
+    } else {
+        match t {
+            Tone::Ok => (ic::OK, hex(0x30d158)),
+            Tone::Info => (ic::INFO, hex(0x6cb6ff)),
+            Tone::Warn => (ic::WARN, hex(0xffb340)),
+            Tone::Err => (ic::ERR, hex(0xff6961)),
+        }
     }
 }
 
-/// A toast's close button (`.toast button.icon`), 28 round.
+/// A toast's close button, 24 round, bare at rest and softly lit on hover.
 fn chrome_toast_close(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("关闭", "Close")));
     let ctx = ui.ctx().clone();
     let hot = chrome_tween(&ctx, r.id.with("bg"), r.hovered() as u8 as f32, 0.2, chrome_ease_demo);
     let press = chrome_press_btn(&ctx, r.id, r.is_pointer_button_down_on());
+    let (hover_bg, fg_idle, fg_hot) = if theme::light() {
+        (rgba(0x000000, 0.07), rgba(0x1d1d1f, 0.45), hex(0x1d1d1f))
+    } else {
+        (rgba(0xffffff, 0.12), rgba(0xffffff, 0.55), Color32::WHITE)
+    };
     ui.with_visual_transform(chrome_scale_about(rect.center(), press), |ui| {
         let p = ui.painter();
         if hot > 0.0 {
-            p.rect_filled(rect, 14.0, rgba(0xffffff, 0.1).gamma_multiply(hot));
+            p.rect_filled(rect, 12.0, hover_bg.gamma_multiply(hot));
         }
-        chrome_icon_close(p, rect.center(), 14.0, rgba(0xffffff, 0.55).lerp_to_gamma(Color32::WHITE, hot));
+        chrome_icon_close(p, rect.center(), 12.0, fg_idle.lerp_to_gamma(fg_hot, hot));
     });
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -2606,9 +2615,9 @@ fn chrome_side_card(ui: &mut egui::Ui, title: &str, lines: &[(Color32, bool, Str
         p.add(chrome_top_light(card, 14.0, pal().btn_rim));
         let (x0, x1) = (card.left() + 10.0, card.right() - 10.0);
         let hy = card.top() + 10.0 + 8.7;
-        p.text(pos2(x0, hy), Align2::LEFT_CENTER, title, bold(12.0), pal().text2);
+        p.text(pos2(x0, hy), Align2::LEFT_CENTER, title, font(12.0), pal().text2);
         if go_a > 0.0 {
-            p.text(pos2(x1 + go_x, hy), Align2::RIGHT_CENTER, tr("管理", "Manage"), bold(11.0), chrome_accent_text().gamma_multiply(go_a));
+            p.text(pos2(x1 + go_x, hy), Align2::RIGHT_CENTER, tr("管理", "Manage"), font(11.0), chrome_accent_text().gamma_multiply(go_a));
         }
         for (i, (dot, glow, left, right)) in lines.iter().enumerate() {
             let cy = card.top() + 10.0 + 17.4 + 4.0 + 22.0 * i as f32 + 11.0;
@@ -2959,8 +2968,14 @@ fn dev_transform_since(ui: &egui::Ui, start: egui::layers::ShapeIdx, t: egui::em
         if clip {
             list.transform_range(start, end, t);
         } else {
+            let outer = ui.clip_rect();
             for i in start.0..end.0 {
-                list.mutate_shape(egui::layers::ShapeIdx(i), |s| s.shape.transform(t));
+                list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                    s.shape.transform(t);
+                    if s.clip_rect != outer {
+                        s.clip_rect = (t * s.clip_rect).intersect(outer);
+                    }
+                });
             }
         }
     });
@@ -3194,7 +3209,7 @@ fn dev_tint(strong: bool) -> Color32 {
 }
 
 fn dev_glow() -> Color32 {
-    if theme::light() { rgba(0x000000, 0.18) } else { rgba(0xffffff, 0.22) }
+    if theme::light() { rgba(0x0a70e0, 0.28) } else { rgba(0x2b7bd6, 0.36) }
 }
 
 /// The icon `c` centred on `at`, turned by `angle` (radians, clockwise).
@@ -3204,7 +3219,7 @@ fn dev_glyph(p: &egui::Painter, at: Pos2, c: char, size: f32, color: Color32, an
     p.add(egui::epaint::TextShape::new(pos, g, color).with_angle_and_anchor(angle, Align2::CENTER_CENTER));
 }
 
-/// `text` in one line at `size`, bold or not (the demo's 550 and up are bold).
+/// `text` in one line at `size`, bold or regular.
 fn dev_text(ui: &egui::Ui, text: &str, size: f32, strong: bool, color: Color32) -> Arc<Galley> {
     ui.painter().layout_no_wrap(text.to_string(), if strong { bold(size) } else { font(size) }, color)
 }
@@ -3217,6 +3232,8 @@ enum DevLook {
     Ghost,
     /// `button.primary`.
     Primary,
+    /// Warm amber primary (同意 on an asking card).
+    Warm,
     /// `button.soft`: a tint and blue text (添加).
     Soft,
     /// `.copied`: green.
@@ -3264,7 +3281,7 @@ impl<'a> DevBtn<'a> {
     }
 
     fn width(&self, ui: &egui::Ui) -> f32 {
-        let tw = dev_text(ui, self.text, self.size, true, Color32::PLACEHOLDER).size().x;
+        let tw = dev_text(ui, self.text, self.size, false, Color32::PLACEHOLDER).size().x;
         tw + if self.icon.is_some() { 14.0 + 6.0 } else { 0.0 } + 2.0 * self.pad
     }
 
@@ -3319,6 +3336,18 @@ impl<'a> DevBtn<'a> {
                 dev_edge_light(&p, rect, rad, rgba(0x000000, 0.12).gamma_multiply(fade), false);
                 c.on_accent
             }
+            DevLook::Warm => {
+                let (dy, blur) = (6.0 + 2.0 * st, 14.0 + 4.0 * st);
+                let glow = if theme::light() { rgba(0xd47e00, 0.30) } else { rgba(0xd98a18, 0.36) };
+                dev_shadow(&p, rect, rad, dy, blur, -5.0, glow.gamma_multiply(fade));
+                let k = 1.0 + 0.06 * ht;
+                let (hi, lo) = if theme::light() { (hex(0xe88d10), hex(0xcf7200)) } else { (hex(0xe8931a), hex(0xcf770a)) };
+                let (hi, lo) = (dev_bright(hi, k), dev_bright(lo, k));
+                dev_fill(&p, rect, rad, |q| dev_linear(rect, 180.0, &[(0.0, hi), (1.0, lo)], q).gamma_multiply(fade));
+                dev_edge_light(&p, rect, rad, rgba(0xffffff, 0.34 + 0.06 * st).gamma_multiply(fade), true);
+                dev_edge_light(&p, rect, rad, rgba(0x000000, 0.14).gamma_multiply(fade), false);
+                Color32::WHITE
+            }
             DevLook::Soft => {
                 p.rect_filled(rect, rad, dev_tint(false).lerp_to_gamma(dev_tint(true), ht).gamma_multiply(fade));
                 dev_edge_light(&p, rect, rad, c.btn_rim.gamma_multiply(fade), true);
@@ -3331,7 +3360,7 @@ impl<'a> DevBtn<'a> {
             }
         };
         let fg = fg.gamma_multiply(fade);
-        let g = dev_text(ui, self.text, self.size, true, fg);
+        let g = dev_text(ui, self.text, self.size, false, fg);
         let icon_w = if self.icon.is_some() { 20.0 } else { 0.0 };
         let mut x = rect.center().x - (icon_w + g.size().x) / 2.0;
         if let Some(ch) = self.icon {
@@ -3353,22 +3382,39 @@ impl<'a> DevBtn<'a> {
     }
 }
 
-/// `.dot`: a device's status, 10 across in a ring of `--dot-ring`; `glow`
-/// its colour's halo (`0 0 8px`); `pulse` the ring of one being controlled
-/// (`ring-green 1.8s`).
+/// `.dot`: a device's status, 8 across without an opaque cutout ring; `glow`
+/// a soft halo; `pulse` the ring of one being controlled (`ring-green 1.8s`).
 fn dev_dot(ui: &egui::Ui, at: Pos2, color: Color32, glow: bool, pulse: bool) {
     let p = ui.painter();
     if glow {
-        dev_shadow(p, Rect::from_center_size(at, Vec2::splat(10.0)), 5.0, 0.0, 8.0, 0.0, color);
+        dev_shadow(p, Rect::from_center_size(at, Vec2::splat(8.0)), 4.0, 0.0, 6.0, 0.0, color.gamma_multiply(0.55));
     }
     if pulse {
         let phase = ((ui.input(|i| i.time) / 1.8).fract()) as f32;
         let k = if phase < 0.5 { dev_ease_in_out(phase * 2.0) } else { 1.0 - dev_ease_in_out(phase * 2.0 - 1.0) };
-        p.circle_filled(at, 5.0 + 2.5 + 4.5 * k, rgba(0x30d158, 0.5 * (1.0 - k)));
+        p.circle_filled(at, 4.0 + 1.5 + 4.0 * k, rgba(0x30d158, 0.45 * (1.0 - k)));
         ui.ctx().request_repaint();
     }
-    p.circle_filled(at, 7.5, pal().dot_ring);
-    p.circle_filled(at, 5.0, color);
+    p.circle_filled(at, 4.0, color);
+}
+
+/// Traveling warm golden glint along an asking card's 1px rim, synced to
+/// `wave_x` so the border catches the light as the wave sweeps left ↔ right.
+fn dev_ask_rim(p: &egui::Painter, rect: Rect, radius: f32, wave_x: f32) {
+    use egui::epaint::{CornerRadiusF32, PathShape, PathStroke, tessellator::path::rounded_rectangle};
+    let mut points = Vec::new();
+    rounded_rectangle(&mut points, rect.shrink(0.5), CornerRadiusF32::same((radius - 0.5).max(0.0)));
+    let span = (rect.width() * 0.42).max(1.0);
+    let cy = rect.center().y;
+    let base = if theme::light() { hex(0xff9f0a) } else { hex(0xffc966) };
+    let (a_min, a_peak) = if theme::light() { (0.14, 0.46) } else { (0.14, 0.50) };
+    let stroke = PathStroke::new_uv(1.15, move |_, pos| {
+        let dx = ((pos.x - wave_x) + (pos.y - cy) * 0.25) / span;
+        let f = (1.0 - dx * dx).max(0.0);
+        let w = f * f;
+        base.gamma_multiply(a_min + a_peak * w)
+    });
+    p.add(egui::Shape::Path(PathShape { points, closed: true, fill: Color32::TRANSPARENT, stroke }));
 }
 
 /// `.spin` before a card's second line: 13 across, a 2px track of
@@ -3468,7 +3514,7 @@ fn dev_quiet_banner(ui: &mut egui::Ui, name: &str) -> bool {
     );
     let tx = rect.left() + 14.0 + 7.0 + 12.0;
     let mut job = LayoutJob::default();
-    let strong = TextFormat { font_id: bold(13.0), color: c.text, ..Default::default() };
+    let strong = TextFormat { font_id: font(13.0), color: c.text, ..Default::default() };
     let plain = TextFormat { font_id: font(13.0), color: c.text2, ..Default::default() };
     job.append(name, 0.0, strong);
     job.append(tr(" 正在请求控制本机", " wants to control this PC"), 0.0, plain);
@@ -3518,10 +3564,14 @@ impl host::LobbyApp for App {
         if STYLED_LIGHT.swap(light, std::sync::atomic::Ordering::Relaxed) != light || ctx.theme() != if light { egui::Theme::Light } else { egui::Theme::Dark } {
             apply_theme(&ctx);
         }
-        // The preview's demo states, on keys (the demo's buttons above the window).
+        // The preview's demo states, on keys (F6: incoming consent, F8: host control capsule).
         #[cfg(feature = "preview")]
         if ctx.input(|i| i.key_pressed(egui::Key::F6)) {
             self.b.preview_incoming("台式机");
+        }
+        #[cfg(feature = "preview")]
+        if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
+            self.b.preview_ctlbar("台式机");
         }
         let snap = self.b.snap();
         self.host_only = snap.host_only;
@@ -4111,7 +4161,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let w = ui.available_width();
         let row = Rect::from_min_size(ui.cursor().min, vec2(w, 38.0));
-        let title = dev_text(ui, tr("设备", "Devices"), 28.0, true, c.text);
+        let title = dev_text(ui, tr("设备", "Devices"), 22.0, true, c.text);
         let title_w = title.size().x;
         ui.painter().galley(pos2(row.left(), row.center().y - title.size().y / 2.0), title, c.text);
 
@@ -4488,19 +4538,37 @@ impl App {
         let p = ui.painter().clone();
         let (dy, blur, spread, sh) = dev_sh_sm();
         dev_shadow(&p, rect, DEV_RADIUS, dy, blur, spread, sh);
+        // Smooth left ↔ right warm wave for an asking card (~2.4 s full sway).
+        let ask_sway = if asked {
+            let phase = (ctx.input(|i| i.time) / 2.4).fract() as f32;
+            ctx.request_repaint_after(Duration::from_millis(16));
+            0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
+        } else {
+            0.0
+        };
+        let ask_wave_x = rect.left() + rect.width() * (0.12 + 0.76 * ask_sway);
         if asked {
-            dev_shadow(&p, rect, DEV_RADIUS, 10.0, 28.0, -14.0, c.ask_glow);
+            let glow_k = 0.72 + 0.28 * (1.0 - (2.0 * ask_sway - 1.0).abs());
+            dev_shadow(&p, rect, DEV_RADIUS, 10.0, 28.0, -14.0, c.ask_glow.gamma_multiply(glow_k));
         }
         if ctl {
             dev_shadow(&p, rect, DEV_RADIUS, 0.0, 18.0, -4.0, c.green);
         }
         let base = if ctl { c.green_tint } else { c.card.lerp_to_gamma(c.fill_hover, bg_t) };
-        let ask_stops = [(0.0, c.ask[0]), (0.55, c.ask[1]), (1.0, c.ask[2])];
         if asked || pointer.is_some() {
+            let wave_span = (rect.width() * 0.44).max(1.0);
+            let cy_card = rect.center().y;
             dev_fill(&p, rect, DEV_RADIUS, |q| {
                 let mut col = base;
                 if asked {
-                    col = dev_over(dev_linear(rect, 115.0, &ask_stops, q), col);
+                    let dx = ((q.x - ask_wave_x) + (q.y - cy_card) * 0.25) / wave_span;
+                    let f = (1.0 - dx * dx).max(0.0);
+                    let w = f * f;
+                    col = dev_over(c.ask[0], col);
+                    if w > 0.0 {
+                        col = dev_over(c.ask[1].gamma_multiply(w), col);
+                        col = dev_over(c.ask[2].gamma_multiply(w * w), col);
+                    }
                 }
                 lit(dev_over(dev_sheen(pointer, q), col))
             });
@@ -4527,7 +4595,8 @@ impl App {
         if ctl {
             dev_shadow(&p, av, 11.0, 4.0, 12.0, -4.0, c.green);
         } else if warm {
-            dev_shadow(&p, av, 11.0, 4.0, 12.0, -4.0, rgba(0xff9f0a, 0.6));
+            let av_glow = 0.36 + 0.32 * (1.0 - ask_sway);
+            dev_shadow(&p, av, 11.0, 4.0, 14.0, -3.0, rgba(0xff9f0a, av_glow));
         } else {
             dev_shadow(&p, av, 11.0, 2.0, 6.0, -3.0, rgba(0x000000, 0.35));
         }
@@ -4557,7 +4626,7 @@ impl App {
         } else {
             (c.gone, false)
         };
-        dev_dot(ui, av.right_bottom() - vec2(3.0, 3.0), lit(dot), glow, ctl);
+        dev_dot(ui, av.right_bottom() - vec2(3.5, 3.5), lit(dot), glow, ctl);
         dev_transform_since(ui, av_mark, dev_scale_about(av.center(), av_s), false);
 
         // From the right: 「…」, then 「控制」 (or 查看原因) when there are no
@@ -4576,7 +4645,7 @@ impl App {
             let mdown = more.is_pointer_button_down_on();
             let ms = dev_tween(&ctx, more_id.with("down"), if mdown { 0.93 } else { 1.0 }, if mdown { 0.1 } else { 0.45 }, dev_spring);
             let mark = dev_mark(ui);
-            let mp = p.with_clip_rect(p.clip_rect().intersect(more_rect));
+            let mp = if mw < 0.995 { p.with_clip_rect(p.clip_rect().intersect(more_rect)) } else { p.clone() };
             mp.rect_filled(more_rect, 14.0, c.fill.gamma_multiply(mh * mo));
             let fg = if more.hovered() || menu_open { c.text } else { c.text2 };
             dev_glyph(&mp, more_rect.center(), ic::MORE, 14.0, fg.gamma_multiply(mo), 0.0);
@@ -4587,7 +4656,7 @@ impl App {
         let named = |zh: &str, en: &str| if is_en() { format!("{en} {}", d.name) } else { format!("{zh} {}", d.name) };
         if asked {
             btns.push((tr("拒绝", "Decline"), DevLook::Ghost, None, Act::Decline, named("拒绝", "Decline")));
-            btns.push((tr("同意", "Agree"), DevLook::Primary, None, Act::Agree, named("同意", "Agree")));
+            btns.push((tr("同意", "Agree"), DevLook::Warm, None, Act::Agree, named("同意", "Agree")));
         } else {
             if !d.listed && d.ask == Ask::None {
                 btns.push((tr("记住", "Remember"), DevLook::Ghost, Some(ic::PLUS), Act::Remember, named("记住", "Remember")));
@@ -4609,24 +4678,28 @@ impl App {
             let hw = dev_tween(&ctx, id.with("hint-w"), hot as u8 as f32, 0.25, dev_ease);
             let ho = dev_tween(&ctx, id.with("hint-o"), hot as u8 as f32, 0.18, dev_css_ease);
             let hs = dev_tween(&ctx, id.with("hint-s"), hot as u8 as f32, 0.45, dev_spring);
-            let (bg, fg) = if why_look { (c.fill_hover, c.text) } else { (c.btn_primary, c.on_accent) };
-            let g = dev_text(ui, text, 12.0, true, fg);
+            let g = dev_text(ui, text, 12.0, false, Color32::PLACEHOLDER);
             let w = (96.0 * hw).min(g.size().x + 24.0 * hw);
             x -= 4.0;
             let hr = Rect::from_min_max(pos2(x - w, cy - 13.0), pos2(x, cy + 13.0));
             x -= w - 4.0 + 4.0 * hw;
-            if ho > 0.0 && w > 0.5 {
+            if ho > 0.01 && w > 1.0 {
                 let mark = dev_mark(ui);
-                let hp = p.with_clip_rect(p.clip_rect().intersect(hr));
-                if !why_look && c.btn_primary != c.btn_primary_lo {
-                    let (hi, lo) = (c.btn_primary.gamma_multiply(ho), c.btn_primary_lo.gamma_multiply(ho));
+                let hp = if hw < 0.995 { p.with_clip_rect(p.clip_rect().intersect(hr)) } else { p.clone() };
+                let fg = if why_look {
+                    hp.rect_filled(hr, 13.0, c.fill_hover.gamma_multiply(ho));
+                    c.text
+                } else if theme::light() {
+                    let (hi, lo) = (hex(0x2c2d33).gamma_multiply(ho), hex(0x1b1c20).gamma_multiply(ho));
                     dev_fill(&hp, hr, 13.0, |q| dev_linear(hr, 180.0, &[(0.0, hi), (1.0, lo)], q));
+                    hex(0xffffff)
                 } else {
-                    hp.rect_filled(hr, 13.0, bg.gamma_multiply(ho));
-                }
+                    hp.rect_filled(hr, 13.0, hex(0xf2f2f4).gamma_multiply(ho));
+                    hex(0x16171b)
+                };
                 hp.galley(pos2(hr.left() + 12.0 * hw, cy - g.size().y / 2.0), g, fg.gamma_multiply(ho));
                 let t = egui::emath::TSTransform::from_translation(vec2(6.0 * (1.0 - hs), 0.0)) * dev_scale_about(hr.center(), 0.9 + 0.1 * hs);
-                dev_transform_since(ui, mark, t, true);
+                dev_transform_since(ui, mark, t, hw < 0.995);
             }
         }
         let mut act = None;
@@ -4647,16 +4720,13 @@ impl App {
         let tx = rect.left() + ROW_TEXT;
         let tw = (x.min(rect.right() - 8.0) - 11.0 - tx).max(10.0);
         let (mut sub, mut sub_color, mut spin) = sub_line(d, session);
-        let mut sub_font = font(11.5);
         if asked {
             sub = tr("请求互相记住", "Wants to remember each other").into();
         } else if reconnecting {
             (sub, sub_color, spin) = (tr("正在重连…", "Reconnecting…").into(), c.amber_text, true);
-        } else if state == Some(SessionState::Connected) {
-            sub_font = bold(11.5);
         }
         let spin_w = if spin { 13.0 + 6.0 } else { 0.0 };
-        let sub_g = one_line(ui, &sub, sub_font, lit(sub_color), tw - spin_w);
+        let sub_g = one_line(ui, &sub, font(11.5), lit(sub_color), tw - spin_w);
         let sub_cy = rect.top() + if renaming { 45.5 } else { 41.3 };
         if renaming {
             let field = Rect::from_min_size(pos2(tx, rect.top() + 8.2), vec2(200f32.min(tw), 28.0));
@@ -4669,7 +4739,7 @@ impl App {
                 TextEdit::singleline(text)
                     .id(id.with("rename"))
                     .frame(Frame::NONE)
-                    .font(bold(13.5))
+                    .font(font(13.5))
                     .text_color(c.text)
                     .margin(Margin::ZERO)
                     .desired_width(field.width() - 20.0),
@@ -4688,7 +4758,7 @@ impl App {
                 }
             }
         } else {
-            let name_g = one_line(ui, &d.name, bold(13.5), lit(c.text), tw);
+            let name_g = one_line(ui, &d.name, font(13.5), lit(c.text), tw);
             p.galley(pos2(tx, rect.top() + 21.8 - name_g.size().y / 2.0), name_g, c.text);
         }
         if spin {
@@ -4696,11 +4766,15 @@ impl App {
         }
         p.galley(pos2(tx + spin_w, sub_cy - sub_g.size().y / 2.0), sub_g, sub_color);
 
-        // Its own rim on top (`::after`); a green ring while controlled.
+        // Its own rim on top (`::after`); a green ring while controlled,
+        // and a traveling golden rim glint while asking to be remembered.
         if ctl {
             p.rect_stroke(rect, DEV_RADIUS, Stroke::new(1.5, c.green), StrokeKind::Inside);
         } else {
             rim(&p, rect, DEV_RADIUS);
+            if asked {
+                dev_ask_rim(&p, rect, DEV_RADIUS, ask_wave_x);
+            }
         }
         dev_transform_since(ui, start, dev_scale_about(rect.center(), press), false);
         if card.hovered() && matches!(tap, Tap::Control | Tap::Why) {
@@ -4960,8 +5034,8 @@ impl App {
                         ui.ctx().request_repaint();
                         let k = W_SPRING.at(t / 0.4);
                         let text = tr("✓ 已保存", "✓ Saved");
-                        let g = ui.painter().layout_no_wrap(text.to_string(), bold(12.0 * (0.9 + 0.1 * k)), pal().green);
-                        let full = ui.painter().layout_no_wrap(text.to_string(), bold(12.0), pal().green).size();
+                        let g = ui.painter().layout_no_wrap(text.to_string(), font(12.0 * (0.9 + 0.1 * k)), pal().green);
+                        let full = ui.painter().layout_no_wrap(text.to_string(), font(12.0), pal().green).size();
                         let (rect, _) = ui.allocate_exact_size(full, Sense::hover());
                         let at = rect.center() + vec2(0.0, -6.0 * (1.0 - k)) - g.size() / 2.0;
                         ui.painter().galley(at, g, pal().green.gamma_multiply(k.clamp(0.0, 1.0)));
@@ -4980,6 +5054,22 @@ impl App {
                     let on = prefs.iter().position(|p| *p == cur_lang).unwrap_or(2);
                     if let Some(i) = set_seg(ui, &labels, on) {
                         b.set_language(prefs[i]);
+                    }
+                });
+            let cur_theme = theme::pref();
+            Item::new(Lead::Icon(ic::THEME), tr("主题", "Theme"))
+                .desc(tr(
+                    "界面外观（默认跟随 Windows 系统主题）",
+                    "Interface appearance (Auto follows Windows theme)",
+                ))
+                .right_width(220.0)
+                .show(ui, |ui| {
+                    let prefs = [ThemePref::Light, ThemePref::Dark, ThemePref::Auto];
+                    let labels = [tr("浅色", "Light"), tr("深色", "Dark"), tr("跟随系统", "Auto")];
+                    let on = prefs.iter().position(|p| *p == cur_theme).unwrap_or(2);
+                    if let Some(i) = set_seg(ui, &labels, on) {
+                        b.set_theme(prefs[i]);
+                        ui.ctx().request_repaint();
                     }
                 });
         });
@@ -5471,7 +5561,7 @@ impl App {
                 let text_w = (acts.min_rect().left() - 10.0 - text_x).max(60.0);
                 glyph(ui.painter(), pos2(full.left() + 9.5, full.top() + 10.5), v_icon, 17.0, v_fg);
                 let mut y = full.top();
-                let h = set_text(ui, &rep.headline, bold(13.5), c.text, 19.6, text_w);
+                let h = set_text(ui, &rep.headline, font(13.5), c.text, 19.6, text_w);
                 let hh = h.size().y;
                 ui.painter().galley(pos2(text_x, y), h, c.text);
                 y += hh;
@@ -5496,7 +5586,7 @@ impl App {
                 let card = Frame::new().fill(w_row_hover()).corner_radius(14).inner_margin(Margin::symmetric(13, 11)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let w = ui.available_width();
-                    let g = set_text(ui, &item.title, bold(13.0), c.text, 18.85, w - 24.0);
+                    let g = set_text(ui, &item.title, font(13.0), c.text, 18.85, w - 24.0);
                     let (head, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
                     glyph(ui.painter(), pos2(head.left() + 8.0, head.center().y), icon, 15.0, fg);
                     ui.painter().galley(pos2(head.left() + 24.0, head.top()), g, c.text);
@@ -5822,7 +5912,7 @@ impl App {
                     if Btn::new(tr("卸载", "Uninstall")).look(Look::Ghost).show(ui).clicked() {
                         self.b.vdisplay_driver(false, snap.service);
                     }
-                    ui.label(RichText::new(tr("已安装", "Installed")).font(bold(13.0)).color(c.green));
+                    ui.label(RichText::new(tr("已安装", "Installed")).font(font(13.0)).color(c.green));
                 } else if failed {
                     let mut btn = Btn::new(tr("重试", "Retry")).look(Look::Primary);
                     if !snap.service {
@@ -5834,7 +5924,7 @@ impl App {
                     if icon_button(ui, ic::INFO, 28.0, 14.0, tr("查看失败原因", "Show failure details"), false).clicked() {
                         self.vdisp_err_open = !self.vdisp_err_open;
                     }
-                    ui.label(RichText::new(tr("安装失败", "Failed")).font(bold(13.0)).color(c.danger));
+                    ui.label(RichText::new(tr("安装失败", "Failed")).font(font(13.0)).color(c.danger));
                 } else {
                     let mut btn = Btn::new(tr("安装", "Install")).look(Look::Primary);
                     if !snap.service {
@@ -6090,45 +6180,50 @@ impl App {
                 .show(ctx, |ui| {
                     ui.set_opacity(alpha);
                     let bg = ui.painter().add(egui::Shape::Noop);
+                    let light = theme::light();
+                    let text_col = if light { hex(0x1d1d1f) } else { hex(0xf5f5f7) };
+                    let undo_col = if light { hex(0x0066d6) } else { hex(0x6cb6ff) };
                     let inner = ui.with_visual_transform(lift, |ui| {
-                        // The shared link button is 32 high, the demo's 28: less
-                        // margin keeps the island 40.
-                        let v = if t.undo.is_some() { 4 } else { 6 };
-                        Frame::new().inner_margin(Margin { left: 14, right: 6, top: v, bottom: v }).show(ui, |ui| {
-                            ui.spacing_mut().interact_size.y = 28.0;
+                        let v = if t.undo.is_some() { 3 } else { 4 };
+                        Frame::new().inner_margin(Margin { left: 12, right: 6, top: v, bottom: v }).show(ui, |ui| {
+                            ui.spacing_mut().interact_size.y = 26.0;
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 let (c, color) = chrome_toast_tone(t.tone);
-                                let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                glyph(ui.painter(), r.center(), c, 18.0, color);
-                                // `max-width: 480px` for the whole island.
-                                let room = 480.0 - 20.0 - 18.0 - 10.0 - 10.0 - 28.0 - if t.undo.is_some() { 66.0 } else { 0.0 };
-                                let g = ui.painter().layout(t.text.clone(), font(13.0), hex(0xf5f5f7), room);
-                                let (r, _) = ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(28.0)), Sense::hover());
-                                ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, hex(0xf5f5f7));
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                glyph(ui.painter(), r.center(), c, 16.0, color);
+                                // `max-width: 480px` for the whole capsule.
+                                let room = 480.0 - 18.0 - 16.0 - 8.0 - 8.0 - 24.0 - if t.undo.is_some() { 64.0 } else { 0.0 };
+                                let g = ui.painter().layout(t.text.clone(), font(13.0), text_col, room);
+                                let (r, _) = ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(26.0)), Sense::hover());
+                                ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, text_col);
                                 if t.undo.is_some() {
-                                    // `.toast button.link`: the shared link button in the island's blue.
-                                    undo = Btn::new(tr("撤回", "Undo")).look(Look::Link).color(hex(0x64b5ff)).show(ui).clicked();
+                                    undo = Btn::new(tr("撤回", "Undo")).look(Look::Link).height(26.0).color(undo_col).show(ui).clicked();
                                 }
                                 close = chrome_toast_close(ui).clicked();
                             });
                         })
                     });
-                    // The island, stretched as the demo scales it.
+                    // Light frosted capsule with an outside-only soft drop shadow.
                     let rect = inner.inner.response.rect;
-                    let rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height().max(40.0)));
+                    let rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height().max(34.0)));
                     let q = |p: Pos2| pos2(origin.x + sx * (p.x - origin.x), origin.y + sy * (p.y - origin.y + ty));
                     let island = Rect::from_min_max(q(rect.min), q(rect.max));
-                    let rad = 20.0 * sx.min(sy);
-                    let shadow = chrome_shadow(island.shrink(8.0).translate(vec2(0.0, 14.0)), rad, 68.0, rgba(0x000000, 0.5));
+                    let rad = (island.height() / 2.0).min(17.0 * sx.min(sy));
+                    let (bg_col, border_col, rim_col, sh_col) = if light {
+                        (rgba(0xffffff, 0.86), rgba(0x000000, 0.08), rgba(0xffffff, 0.90), rgba(0x282c36, 0.12))
+                    } else {
+                        (rgba(0x2c303c, 0.72), rgba(0xffffff, 0.16), rgba(0xffffff, 0.14), rgba(0x000000, 0.24))
+                    };
+                    let shadow = w_shadow(island, rad, WShadow::outer(0.0, 6.0, 18.0, -2.0, sh_col));
                     let fill = egui::Shape::Rect(egui::epaint::RectShape::new(
                         island,
                         rad,
-                        rgba(0x0c0c0e, 0.86),
-                        Stroke::new(1.0, rgba(0xffffff, 0.08)),
+                        bg_col,
+                        Stroke::new(1.0, border_col),
                         StrokeKind::Inside,
                     ));
-                    ui.painter().set(bg, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(island, rad, rgba(0xffffff, 0.1))]));
+                    ui.painter().set(bg, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(island, rad, rim_col)]));
                 });
             let hovered = r.response.contains_pointer();
             if t.closing.is_none() {

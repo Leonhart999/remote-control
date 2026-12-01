@@ -246,6 +246,8 @@ pub struct Settings {
     pub stay_awake: bool,
     /// UI language preference (auto follows Windows UI language).
     pub language: crate::i18n::LangPref,
+    /// UI appearance preference (auto follows Windows app theme).
+    pub theme: crate::theme::ThemePref,
     /// 只被控: the lobby leaves out every way of controlling other devices.
     pub host_only: bool,
 }
@@ -262,6 +264,7 @@ impl Default for Settings {
             lock_control: true,
             stay_awake: true,
             language: crate::i18n::LangPref::Auto,
+            theme: crate::theme::ThemePref::Auto,
             host_only: false,
         }
     }
@@ -291,6 +294,7 @@ impl Settings {
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
                     Some(("language", v)) => s.language = crate::i18n::LangPref::parse(v),
+                    Some(("theme", v)) => s.theme = crate::theme::ThemePref::parse(v),
                     Some(("host_only", v)) => s.host_only = v.trim() == "1",
                     _ => {}
                 }
@@ -307,13 +311,14 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\nhost_only={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\nhost_only={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
             self.stay_awake as u8,
             self.language.as_str(),
+            self.theme.as_str(),
             self.host_only as u8,
         );
         write_atomic(path, text.as_bytes())
@@ -484,6 +489,7 @@ mod tests {
             lock_control: false,
             stay_awake: true,
             language: crate::i18n::LangPref::En,
+            theme: crate::theme::ThemePref::Light,
             host_only: true,
         };
         s.save(&p).unwrap();

@@ -487,6 +487,8 @@ pub enum Msg {
     /// Host -> viewer: current host speaker volume (`0..=100`) and mute flag.
     /// Older viewers ignore unknown tags cleanly.
     HostAudioState { volume: u8, muted: bool },
+    /// Viewer -> host: move top-level window `hwnd` onto display `monitor` and bring it to front.
+    MoveWindowToMonitor { hwnd: u64, monitor: u8 },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -661,6 +663,7 @@ impl Msg {
             Msg::VirtualDisplayError { .. } => 81,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
+            Msg::MoveWindowToMonitor { .. } => 84,
         }
     }
 
@@ -829,6 +832,9 @@ impl Msg {
             Msg::HostAudioState { volume, muted } => {
                 w.u8((*volume).min(100)).u8(*muted as u8);
             }
+            Msg::MoveWindowToMonitor { hwnd, monitor } => {
+                w.u64(*hwnd).u8(*monitor);
+            }
         }
         let len = (w.0.len() - 4) as u32;
         w.0[..4].copy_from_slice(&len.to_be_bytes());
@@ -977,6 +983,7 @@ impl Msg {
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
             82 => Msg::WatchWindows { mode: r.u8()? },
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
+            84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1111,6 +1118,7 @@ mod tests {
             Msg::WatchWindows { mode: WIN_WATCH_OFF },
             Msg::WatchWindows { mode: WIN_WATCH_LIST },
             Msg::WatchWindows { mode: WIN_WATCH_FULL },
+            Msg::MoveWindowToMonitor { hwnd: 0x0012_3456, monitor: 2 },
         ];
         for m in all {
             let e = m.encode();

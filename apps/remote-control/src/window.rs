@@ -46,7 +46,7 @@ use crate::{
     cursor::{self, CursorImage},
     keys::{self, KeyRouter, Mods, Route},
     log,
-    proto::{MonitorDesc, Msg, VDRIVER_NOT_INSTALLED},
+    proto::{MonitorDesc, Msg, VDRIVER_NOT_INSTALLED, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc},
     theme,
     vp::letterbox,
 };
@@ -87,8 +87,15 @@ static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// The picture: a child window below the title bar (all of the window in full screen).
 static PICTURE: AtomicIsize = AtomicIsize::new(0);
+#[cfg(feature = "preview")]
+static PREVIEW_MODE: AtomicBool = AtomicBool::new(false);
 /// Where `--cursor-dump` saves a picture of each cursor built (for tests).
 static CURSOR_DUMP: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(feature = "preview")]
+pub fn set_preview_mode() {
+    PREVIEW_MODE.store(true, Ordering::Relaxed);
+}
 
 /// Posted by the keyboard hook after Ctrl+Alt+Shift+Z.
 const WM_APP_RELEASE: u32 = WM_APP + 1;
@@ -171,6 +178,8 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String::new()));
 /// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// Visible top-level windows reported by the host (on-demand when the display menu opens).
+static REMOTE_WINDOWS: Mutex<Vec<WindowDesc>> = Mutex::new(Vec::new());
 /// True when host has no display (`HINT_NO_DISPLAY`).
 static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
 /// Host-local cursor position in normalized stream coordinates (0..=65535), when not driven by controller.
@@ -320,6 +329,23 @@ pub fn send_ctrl(msg: Msg) {
 
 pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
     MONITORS.lock().unwrap().clone()
+}
+
+pub fn set_remote_windows(list: Vec<WindowDesc>) {
+    *REMOTE_WINDOWS.lock().unwrap() = list;
+    crate::toolbar::refresh();
+}
+
+pub fn remote_windows() -> Vec<WindowDesc> {
+    REMOTE_WINDOWS.lock().unwrap().clone()
+}
+
+pub fn request_remote_windows(on: bool) {
+    send_ctrl(Msg::WatchWindows { mode: if on { WIN_WATCH_LIST } else { WIN_WATCH_OFF } });
+}
+
+pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
+    send_ctrl(Msg::MoveWindowToMonitor { hwnd, monitor: monitor.min(255) as u8 });
 }
 
 pub fn select_monitor_index(index: usize) {
@@ -520,8 +546,8 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
             None,
         )?;
         PICTURE.store(pic.0 as isize, Ordering::Relaxed);
-        // Coloured while still hidden, so the light frame never flashes.
-        theme::frame(hwnd, theme::CHROME);
+        // Coloured while still hidden, so the wrong frame tone never flashes.
+        theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
         theme::system_corners(hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         crate::toolbar::create(hwnd);
@@ -729,6 +755,10 @@ fn hook_on() -> bool {
 }
 
 fn install_hook() {
+    #[cfg(feature = "preview")]
+    if PREVIEW_MODE.load(Ordering::Relaxed) {
+        return;
+    }
     if hook_on() || !captured() {
         return;
     }
@@ -1086,7 +1116,92 @@ fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     true
 }
 
+#[cfg(feature = "preview")]
+fn paint_preview_desktop(hwnd: HWND) {
+    use crate::gdi::{Canvas, rect, rgb};
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    let (w, h) = (r.right.max(1), r.bottom.max(1));
+    let px = crate::gdi::scale(hwnd);
+    let mut c = Canvas::begin_top(hwnd, rgb(0x161b26), h);
+    if no_display() {
+        return;
+    }
+    // Soft dusk-blue multi-band wallpaper so dark-glass alpha shows clearly.
+    let bands = 16;
+    for i in 0..bands {
+        let y0 = h * i / bands;
+        let y1 = h * (i + 1) / bands;
+        let t = i as f32 / (bands - 1) as f32;
+        let mix = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * t).round() as u32;
+        let col = (mix(0x1e, 0x2b) << 16) | (mix(0x28, 0x3b) << 8) | mix(0x42, 0x5c);
+        c.fill(&rect(0, y0, w, y1), rgb(col));
+    }
+    // Simulated desktop app window in the middle.
+    let mw = (w * 3 / 5).clamp(px(360), px(760)).min(w - px(48));
+    let mh = (h * 3 / 5).clamp(px(220), px(460)).min(h - px(96));
+    let ml = (w - mw) / 2;
+    let mt = (h - px(44) - mh) / 2;
+    let win_r = rect(ml, mt, ml + mw, mt + mh);
+    c.round(&win_r, px(12), Some(rgb(0xf4f5f8)), Some((rgb(0xd4d8e2), 1)));
+    let bar_h = px(32);
+    c.fill(&rect(ml + 1, mt + bar_h, ml + mw - 1, mt + bar_h + 1), rgb(0xe1e4ec));
+    let f = c.font(px(12), false);
+    let title = format!("{} — 模拟远程桌面（按 F11 可切换全屏预览）", name());
+    c.text(&rect(ml + px(14), mt, ml + mw - px(14), mt + bar_h), &title, f, rgb(0x3a3d47), false);
+    // Subtle mock document lines inside the remote window.
+    for row in 0..6 {
+        let ly = mt + bar_h + px(22) + row * px(22);
+        if ly + px(10) >= win_r.bottom - px(16) {
+            break;
+        }
+        let frac = [72, 58, 84, 46, 68, 52][row as usize];
+        let lw = (mw - px(40)) * frac / 100;
+        c.round(&rect(ml + px(20), ly, ml + px(20) + lw, ly + px(9)), px(4), Some(rgb(0xe2e5ee)), None);
+    }
+    // Bottom taskbar strip.
+    let tb_h = px(42);
+    c.fill(&rect(0, h - tb_h, w, h), rgb(0x14171f));
+    c.fill(&rect(0, h - tb_h, w, h - tb_h + 1), rgb(0x2a2f3c));
+    let pill_w = px(180);
+    c.round(
+        &rect((w - pill_w) / 2, h - tb_h + px(8), (w + pill_w) / 2, h - px(8)),
+        px(6),
+        Some(rgb(0x232836)),
+        None,
+    );
+}
+
 unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    #[cfg(feature = "preview")]
+    if PREVIEW_MODE.load(Ordering::Relaxed) {
+        match msg {
+            WM_PAINT => {
+                paint_preview_desktop(hwnd);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_SIZE => {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                if !crate::toolbar::wants_keyboard() {
+                    if wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_F11.0 as usize
+                        || (wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as usize && fullscreen())
+                    {
+                        toggle_fullscreen();
+                        return LRESULT(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     match msg {
         WM_MOUSEMOVE => mouse_move(hwnd, lparam),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
@@ -1310,6 +1425,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DISPLAYCHANGE => {
             crate::quality::follow_window(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_SETTINGCHANGE => {
+            if theme::refresh_light() {
+                theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
+                invalidate_caption(hwnd);
+                crate::toolbar::refresh();
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DPICHANGED => {

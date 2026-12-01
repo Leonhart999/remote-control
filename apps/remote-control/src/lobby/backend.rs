@@ -34,6 +34,7 @@ pub struct Snap {
     pub lock: bool,
     pub awake: bool,
     pub language: crate::i18n::LangPref,
+    pub theme: crate::theme::ThemePref,
     /// 只被控: no way of controlling other devices in the window.
     pub host_only: bool,
     /// Own relays, tried in turn.
@@ -148,7 +149,7 @@ pub const PREVIEW: bool = cfg!(feature = "preview");
 fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
     let mut t = format!("me\t{}\t0\n", id(9));
-    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\n");
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
     // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone)
@@ -178,9 +179,10 @@ fn preview_snap() -> String {
     t
 }
 
-fn parse_snap(text: &str) -> (Snap, bool) {
+fn parse_snap(text: &str) -> (Snap, bool, bool) {
     let mut s = Snap::default();
     let mut has_lang = false;
+    let mut has_theme = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
@@ -201,6 +203,11 @@ fn parse_snap(text: &str) -> (Snap, bool) {
                     has_lang = true;
                 }
                 s.host_only = on(9);
+                let theme_field = g(10);
+                if !theme_field.is_empty() {
+                    s.theme = crate::theme::ThemePref::parse(&theme_field);
+                    has_theme = true;
+                }
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "hosting" => s.hosting = Some(g(2)),
@@ -265,7 +272,7 @@ fn parse_snap(text: &str) -> (Snap, bool) {
             _ => {}
         }
     }
-    (s, has_lang)
+    (s, has_lang, has_theme)
 }
 
 #[allow(dead_code)]
@@ -523,11 +530,14 @@ impl Sh {
                 Ok(text) => {
                     remote_failing = None;
                     *self.trouble.lock().unwrap() = None;
-                    let (s, has_lang) = parse_snap(&text);
+                    let (s, has_lang, has_theme) = parse_snap(&text);
                     let mut cur = self.snap.lock().unwrap();
                     if self.snap_gen.load(Ordering::SeqCst) == seq {
                         if has_lang {
                             crate::i18n::set_pref(s.language);
+                        }
+                        if has_theme && crate::theme::set_pref(s.theme) {
+                            super::host::refresh_frame();
                         }
                         if *cur != s {
                             *cur = s;
@@ -587,7 +597,9 @@ impl Backend {
         });
         if PREVIEW {
             *sh.trouble.lock().unwrap() = None;
-            *sh.snap.lock().unwrap() = parse_snap(&preview_snap()).0;
+            let mut snap = parse_snap(&preview_snap()).0;
+            snap.theme = crate::theme::pref();
+            *sh.snap.lock().unwrap() = snap;
             if std::env::var_os("RC_PREVIEW_STATES").is_some() {
                 // 笔记本 controlled, 台式机 waiting for its user; 无头服务器
                 // controlled, dropping into a reconnect after 3 s.
@@ -671,6 +683,28 @@ impl Backend {
             sh.snap.lock().unwrap().asking = None;
             sh.note(Tone::Info, format!("{}: {answer:?}", crate::i18n::tr("预览：弹窗的回答", "Preview: the popup said")));
         });
+    }
+
+    /// Toggles the real host "being controlled" floating dark-glass capsule in preview builds.
+    #[cfg(feature = "preview")]
+    pub fn preview_ctlbar(&self, name: &str) {
+        static BAR: Mutex<Option<crate::ctlbar::Bar>> = Mutex::new(None);
+        let mut slot = BAR.lock().unwrap();
+        if slot.take().is_some() {
+            self.sh.snap.lock().unwrap().hosting = None;
+            self.sh.changed();
+            return;
+        }
+        self.sh.snap.lock().unwrap().hosting = Some(name.to_string());
+        self.sh.changed();
+        let sh = self.sh.clone();
+        *slot = Some(crate::ctlbar::show(name, move || {
+            if let Ok(mut g) = BAR.lock() {
+                g.take();
+            }
+            sh.snap.lock().unwrap().hosting = None;
+            sh.note(Tone::Info, crate::i18n::tr("预览：已断开被控", "Preview: host session ended"));
+        }));
     }
 
     pub fn snap(&self) -> Snap {
@@ -784,7 +818,24 @@ impl Backend {
 
     pub fn set_language(&self, lang: crate::i18n::LangPref) {
         crate::i18n::set_pref(lang);
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().language = lang;
+            self.sh.changed();
+            return;
+        }
         self.act(&format!("set-language\t{}", lang.as_str()));
+    }
+
+    pub fn set_theme(&self, pref: crate::theme::ThemePref) {
+        if crate::theme::set_pref(pref) {
+            super::host::refresh_frame();
+        }
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().theme = pref;
+            self.sh.changed();
+            return;
+        }
+        self.act(&format!("set-theme\t{}", pref.as_str()));
     }
 
     /// Takes a new snapshot now rather than at the next poll.
@@ -792,11 +843,14 @@ impl Backend {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ask = self.sh.snapshot_query();
         if let Ok(t) = self.sh.request(&ask) {
-            let (s, has_lang) = parse_snap(&t);
+            let (s, has_lang, has_theme) = parse_snap(&t);
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
                 if has_lang {
                     crate::i18n::set_pref(s.language);
+                }
+                if has_theme && crate::theme::set_pref(s.theme) {
+                    super::host::refresh_frame();
                 }
                 *cur = s;
             }
@@ -807,7 +861,17 @@ impl Backend {
     /// Opens a session window to `id` (one per device).
     pub fn control(&self, id: EndpointId, name: &str) {
         if PREVIEW {
-            return self.preview_only();
+            let Ok(exe) = std::env::current_exe() else { return };
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("preview-view").arg("--name").arg(name);
+            if name.contains("无头") {
+                cmd.arg("--no-display");
+            }
+            cmd.env("RC_PREVIEW_THEME", if crate::theme::light() { "light" } else { "dark" });
+            if let Err(e) = cmd.spawn() {
+                self.sh.note(Tone::Err, format!("{e}"));
+            }
+            return;
         }
         {
             let mut s = self.sh.sessions.lock().unwrap();

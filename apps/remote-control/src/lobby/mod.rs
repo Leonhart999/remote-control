@@ -120,14 +120,16 @@ fn first_lobby(key: &std::path::Path, log: &std::path::Path) -> bool {
 
 pub fn run(a: LobbyArgs) -> Result<()> {
     // The preview keeps away from the real lobby's folder.
-    if backend::PREVIEW && a.key.is_none() {
-        anyhow::bail!("the preview needs --key <a throwaway key>");
-    }
-    let key = a.key.unwrap_or_else(net::default_key_path);
+    let key = match (backend::PREVIEW, a.key) {
+        (_, Some(k)) => k,
+        (true, None) => std::env::temp_dir().join("rc-ui-preview").join("device.key"),
+        (false, None) => net::default_key_path(),
+    };
     if let Some(dir) = key.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     crate::i18n::init_from_key(&key);
+    crate::theme::init_from_key(&key);
     let log = key.with_file_name("lobby.log");
     if !first_lobby(&key, &log) {
         return Ok(());

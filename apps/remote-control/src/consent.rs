@@ -150,8 +150,9 @@ struct Look {
     bg: COLORREF,
     title: COLORREF,
     body: COLORREF,
-    deny: [COLORREF; 3],
-    allow: [COLORREF; 3],
+    /// Button fill, hover fill, text, and optional 1px outline.
+    deny: ([COLORREF; 3], Option<COLORREF>),
+    allow: ([COLORREF; 3], Option<COLORREF>),
     /// The thin edge around the card: colour, opacity.
     edge: ([f32; 3], f32),
     /// The shadow: opacity, how far down, how soft (CSS blur).
@@ -159,14 +160,15 @@ struct Look {
 }
 
 fn look() -> Look {
-    // Button fill, its hover, its text.
+    // Allow: soft sky blue matching the lobby's primary buttons.
+    // Deny: alert red tint + subtle crimson border + red text.
     if theme::light() {
         Look {
             bg: rgb(0xfbfbfc),
             title: rgb(0x1d1d1f),
             body: rgb(0x727277),
-            deny: [rgb(0xfefefe), rgb(0xffffff), rgb(0x1d1d1f)],
-            allow: [rgb(0x1f1f1f), rgb(0x1d1d1d), rgb(0xffffff)],
+            deny: ([rgb(0xfdebec), rgb(0xfad9db), rgb(0xd92d20)], Some(rgb(0xf2b8bc))),
+            allow: ([rgb(0x167be8), rgb(0x2888f2), rgb(0xffffff)], None),
             edge: ([0.0; 3], 0.12),
             shadow: (0.22, 16.0, 40.0),
         }
@@ -175,8 +177,8 @@ fn look() -> Look {
             bg: rgb(0x24252c),
             title: rgb(0xf5f5f7),
             body: rgb(0xa3a4ad),
-            deny: [rgb(0x3c3d43), rgb(0x45464d), rgb(0xf5f5f7)],
-            allow: [rgb(0xf2f2f4), rgb(0xe3e3e5), rgb(0x16171b)],
+            deny: ([rgb(0x47282c), rgb(0x592e33), rgb(0xff6b63)], Some(rgb(0x78383f))),
+            allow: ([rgb(0x3484e0), rgb(0x4694ee), rgb(0xffffff)], None),
             edge: ([255.0; 3], 0.10),
             shadow: (0.45, 18.0, 48.0),
         }
@@ -603,7 +605,7 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     let (w, h) = p.size;
     let mut c = Canvas::offscreen(w, h, look.bg);
     let font = |v: f32| (v * g.k).round() as i32;
-    let (title, body, button) = (c.font_weight(font(15.0), 600), c.font(font(13.0), false), c.font_weight(font(13.0), 600));
+    let (title, body, button) = (c.font_weight(font(15.0), 600), c.font(font(13.0), false), c.font(font(13.0), false));
     let heading = if is_en() {
         format!("{} wants to control this PC", p.name)
     } else {
@@ -624,12 +626,13 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     c.text(&g.rect([PAD, 44.25, WIDTH - PAD, 63.75]), &left, body, look.body, false);
     for (hit, at) in p.buttons {
         let lit = p.hover == Some(hit) || p.pressed == Some(hit);
-        let ([fill, fill_lit, text], label) = match hit {
+        let (([fill, fill_lit, text], edge), label) = match hit {
             Hit::Allow => (look.allow, allow_label()),
             Hit::Deny => (look.deny, deny_label()),
         };
         let b = g.rect(at);
-        c.round(&b, font(7.0), Some(if lit { fill_lit } else { fill }), None);
+        let outline = edge.map(|col| (col, g.k.round().max(1.0) as i32));
+        c.round(&b, font(7.0), Some(if lit { fill_lit } else { fill }), outline);
         c.text(&b, label, button, text, true);
     }
     // The card, a one-pixel edge around it, and under both a shadow that is

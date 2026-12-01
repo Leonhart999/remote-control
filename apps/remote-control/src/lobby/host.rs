@@ -200,6 +200,18 @@ pub fn maximized() -> bool {
     h != 0 && unsafe { IsZoomed(HWND(h as *mut _)) }.as_bool()
 }
 
+/// Re-applies the DWM dark/light frame & border to the lobby window and schedules a repaint.
+pub fn refresh_frame() {
+    let h = LOBBY_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        let hwnd = HWND(h as *mut _);
+        theme::lobby_frame(hwnd);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 /// The frame's thickness at the left, right and bottom: what the system
 /// keeps around the client area of a resizable window.
 fn frame_insets(hwnd: HWND) -> (i32, i32, i32) {
