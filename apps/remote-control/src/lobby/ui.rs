@@ -234,11 +234,6 @@ fn link() -> Color32 {
     pal().text
 }
 
-/// A fill that says how something is (red, amber, green): neutral, the
-/// status colour goes only on dots and short text.
-fn status_fill(_c: Color32, _a: f32) -> Color32 {
-    veil(13)
-}
 
 /// Menus, dialogs and toasts.
 fn raised() -> Color32 {
@@ -271,8 +266,6 @@ fn rim(p: &egui::Painter, rect: Rect, radius: f32) {
 const CONTROL_RADIUS: u8 = 6;
 /// Corners of the cards that hold rows and settings.
 const GROUP_RADIUS: u8 = 10;
-/// Around the text in text fields: as tall as a button.
-const FIELD_MARGIN: Margin = Margin::symmetric(10, 6);
 /// How long a toast stays, and one with 撤回.
 const TOAST_LIFE: f32 = 4.5;
 const TOAST_UNDO_LIFE: f32 = 8.0;
@@ -320,8 +313,6 @@ mod ic {
     pub const ERR: char = '\u{EA39}';
     pub const REFRESH: char = '\u{E72C}';
     pub const PHONE: char = '\u{E8EA}';
-    pub const CHEVRON_UP: char = '\u{E70E}';
-    pub const CHEVRON_DOWN: char = '\u{E70D}';
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -887,6 +878,7 @@ const W_EASE: WEase = WEase(0.2, 0.8, 0.2, 1.0);
 const W_EASE_OUT: WEase = WEase(0.16, 1.0, 0.3, 1.0);
 const W_SPRING: WEase = WEase(0.34, 1.56, 0.64, 1.0);
 const W_CSS_EASE: WEase = WEase(0.25, 0.1, 0.25, 1.0);
+const W_SPRING_SOFT: WEase = WEase(0.25, 1.25, 0.4, 1.0);
 
 impl WEase {
     fn at(self, t: f32) -> f32 {
@@ -1494,12 +1486,32 @@ fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl F
         Tint::Blue => (w_accent_tint(), w_accent_text()),
         Tint::Amber => (c.amber_tint, c.amber_text),
     };
+    // `slide-down .4s var(--spring-soft)` when it shows up (it was not
+    // drawn the frame before): 8px down into place while it fades in.
+    let id = ui.next_auto_id().with("banner");
+    let (now, pass) = (ui.input(|i| i.time), ui.ctx().cumulative_pass_nr());
+    let start = ui.ctx().data_mut(|d| {
+        let (start, last) = d.get_temp::<(f64, u64)>(id).unwrap_or((now, 0));
+        let start = if last + 1 < pass { now } else { start };
+        d.insert_temp(id, (start, pass));
+        start
+    });
+    let k = W_SPRING_SOFT.at(((now - start) / 0.4) as f32);
+    if now - start < 0.4 {
+        ui.ctx().request_repaint();
+    }
+    let w = ui.available_width();
+    let top = ui.cursor().min;
+    let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(top + vec2(0.0, -8.0 * (1.0 - k)), vec2(w, f32::INFINITY))));
+    if k < 1.0 {
+        child.multiply_opacity(k.clamp(0.0, 1.0));
+    }
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, fill))
         .corner_radius(16)
         .inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 10 })
-        .show(ui, |ui| {
+        .show(&mut child, |ui| {
             ui.set_width(ui.available_width());
             let row = 34.0;
             let full = ui.available_rect_before_wrap();
@@ -1533,6 +1545,8 @@ fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl F
             let total_h = (top_pad + gh).max(acts.min_rect().height()).max(row);
             ui.allocate_exact_size(vec2(full.width(), total_h), Sense::hover());
         });
+    let h = child.min_rect().height();
+    ui.allocate_space(vec2(w, h));
 }
 
 /// A section's title, with a note after it.
