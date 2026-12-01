@@ -1655,7 +1655,7 @@ private fun VirtualPanJoystick(
     var active by remember { mutableStateOf(false) }
 
     val baseAlpha by animateFloatAsState(
-        targetValue = if (active) 0.98f else 0.68f,
+        targetValue = if (active) 0.88f else 0.36f,
         animationSpec = tween(160),
         label = "joyAlpha",
     )
@@ -1691,43 +1691,38 @@ private fun VirtualPanJoystick(
         }
     }
 
+    // Airy light-gray translucent glass matching idle floating capsule lightness
     val glassFill = Brush.verticalGradient(
-        listOf(Color(0xB82E303A), Color(0xAD16171E)),
+        listOf(Color(0x5C4C505E), Color(0x4A2B2E38)),
     )
     val glassRim = Brush.linearGradient(
-        0.0f to Color(0x6BFFFFFF),
-        0.32f to Color(0x1AFFFFFF),
-        0.60f to Color(0x08FFFFFF),
-        1.0f to Color(0x2EFFFFFF),
+        0.0f to Color(0x5CFFFFFF),
+        0.35f to Color(0x1EFFFFFF),
+        0.65f to Color(0x0DFFFFFF),
+        1.0f to Color(0x2BFFFFFF),
     )
     val knobRim = Brush.verticalGradient(
-        0.0f to Color(0x9EFFFFFF),
-        0.45f to Color(0x26FFFFFF),
-        1.0f to Color(0x12FFFFFF),
+        0.0f to Color(0x8AFFFFFF),
+        0.50f to Color(0x28FFFFFF),
+        1.0f to Color(0x14FFFFFF),
     )
 
     Box(
         modifier = modifier
             .size(outerSizeDp.dp)
             .alpha(baseAlpha)
-            .shadow(
-                elevation = 14.dp,
-                shape = CircleShape,
-                ambientColor = Color(0x94000000),
-                spotColor = Color(0x94000000),
-            )
             .clip(CircleShape)
             .background(glassFill)
             .drawWithContent {
                 drawContent()
                 drawCircle(
                     brush = Brush.verticalGradient(
-                        0.0f to Color(0x2EFFFFFF),
+                        0.0f to Color(0x24FFFFFF),
                         0.26f to Color.Transparent,
                     ),
                 )
             }
-            .border(width = 0.9.dp, brush = glassRim, shape = CircleShape)
+            .border(width = 0.85.dp, brush = glassRim, shape = CircleShape)
             .pointerInput(maxTravelPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -1791,14 +1786,8 @@ private fun VirtualPanJoystick(
                 .offset { IntOffset(knobX.value.roundToInt(), knobY.value.roundToInt()) }
                 .scale(knobScale)
                 .size(knobSizeDp.dp)
-                .shadow(
-                    elevation = 6.dp,
-                    shape = CircleShape,
-                    ambientColor = Color(0x52000000),
-                    spotColor = Color(0x52000000),
-                )
                 .clip(CircleShape)
-                .background(if (active) Color(0x82FFFFFF) else Color(0x59FFFFFF))
+                .background(if (active) Color(0x78FFFFFF) else Color(0x52FFFFFF))
                 .border(width = 0.85.dp, brush = knobRim, shape = CircleShape),
         )
     }
@@ -1806,8 +1795,8 @@ private fun VirtualPanJoystick(
 
 /**
  * Apple Liquid Glass circular scroll wheel (bottom-right) ported 1:1 from `android-v2.html`
- * (`.wheel.glass.dk` + `.wheel::before` + `.wheel .a`).
- * Unified smooth frosted glass ring + recessed center well + crisp thin SF-style directional chevrons.
+ * (`.wheel.glass.dk` + `.wheel::before` + `.wheel .a`), tuned to airy light-gray idle
+ * translucency matching the unactivated fullscreen capsule.
  */
 @Composable
 private fun VirtualScrollWheel(
@@ -1823,7 +1812,7 @@ private fun VirtualScrollWheel(
     var activeDir by remember { mutableStateOf<ScrollWheelDir?>(null) }
 
     val wheelAlpha by animateFloatAsState(
-        targetValue = if (activeDir != null) 0.95f else 0.58f,
+        targetValue = if (activeDir != null) 0.90f else 0.36f,
         animationSpec = tween(160),
         label = "scrollWheelAlpha",
     )
@@ -1847,29 +1836,24 @@ private fun VirtualScrollWheel(
         }
     }
 
+    // Airy light-gray translucent glass matching idle floating capsule lightness
     val glassFill = Brush.verticalGradient(
-        listOf(Color(0xB82E303A), Color(0xAD16171E)),
+        listOf(Color(0x5C4C505E), Color(0x4A2B2E38)),
     )
     val glassRim = Brush.linearGradient(
-        0.0f to Color(0x6BFFFFFF),
-        0.32f to Color(0x1AFFFFFF),
-        0.60f to Color(0x08FFFFFF),
-        1.0f to Color(0x2EFFFFFF),
+        0.0f to Color(0x5CFFFFFF),
+        0.35f to Color(0x1EFFFFFF),
+        0.65f to Color(0x0DFFFFFF),
+        1.0f to Color(0x2BFFFFFF),
     )
 
     Box(
         modifier = modifier
             .size(outerSizeDp.dp)
             .alpha(wheelAlpha)
-            .shadow(
-                elevation = 14.dp,
-                shape = CircleShape,
-                ambientColor = Color(0x94000000),
-                spotColor = Color(0x94000000),
-            )
             .clip(CircleShape)
             .background(glassFill)
-            .border(width = 0.9.dp, brush = glassRim, shape = CircleShape)
+            .border(width = 0.85.dp, brush = glassRim, shape = CircleShape)
             .semantics { contentDescription = "Scroll wheel" }
             .pointerInput(Unit) {
                 awaitEachGesture {
@@ -1938,14 +1922,14 @@ private fun VirtualScrollWheel(
             // Top specular sheen matching `.glass::before`
             drawCircle(
                 brush = Brush.verticalGradient(
-                    0.0f to Color(0x2EFFFFFF),
+                    0.0f to Color(0x22FFFFFF),
                     0.26f to Color.Transparent,
                 ),
             )
 
-            // Recessed center circle (`.wheel::before`: rgba(0,0,0,.35) + 1px rgba(255,255,255,.16))
+            // Recessed center circle: soft airy mist so it stays light over white pages
             drawCircle(
-                color = Color(0x59000000),
+                color = Color(0x24000000),
                 radius = innerR,
                 center = Offset(cx, cy),
             )
@@ -1953,7 +1937,7 @@ private fun VirtualScrollWheel(
                 color = Color(0x29FFFFFF),
                 radius = innerR,
                 center = Offset(cx, cy),
-                style = Stroke(width = 1.dp.toPx()),
+                style = Stroke(width = 0.9.dp.toPx()),
             )
 
             // 4 sleek SF-style chevrons (`.wheel .a`) with soft frosted press pill

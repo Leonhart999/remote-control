@@ -1022,11 +1022,22 @@ private fun HubLiveDesktop(
     }
     val isTray = showPc && stage.tray && !noDisplay
 
-    val animPicX by animateDpAsState(stage.x.dp, tween(300, easing = FastOutSlowInEasing), label = "picX")
-    val animPicY by animateDpAsState(stage.y.dp, tween(300, easing = FastOutSlowInEasing), label = "picY")
-    val animPicW by animateDpAsState(stage.w.dp, tween(300, easing = FastOutSlowInEasing), label = "picW")
-    val animPicH by animateDpAsState(stage.h.dp, tween(300, easing = FastOutSlowInEasing), label = "picH")
-    val animPicR by animateDpAsState(stage.radius.dp, tween(260, easing = FastOutSlowInEasing), label = "picR")
+    // NEVER animate SurfaceView offset/size frame-by-frame: Android's SurfaceView lives on a
+    // separate SurfaceFlinger layer whose async resize/move causes severe horizontal wobble.
+    // Snap the SurfaceView bounds once when the new stream aspect locks in, paired with a
+    // clean pure-Compose 170ms fade-reveal veil for a rock-steady transition.
+    val stageModeKey = remember(isTray, (picSrcW / picSrcH.coerceAtLeast(1f) * 20f).roundToInt()) {
+        Pair(isTray, (picSrcW / picSrcH.coerceAtLeast(1f) * 20f).roundToInt())
+    }
+    val switchVeilAlpha = remember { Animatable(0f) }
+    var lastStageKey by remember { mutableStateOf<Pair<Boolean, Int>?>(null) }
+    LaunchedEffect(stageModeKey) {
+        if (lastStageKey != null && lastStageKey != stageModeKey && showPc) {
+            switchVeilAlpha.snapTo(0.85f)
+            switchVeilAlpha.animateTo(0f, tween(170, easing = FastOutSlowInEasing))
+        }
+        lastStageKey = stageModeKey
+    }
 
     // Event-driven chroma-gated ambient color sampled on GPU thread ONLY while in tray mode
     var sampledRgb by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
@@ -1070,11 +1081,17 @@ private fun HubLiveDesktop(
 
     Box(
         modifier = modifier
-            .shadow(
-                elevation = if (c.isDark) 16.dp else 14.dp,
-                shape = outerShape,
-                ambientColor = stageShadow,
-                spotColor = stageShadow,
+            .then(
+                if (!isTray) {
+                    Modifier.shadow(
+                        elevation = if (c.isDark) 16.dp else 14.dp,
+                        shape = outerShape,
+                        ambientColor = stageShadow,
+                        spotColor = stageShadow,
+                    )
+                } else {
+                    Modifier
+                },
             )
             .liquidPress(
                 enabled = isLive && !noDisplay,
@@ -1131,7 +1148,8 @@ private fun HubLiveDesktop(
 
             // Floating inner picture container (`.tv-pic`): full-bleed when matched, inset with
             // optical concentric corners & elevation shadow when mismatched (tray mode).
-            val picShape = RoundedCornerShape(animPicR)
+            val picRadius = stage.radius.dp
+            val picShape = RoundedCornerShape(picRadius)
             val picOutsideColor = if (isTray) {
                 if (c.isDark) Color(0xFF141620) else Color(0xFFE4EAF4)
             } else {
@@ -1139,8 +1157,8 @@ private fun HubLiveDesktop(
             }
             Box(
                 modifier = Modifier
-                    .offset(x = animPicX, y = animPicY)
-                    .size(width = animPicW, height = animPicH)
+                    .offset(x = stage.x.dp, y = stage.y.dp)
+                    .size(width = stage.w.dp, height = stage.h.dp)
                     .then(
                         if (isTray) {
                             Modifier.shadow(
@@ -1160,7 +1178,7 @@ private fun HubLiveDesktop(
                     streamHeight = state.streamMeta.height,
                     onSurfaceReady = onSurfaceReady,
                     onSurfaceDestroyed = onSurfaceDestroyed,
-                    cornerRadius = animPicR,
+                    cornerRadius = picRadius,
                     outsideColor = picOutsideColor,
                     ambient = false,
                     sampleColor = isTray && isLive && state.hasFirstFrame,
@@ -1176,6 +1194,13 @@ private fun HubLiveDesktop(
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
+                if (switchVeilAlpha.value > 0.01f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(picOutsideColor.copy(alpha = switchVeilAlpha.value)),
+                    )
+                }
                 if (isTray) {
                     Box(
                         modifier = Modifier
@@ -1828,12 +1853,13 @@ private fun MacOsFloatingDock(
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
-    val tileSize = if (compact) 38.dp else 46.dp
-    val iconRadius = if (compact) 11.dp else 13.dp
-    val dockRadius = if (compact) 21.dp else 26.dp
-    val gap = if (compact) 6.dp else 8.dp
+    val baseTile = if (compact) 42f else 48f
+    val minTile = if (compact) 34f else 38f
+    val baseGap = if (compact) 6f else 8f
+    val minGap = 4f
+    val dockRadius = if (compact) 22.dp else 26.dp
     val padH = if (compact) 8.dp else 10.dp
-    val padTop = if (compact) 7.dp else 8.dp
+    val padTop = if (compact) 6.dp else 7.dp
     val padBottom = if (compact) 5.dp else 6.dp
     val headroomTop = DOCK_HEADROOM + padTop
 
@@ -1841,138 +1867,171 @@ private fun MacOsFloatingDock(
     var waveIndex by remember { mutableIntStateOf(-1) }
     var waveToken by remember { mutableIntStateOf(0) }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier,
         contentAlignment = Alignment.BottomCenter,
     ) {
-        // Bottom Liquid Glass tray (leaves DOCK_HEADROOM unclipped above for bouncing icons)
-        FloatingGlass(
-            cornerRadius = dockRadius,
-            darkOverlay = false,
-            elevation = 14.dp,
-            backdrop = backdrop,
-            modifier = Modifier
-                .matchParentSize()
-                .padding(top = DOCK_HEADROOM),
-        ) {}
+        val availW = maxWidth.value
+        val totalIcons = 1 + appGroups.size
+        // True macOS Dock auto-fit: smoothly scales icon size & gap so 8–10 icons all fit
+        // completely intact without ever slicing the rightmost app icon (e.g. OneNote) in half.
+        val (tileSizeDp, gapDp, needsScroll) = remember(availW, totalIcons, compact) {
+            val fixedPad = padH.value * 2f + 1f // left/right Dock padding + 1dp divider
+            val fullGap = baseGap
+            val fullNeed = fixedPad + totalIcons * baseTile + (totalIcons - 1) * fullGap + fullGap + 4f
+            if (availW <= 0f || fullNeed <= availW) {
+                Triple(baseTile.dp, baseGap.dp, false)
+            } else {
+                val tightGap = minGap
+                val overhead = fixedPad + (totalIcons - 1) * tightGap + tightGap + 4f
+                val fitTile = ((availW - overhead) / totalIcons.coerceAtLeast(1))
+                if (fitTile >= minTile) {
+                    val t = fitTile.coerceIn(minTile, baseTile)
+                    val g = ((t - minTile) / (baseTile - minTile).coerceAtLeast(1f) * (baseGap - minGap) + minGap)
+                        .coerceIn(minGap, baseGap)
+                    Triple(t.dp, g.dp, false)
+                } else {
+                    Triple(minTile.dp, minGap.dp, true)
+                }
+            }
+        }
+        // Launchpad "All" squircle occupies 85% of the icon slot, matching Apple HIG squircles (WeChat, etc.)
+        val launchpadSize = tileSizeDp * 0.85f
+        val launchpadRadius = (launchpadSize.value * 0.245f).dp
+        val iconGlyphSize = (launchpadSize.value * 0.50f).dp
 
-        Row(
-            modifier = Modifier.padding(
-                start = padH,
-                end = padH,
-                bottom = padBottom,
-            ),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            DockItemTile(
-                size = tileSize,
-                radius = iconRadius,
-                headroomTop = headroomTop,
-                label = s.hubAllApps,
-                dockAsset = null,
-                realIcon = null,
-                fallbackStyle = null,
-                isAllButton = true,
-                iconGlyphSize = if (compact) 19.dp else 22.dp,
-                selected = selectedAppKey == null,
-                itemIndex = 0,
-                waveIndex = waveIndex,
-                waveToken = waveToken,
-                onClick = {
-                    waveIndex = 0
-                    waveToken += 1
-                    onSelectAll()
-                },
-            )
+        Box(contentAlignment = Alignment.BottomCenter) {
+            // Bottom Liquid Glass tray (leaves DOCK_HEADROOM unclipped above for bouncing icons)
+            FloatingGlass(
+                cornerRadius = dockRadius,
+                darkOverlay = false,
+                elevation = 14.dp,
+                backdrop = backdrop,
+                modifier = Modifier
+                    .matchParentSize()
+                    .padding(top = DOCK_HEADROOM),
+            ) {}
 
-            if (appGroups.isNotEmpty()) {
-                // Vertical separator aligned cleanly with the bottom Dock glass tray
-                Box(
-                    modifier = Modifier
-                        .padding(
-                            start = gap,
-                            end = (gap - 3.dp).coerceAtLeast(1.dp),
-                            bottom = if (compact) 11.dp else 12.dp,
-                        )
-                        .width(1.dp)
-                        .height(if (compact) 26.dp else 32.dp)
-                        .background(c.label.copy(alpha = 0.16f)),
+            Row(
+                modifier = Modifier.padding(
+                    start = padH,
+                    end = padH,
+                    bottom = padBottom,
+                ),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                DockItemTile(
+                    slotSize = tileSizeDp,
+                    launchpadSize = launchpadSize,
+                    launchpadRadius = launchpadRadius,
+                    headroomTop = headroomTop,
+                    label = s.hubAllApps,
+                    dockAsset = null,
+                    realIcon = null,
+                    fallbackStyle = null,
+                    isAllButton = true,
+                    iconGlyphSize = iconGlyphSize,
+                    selected = selectedAppKey == null,
+                    itemIndex = 0,
+                    waveIndex = waveIndex,
+                    waveToken = waveToken,
+                    onClick = {
+                        waveIndex = 0
+                        waveToken += 1
+                        onSelectAll()
+                    },
                 )
 
-                val dockScroll = rememberScrollState()
-                val fadeRight = dockScroll.canScrollForward
-                val fadeLeft = dockScroll.canScrollBackward
-                val needsFade = fadeLeft || fadeRight
-                Row(
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .then(
-                            if (needsFade) {
-                                Modifier
-                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                                    .drawWithContent {
-                                        drawContent()
-                                        val edgePx = 16.dp.toPx().coerceAtMost(size.width * 0.18f)
-                                        if (fadeRight && edgePx > 1f) {
-                                            drawRect(
-                                                brush = Brush.horizontalGradient(
-                                                    0.0f to Color.Black,
-                                                    1.0f to Color.Transparent,
-                                                    startX = size.width - edgePx,
-                                                    endX = size.width,
-                                                ),
-                                                topLeft = Offset(size.width - edgePx, 0f),
-                                                size = Size(edgePx, size.height),
-                                                blendMode = BlendMode.DstIn,
-                                            )
+                if (appGroups.isNotEmpty()) {
+                    // Vertical separator aligned cleanly with the bottom Dock glass tray
+                    Box(
+                        modifier = Modifier
+                            .padding(
+                                start = gapDp,
+                                end = (gapDp - 2.dp).coerceAtLeast(1.dp),
+                                bottom = if (compact) 11.dp else 12.dp,
+                            )
+                            .width(1.dp)
+                            .height(launchpadSize * 0.72f)
+                            .background(c.label.copy(alpha = 0.16f)),
+                    )
+
+                    val dockScroll = rememberScrollState()
+                    val fadeRight = needsScroll && dockScroll.canScrollForward
+                    val fadeLeft = needsScroll && dockScroll.canScrollBackward
+                    val needsFade = fadeLeft || fadeRight
+                    Row(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .then(
+                                if (needsFade) {
+                                    Modifier
+                                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                        .drawWithContent {
+                                            drawContent()
+                                            val edgePx = 22.dp.toPx().coerceAtMost(size.width * 0.18f)
+                                            if (fadeRight && edgePx > 1f) {
+                                                drawRect(
+                                                    brush = Brush.horizontalGradient(
+                                                        0.0f to Color.Black,
+                                                        1.0f to Color.Transparent,
+                                                        startX = size.width - edgePx,
+                                                        endX = size.width,
+                                                    ),
+                                                    topLeft = Offset(size.width - edgePx, 0f),
+                                                    size = Size(edgePx, size.height),
+                                                    blendMode = BlendMode.DstIn,
+                                                )
+                                            }
+                                            if (fadeLeft && edgePx > 1f) {
+                                                drawRect(
+                                                    brush = Brush.horizontalGradient(
+                                                        0.0f to Color.Transparent,
+                                                        1.0f to Color.Black,
+                                                        startX = 0f,
+                                                        endX = edgePx,
+                                                    ),
+                                                    topLeft = Offset.Zero,
+                                                    size = Size(edgePx, size.height),
+                                                    blendMode = BlendMode.DstIn,
+                                                )
+                                            }
                                         }
-                                        if (fadeLeft && edgePx > 1f) {
-                                            drawRect(
-                                                brush = Brush.horizontalGradient(
-                                                    0.0f to Color.Transparent,
-                                                    1.0f to Color.Black,
-                                                    startX = 0f,
-                                                    endX = edgePx,
-                                                ),
-                                                topLeft = Offset.Zero,
-                                                size = Size(edgePx, size.height),
-                                                blendMode = BlendMode.DstIn,
-                                            )
-                                        }
-                                    }
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .horizontalScroll(dockScroll)
-                        .padding(start = 3.dp, end = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(gap),
-                    verticalAlignment = Alignment.Bottom,
-                ) {
-                    appGroups.forEachIndexed { idx, g ->
-                        key(g.appKey) {
-                            val style = remember(g.appKey) { appVisualFor(g.appKey) }
-                            val itemIdx = idx + 1
-                            DockItemTile(
-                                size = tileSize,
-                                radius = iconRadius,
-                                headroomTop = headroomTop,
-                                label = g.appName,
-                                dockAsset = dockIcons[g.appKey],
-                                realIcon = appIcons[g.appKey],
-                                fallbackStyle = style,
-                                isAllButton = false,
-                                iconGlyphSize = if (compact) 18.dp else 20.dp,
-                                selected = selectedAppKey == g.appKey,
-                                itemIndex = itemIdx,
-                                waveIndex = waveIndex,
-                                waveToken = waveToken,
-                                onClick = {
-                                    waveIndex = itemIdx
-                                    waveToken += 1
-                                    onTapApp(g.appKey)
+                                } else {
+                                    Modifier
                                 },
                             )
+                            .then(if (needsScroll) Modifier.horizontalScroll(dockScroll) else Modifier)
+                            .padding(start = 2.dp, end = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(gapDp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        appGroups.forEachIndexed { idx, g ->
+                            key(g.appKey) {
+                                val style = remember(g.appKey) { appVisualFor(g.appKey) }
+                                val itemIdx = idx + 1
+                                DockItemTile(
+                                    slotSize = tileSizeDp,
+                                    launchpadSize = launchpadSize,
+                                    launchpadRadius = launchpadRadius,
+                                    headroomTop = headroomTop,
+                                    label = g.appName,
+                                    dockAsset = dockIcons[g.appKey],
+                                    realIcon = appIcons[g.appKey],
+                                    fallbackStyle = style,
+                                    isAllButton = false,
+                                    iconGlyphSize = iconGlyphSize,
+                                    selected = selectedAppKey == g.appKey,
+                                    itemIndex = itemIdx,
+                                    waveIndex = waveIndex,
+                                    waveToken = waveToken,
+                                    onClick = {
+                                        waveIndex = itemIdx
+                                        waveToken += 1
+                                        onTapApp(g.appKey)
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -2005,8 +2064,9 @@ private fun LaunchpadGridIcon(
 
 @Composable
 private fun DockItemTile(
-    size: Dp,
-    radius: Dp,
+    slotSize: Dp,
+    launchpadSize: Dp,
+    launchpadRadius: Dp,
     headroomTop: Dp,
     label: String,
     dockAsset: DockIconAsset?,
@@ -2122,51 +2182,16 @@ private fun DockItemTile(
         label = "dockDotA",
     )
 
-    val shape = RoundedCornerShape(radius)
+    val launchpadShape = RoundedCornerShape(launchpadRadius)
     val shadowColor = if (c.isDark) Color(0x7A000000) else Color(0x3819243E)
-    val isFullBleed = !isAllButton && dockAsset != null && dockAsset.isFullBleed
-
-    val tileBackground: Brush? = when {
-        isAllButton -> if (c.isDark) {
-            Brush.verticalGradient(listOf(Color(0xFF424652), Color(0xFF20222B)))
-        } else {
-            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFE4EAF4)))
-        }
-        isFullBleed -> null
-        dockAsset != null -> if (c.isDark) {
-            if (dockAsset.isDarkGlyph) {
-                Brush.verticalGradient(listOf(Color(0xFF3F4354), Color(0xFF2C2F3D)))
-            } else {
-                Brush.verticalGradient(listOf(Color(0xFF2B2E39), Color(0xFF1C1E27)))
-            }
-        } else {
-            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFF1F4FA)))
-        }
-        realIcon != null -> if (c.isDark) {
-            Brush.verticalGradient(listOf(Color(0xFF2B2E39), Color(0xFF1C1E27)))
-        } else {
-            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFF1F4FA)))
-        }
-        fallbackStyle != null -> Brush.verticalGradient(
-            listOf(fallbackStyle.topColor, fallbackStyle.bottomColor),
-        )
-        else -> Brush.verticalGradient(listOf(Color(0xFF434752), Color(0xFF2A2D35)))
-    }
-
-    val tileRimColor = when {
-        isAllButton -> if (c.isDark) Color(0x30FFFFFF) else Color(0x1C0F172A)
-        isFullBleed -> if (c.isDark) Color(0x28FFFFFF) else Color(0x180F172A)
-        dockAsset != null || realIcon != null -> if (c.isDark) Color(0x28FFFFFF) else Color(0x160F172A)
-        else -> if (c.isDark) Color(0x2EFFFFFF) else Color(0x1F0F172A)
-    }
-    val tileRimWidth = if (isFullBleed) 0.5.dp else 0.55.dp
+    val hasRealAppIcon = !isAllButton && (dockAsset != null || realIcon != null)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
         modifier = Modifier
             // Headroom padding sits OUTSIDE clickable so transparent air above the Dock
-            // stays pass-through while expanding the horizontalScroll viewport upwards.
+            // stays pass-through while expanding any scroll viewport upwards.
             .padding(top = headroomTop)
             .semantics { contentDescription = label }
             .clickable(
@@ -2179,81 +2204,89 @@ private fun DockItemTile(
     ) {
         Box(
             modifier = Modifier
-                .size(size)
+                .size(slotSize)
                 .graphicsLayer {
                     transformOrigin = TransformOrigin(0.5f, 0.90f)
                     scaleX = pressSX * bounceSX.value
                     scaleY = pressSY * bounceSY.value
                     translationY = (pressYDp + jumpYDp.value).dp.toPx()
-                }
-                .shadow(
-                    elevation = if (c.isDark) 5.dp else 4.dp,
-                    shape = shape,
-                    ambientColor = shadowColor,
-                    spotColor = shadowColor,
-                )
-                .clip(shape)
-                .then(if (tileBackground != null) Modifier.background(tileBackground) else Modifier)
-                .then(
-                    if (isAllButton) {
-                        Modifier.drawWithContent {
-                            drawContent()
-                            val r = radius.toPx().coerceAtMost(this.size.minDimension / 2f)
-                            drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    0.0f to Color.White.copy(alpha = if (c.isDark) 0.16f else 0.72f),
-                                    0.38f to Color.Transparent,
-                                ),
-                                cornerRadius = CornerRadius(r, r),
-                            )
-                        }
-                    } else {
-                        Modifier
-                    },
-                )
-                .border(width = tileRimWidth, color = tileRimColor, shape = shape),
+                },
             contentAlignment = Alignment.Center,
         ) {
             when {
-                isAllButton -> {
-                    LaunchpadGridIcon(
-                        isDark = c.isDark,
-                        size = iconGlyphSize,
-                    )
-                }
-                dockAsset != null && dockAsset.isFullBleed -> {
+                // Real Windows app icons float PURE and UNBOXED directly on the frosted glass Dock
+                // (just like macOS Dock: Folder, VS Code, Chrome, OneNote, WeChat keep their authentic shape!)
+                hasRealAppIcon -> {
                     Image(
-                        bitmap = dockAsset.bitmap,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                dockAsset != null -> {
-                    Image(
-                        bitmap = dockAsset.bitmap,
+                        bitmap = dockAsset?.bitmap ?: realIcon!!,
                         contentDescription = null,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                realIcon != null -> {
-                    Image(
-                        bitmap = realIcon,
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
+                // System Launchpad ("All Apps") & vector fallback icons use an Apple squircle matched
+                // to the exact 85% HIG footprint of WeChat / Antigravity squircle icons.
+                else -> {
+                    val squircleBg = when {
+                        isAllButton && c.isDark ->
+                            Brush.verticalGradient(listOf(Color(0xFF424652), Color(0xFF20222B)))
+                        isAllButton ->
+                            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFE4EAF4)))
+                        fallbackStyle != null ->
+                            Brush.verticalGradient(listOf(fallbackStyle.topColor, fallbackStyle.bottomColor))
+                        else ->
+                            Brush.verticalGradient(listOf(Color(0xFF434752), Color(0xFF2A2D35)))
+                    }
+                    val squircleRim = when {
+                        isAllButton && c.isDark -> Color(0x30FFFFFF)
+                        isAllButton -> Color(0x1C0F172A)
+                        else -> if (c.isDark) Color(0x2EFFFFFF) else Color(0x1F0F172A)
+                    }
+                    Box(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(5.dp),
-                    )
-                }
-                fallbackStyle != null -> {
-                    Icon(
-                        imageVector = fallbackStyle.icon,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(iconGlyphSize),
-                    )
+                            .size(launchpadSize)
+                            .shadow(
+                                elevation = if (c.isDark) 5.dp else 4.dp,
+                                shape = launchpadShape,
+                                ambientColor = shadowColor,
+                                spotColor = shadowColor,
+                            )
+                            .clip(launchpadShape)
+                            .background(squircleBg)
+                            .then(
+                                if (isAllButton) {
+                                    Modifier.drawWithContent {
+                                        drawContent()
+                                        val r = launchpadRadius.toPx().coerceAtMost(this.size.minDimension / 2f)
+                                        drawRoundRect(
+                                            brush = Brush.verticalGradient(
+                                                0.0f to Color.White.copy(alpha = if (c.isDark) 0.16f else 0.72f),
+                                                0.38f to Color.Transparent,
+                                            ),
+                                            cornerRadius = CornerRadius(r, r),
+                                        )
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .border(width = 0.55.dp, color = squircleRim, shape = launchpadShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isAllButton) {
+                            LaunchpadGridIcon(
+                                isDark = c.isDark,
+                                size = iconGlyphSize,
+                            )
+                        } else if (fallbackStyle != null) {
+                            Icon(
+                                imageVector = fallbackStyle.icon,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(iconGlyphSize),
+                            )
+                        }
+                    }
                 }
             }
         }
