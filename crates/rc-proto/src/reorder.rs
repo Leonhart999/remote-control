@@ -39,7 +39,6 @@ pub struct Reorder {
     pub key_requests: u64,
     pub lost: u64,
     pub rtt: Duration,
-    pub resend: bool,
     behind: BTreeMap<u32, Instant>,
     asked: HashSet<u32>,
     key_candidates: HashSet<u32>,
@@ -98,10 +97,6 @@ impl Reorder {
     }
 
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
-        if !self.resend {
-            self.behind.clear();
-            return Vec::new();
-        }
         if self.need_key {
             self.behind.clear();
             let mut out = Vec::new();

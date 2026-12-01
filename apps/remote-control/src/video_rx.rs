@@ -6,10 +6,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -24,9 +21,6 @@ use crate::{
     proto::{FrameHeader, Msg},
     video_tx::REPORT_EVERY,
 };
-
-/// The host sends shards again when asked (from its `Info`; an older one does not).
-pub static HOST_RESENDS: AtomicBool = AtomicBool::new(false);
 
 /// How long the FEC assembler keeps a frame open after its latest shard.
 const FRAME_LINGER: Duration = Duration::from_millis(150);
@@ -87,8 +81,6 @@ pub struct Reorder {
     pub lost: u64,
     /// The path's round trip (see `KEY_REQUEST_GAP`).
     pub rtt: Duration,
-    /// Missing shards are asked for again (see `HOST_RESENDS`).
-    pub resend: bool,
     /// Frames still missing shards when a later frame's shard came, and when.
     behind: BTreeMap<u32, Instant>,
     /// Frames asked for again.
@@ -167,10 +159,6 @@ impl Reorder {
 
     /// Frames to ask the host for again now.
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
-        if !self.resend {
-            self.behind.clear();
-            return Vec::new();
-        }
         if self.need_key {
             self.behind.clear();
             let mut out = Vec::new();
@@ -528,7 +516,6 @@ pub async fn run(
             }
             _ = check.tick(), if busy => {
                 let now = Instant::now();
-                ro.resend = HOST_RESENDS.load(Ordering::Relaxed);
                 for f in ro.resends(now) {
                     if let Some(shards) = asm.wanted(f) {
                         let _ = conn.send_datagram(Resend { frame: f, shards }.encode().into());
@@ -708,7 +695,7 @@ mod tests {
     }
 
     fn resending(rtt_ms: u64) -> Reorder {
-        Reorder { resend: true, rtt: Duration::from_millis(rtt_ms), ..Default::default() }
+        Reorder { rtt: Duration::from_millis(rtt_ms), ..Default::default() }
     }
 
     #[test]

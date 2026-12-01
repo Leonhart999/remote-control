@@ -1117,12 +1117,7 @@ fn mbps_text(kbps: u32) -> String {
 fn menu_footer() -> String {
     match quality::streaming() {
         None => tr("等对方发来画面…", "Waiting for remote display…").into(),
-        Some((_, None)) => tr(
-            "对方的软件较旧，更新后这些设置才生效",
-            "Remote version is older; update it to apply these settings",
-        )
-        .into(),
-        Some(((w, h), Some(s))) => {
+        Some(((w, h), s)) => {
             if is_en() {
                 format!(
                     "Now {w}×{h} · {} fps · max {} Mbps{}",
@@ -1165,7 +1160,7 @@ fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
         ),
     ];
     // Only when both computers can (YUV 4:4:4: HEVC on the graphics cards of both).
-    if matches!(quality::streaming(), Some((_, Some(s))) if s.can444) {
+    if matches!(quality::streaming(), Some((_, s)) if s.can444) {
         rows.push((
             tr("文字", "Text"),
             vec![

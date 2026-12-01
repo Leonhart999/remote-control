@@ -1467,9 +1467,9 @@ impl Engine {
         }
     }
 
-    pub fn focus_window(&self, hwnd: u64, vw: u16, vh: u16) {
+    pub fn focus_window(&self, hwnd: u64) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::FocusWindow { hwnd, vw, vh });
+            s.send(Msg::FocusWindow { hwnd });
         }
     }
 
@@ -2617,7 +2617,6 @@ fn on_hi(
         return Msg::MeetWelcome {
             name: inner.device_name.lock().unwrap().clone(),
             home: home_reply,
-            grant: Some(String::new()),
             event: EVENT_NONE,
             platform: PLATFORM_ANDROID,
         };
@@ -2681,7 +2680,6 @@ fn on_hi(
     Msg::MeetWelcome {
         name: inner.device_name.lock().unwrap().clone(),
         home: home_reply,
-        grant: Some(String::new()),
         event: mine,
         platform: PLATFORM_ANDROID,
     }
@@ -2815,7 +2813,6 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             home: home_str,
             token,
             event,
-            grant: Some(String::new()),
             platform: PLATFORM_ANDROID,
         };
 

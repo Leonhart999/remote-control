@@ -106,12 +106,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     @Volatile
     private var initialized = false
 
-    @Volatile
-    private var viewportWidthPx: Int = 1080
-
-    @Volatile
-    private var viewportHeightPx: Int = 2400
-
     private var appContext: Context? = null
     private var appUpdater: AppUpdater? = null
 
@@ -416,13 +410,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(touchMode = mode) }
     }
 
-    fun updateViewport(widthPx: Int, heightPx: Int, imeVisible: Boolean = false) {
-        if (widthPx <= 0 || heightPx <= 0 || imeVisible) return
-        if (widthPx == viewportWidthPx && heightPx == viewportHeightPx) return
-        viewportWidthPx = widthPx
-        viewportHeightPx = heightPx
-    }
-
     fun connectToDevice(
         device: DeviceItem,
         screenWidthPx: Int,
@@ -431,8 +418,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     ) {
         decoder.resetSession()
         audioPlayer.stopAndRelease()
-        viewportWidthPx = screenWidthPx.coerceAtLeast(1)
-        viewportHeightPx = screenHeightPx.coerceAtLeast(1)
         val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
         // Mobile users routinely zoom in to inspect desktop text: start at native resolution
         // up to 4K (avoiding blurry non-integer downscaling like 2560x1440 -> 2260x1272) while
@@ -507,7 +492,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (st.layer == AppLayer.Hub) {
             ioExecutor.execute {
                 if (st.activeWindow != null) {
-                    RcNative.nativeFocusWindow(0L, 0, 0)
+                    RcNative.nativeFocusWindow(0L)
                 }
                 RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_OFF)
             }
@@ -528,7 +513,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             ioExecutor.execute {
                 RcNative.nativeReleaseAll()
                 if (needRestore) {
-                    RcNative.nativeFocusWindow(0L, 0, 0)
+                    RcNative.nativeFocusWindow(0L)
                 }
                 RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_FULL)
             }
@@ -671,8 +656,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun focusWindow(window: RunningWindowItem) {
-        val vw = viewportWidthPx
-        val vh = viewportHeightPx
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
         val targetMon = stNow.monitors.getOrNull(window.monitor)
@@ -685,7 +668,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 decoder.clearExpectedOrientation()
             }
         }
-        ioExecutor.execute { RcNative.nativeFocusWindow(window.hwnd, vw, vh) }
+        ioExecutor.execute { RcNative.nativeFocusWindow(window.hwnd) }
         _ui.update { st ->
             val nextMonitor = if (window.monitor in st.monitors.indices) {
                 window.monitor

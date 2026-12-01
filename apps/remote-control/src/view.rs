@@ -491,17 +491,14 @@ fn spawn_ctrl_read(
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
             match m {
-                Msg::Info { width, height, encoder, streaming } => {
-                    if let Some(s) = streaming {
-                        log!(
-                            "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
-                            s.fps,
-                            s.max_kbps as f64 / 1000.0,
-                            if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
-                        );
-                    }
-                    crate::video_rx::HOST_RESENDS.store(streaming.is_some_and(|s| s.resends), Ordering::Relaxed);
-                    crate::quality::set_streaming((width as u32, height as u32), streaming);
+                Msg::Info { width, height, encoder, streaming: s } => {
+                    log!(
+                        "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
+                        s.fps,
+                        s.max_kbps as f64 / 1000.0,
+                        if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
+                    );
+                    crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
@@ -724,7 +721,7 @@ fn run_connected(
     let controller_id = crate::ident::identify(route.link.secret.public(), &proof)
         .map(|e| e.to_string())
         .unwrap_or_else(|_| route.link.secret.public().to_string());
-    let (_, init_quality) = crate::quality::start(&id, a.fps, a.mbps);
+    crate::quality::start(&id, a.fps, a.mbps);
     crate::quality::line_used(route.relay_only, !a.relay_only);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
     if !route.link.own().is_empty() {
@@ -761,15 +758,11 @@ fn run_connected(
         let streams = match rt.block_on(conn.open_bi()) {
             Ok((mut send, recv)) => {
                 let choice = crate::quality::choice();
-                // Hosts before the 画面 menu read only the first two: 自动 was their 20 Mbps.
-                let old_kbps = if choice.mbps == 0 { 20_000 } else { choice.mbps as u32 * 1000 };
                 let hello = Msg::Hello {
-                    max_kbps: old_kbps,
-                    fps: init_quality.fps,
                     caps,
                     proof: proof.clone(),
-                    quality: Some(choice.quality(init_screen)),
-                    vdisplay: Some(crate::quality::build_vdisp_hello(&id, &controller_id, a.view_only)),
+                    quality: choice.quality(init_screen),
+                    vdisplay: crate::quality::build_vdisp_hello(&id, &controller_id, a.view_only),
                 };
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
@@ -1105,19 +1098,16 @@ fn run_connected(
                     };
 
                     let choice = crate::quality::choice();
-                    let old_kbps = if choice.mbps == 0 { 20_000 } else { choice.mbps as u32 * 1000 };
                     let screen = match crate::quality::screen() {
                         s if s.size == (0, 0) => init_screen,
                         s => s,
                     };
                     let quality = choice.quality(screen);
                     let hello = Msg::Hello {
-                        max_kbps: old_kbps,
-                        fps: quality.fps,
                         caps,
                         proof: proof.clone(),
-                        quality: Some(quality),
-                        vdisplay: Some(crate::quality::build_vdisp_hello(&dev_id, &ctrl_id, view_only)),
+                        quality,
+                        vdisplay: crate::quality::build_vdisp_hello(&dev_id, &ctrl_id, view_only),
                     };
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;

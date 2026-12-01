@@ -65,7 +65,7 @@ object RcNative {
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
-    external fun nativeFocusWindow(hwnd: Long, viewWidth: Int, viewHeight: Int)
+    external fun nativeFocusWindow(hwnd: Long)
     external fun nativeCreateVirtualDisplay(
         idHex: String,
         followController: Boolean,

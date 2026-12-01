@@ -179,12 +179,6 @@ class MainActivity : ComponentActivity() {
 
             RcTheme(darkTheme = isDark) {
                 val c = RcThemeColors.current
-                LaunchedEffect(config.orientation, config.screenWidthDp, config.screenHeightDp) {
-                    val (w, h) = currentScreenPixels()
-                    if (w > 0 && h > 0) {
-                        vm.updateViewport(w, h, imeVisible = false)
-                    }
-                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

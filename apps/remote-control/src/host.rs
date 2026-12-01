@@ -166,19 +166,9 @@ pub fn untrack(conn: &Connection) {
 
 /// The viewer's first message, read by the core before admitting it.
 pub struct Hello {
-    pub max_kbps: u32,
-    pub fps: u8,
     pub caps: u8,
-    /// None from viewers before the 画面 menu: then `max_kbps` and `fps` hold.
-    pub quality: Option<Quality>,
-    pub vdisplay: Option<VdisplayHello>,
-}
-
-impl Hello {
-    /// What the viewer wants the picture to be.
-    fn quality(&self) -> Quality {
-        self.quality.unwrap_or(Quality { fit_w: 0, fit_h: 0, short: 0, fps: self.fps, kbps: self.max_kbps, yuv444: false, auto_fps: false })
-    }
+    pub quality: Quality,
+    pub vdisplay: VdisplayHello,
 }
 
 fn driver_status_msg(state: DriverState) -> Msg {
@@ -261,14 +251,10 @@ async fn stream(
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
     let sh = Arc::new(PipeShared::default());
-    *sh.quality.lock().unwrap() = hello.quality();
-    let vdisp_hello = hello.vdisplay.clone();
-    let read_only = vdisp_hello.as_ref().is_some_and(|v| v.read_only);
-    let controller_id = vdisp_hello
-        .as_ref()
-        .map(|v| v.controller_id.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| peer_id.clone());
+    *sh.quality.lock().unwrap() = hello.quality;
+    let vdisp_hello = hello.vdisplay;
+    let read_only = vdisp_hello.read_only;
+    let controller_id = if vdisp_hello.controller_id.is_empty() { peer_id.clone() } else { vdisp_hello.controller_id.clone() };
 
     crate::monitors::set_vdisplay_manager(&sh.monitors, vdisplay.clone());
     if let Some(vd) = &vdisplay {
@@ -291,7 +277,8 @@ async fn stream(
             .await
             .unwrap_or_default()
     };
-    if let Some(last_id) = vdisp_hello.as_ref().map(|v| v.last_display_id.as_str()).filter(|s| !s.is_empty())
+    let last_id = vdisp_hello.last_display_id.as_str();
+    if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
     {
         // Rule 1: controller's previously viewed display on this host is still present.
@@ -301,11 +288,11 @@ async fn stream(
         && init_driver_state == DriverState::Installed
         && let (Some(vd), Some(spec)) = (
             &vdisplay,
-            vdisp_hello.as_ref().and_then(|v| match v.auto_mode {
-                1 => Some(v.auto_spec),
-                2 => Some(v.saved_spec),
+            match vdisp_hello.auto_mode {
+                1 => Some(vdisp_hello.auto_spec),
+                2 => Some(vdisp_hello.saved_spec),
                 _ => None,
-            }),
+            },
         )
     {
         // Rule 4: headless host with driver installed and prior auto-display preference.
@@ -815,7 +802,7 @@ async fn control_loop(
                     let _ = inj_tx.send(InjectCmd::Text { display, text });
                 }
             }
-            Msg::FocusWindow { hwnd, .. } => {
+            Msg::FocusWindow { hwnd } => {
                 if hwnd == 0 {
                     if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                         log!("viewer exited single-window mode: returning to full display");

@@ -128,7 +128,7 @@ struct WindowJson<'a> {
 struct SessionViewState {
     quality: Quality,
     monitor_index: Option<u8>,
-    focus_window: Option<(u64, u16, u16)>,
+    focus_window: Option<u64>,
     watch_windows: u8,
 }
 
@@ -265,12 +265,8 @@ impl ActiveSession {
                     st.monitor_index = Some(*index);
                     st.focus_window = None;
                 }
-                Msg::FocusWindow { hwnd, vw, vh } => {
-                    st.focus_window = if *hwnd == 0 {
-                        None
-                    } else {
-                        Some((*hwnd, *vw, *vh))
-                    };
+                Msg::FocusWindow { hwnd } => {
+                    st.focus_window = Some(*hwnd).filter(|&h| h != 0);
                 }
                 Msg::WatchWindows { mode } => {
                     st.watch_windows = *mode;
@@ -517,14 +513,11 @@ impl Peer {
         };
 
         let vs = self.view_state.lock().unwrap().clone();
-        let target_fps = if vs.quality.fps == 0 { 60 } else { vs.quality.fps };
         let hello = Msg::Hello {
-            max_kbps: 20_000,
-            fps: target_fps,
             caps: CAN_HEVC,
             proof: line.proof.clone(),
-            quality: Some(vs.quality),
-            vdisplay: Some((self.vdisplay.build_hello)()),
+            quality: vs.quality,
+            vdisplay: (self.vdisplay.build_hello)(),
         };
         if let Err(e) = send.write_all(&hello.encode()).await {
             let reason = conn.close_reason();
@@ -542,9 +535,9 @@ impl Peer {
         {
             let _ = send.write_all(&Msg::SelectMonitor { index: idx }.encode()).await;
         }
-        if let Some((hwnd, vw, vh)) = vs.focus_window {
+        if let Some(hwnd) = vs.focus_window {
             let _ = send
-                .write_all(&Msg::FocusWindow { hwnd, vw, vh }.encode())
+                .write_all(&Msg::FocusWindow { hwnd }.encode())
                 .await;
         }
         if vs.watch_windows != WIN_WATCH_FULL {
@@ -809,7 +802,6 @@ fn spawn_conn_tasks(
     mut send: SendStream,
     mut recv: RecvStream,
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
-    host_resends: &Arc<AtomicBool>,
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::Sender<crate::audio::AudioPacket>,
     away: &Arc<AtomicBool>,
@@ -874,7 +866,6 @@ fn spawn_conn_tasks(
     let video = tokio::spawn(run_video_rx(
         conn.clone(),
         ctrl_tx.clone(),
-        host_resends.clone(),
         frame_q.clone(),
         audio_tx.clone(),
     ));
@@ -954,8 +945,6 @@ async fn run_session(
     *conn_slot.lock().unwrap() = Some(conn.clone());
     *ep_slot.lock().unwrap() = line.own_ep();
 
-    let host_resends = Arc::new(AtomicBool::new(false));
-
     // Dedicated non-blocking frame queue so JNI/MediaCodec never stalls QUIC acks.
     let frame_q = Arc::new(FrameQueue::new());
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
@@ -997,7 +986,6 @@ async fn run_session(
         send,
         recv,
         &ctrl_tx,
-        &host_resends,
         &frame_q,
         &audio_tx,
         &peer.away,
@@ -1122,7 +1110,6 @@ async fn run_session(
                             new_send,
                             new_recv,
                             &ctrl_tx,
-                            &host_resends,
                             &frame_q,
                             &audio_tx,
                             &peer.away,
@@ -1172,20 +1159,8 @@ async fn run_session(
                         cb.on_session_state("connected", "");
                     }
                 }
-                Msg::Info {
-                    width,
-                    height,
-                    encoder,
-                    streaming,
-                } => {
-                    let vs = peer.view_state.lock().unwrap().clone();
-                    let fallback_fps = if vs.quality.fps == 0 { 60 } else { vs.quality.fps };
-                    let (s_fps, s_kbps, s_resends) = match streaming {
-                        Some(s) => (s.fps as i32, s.max_kbps as i32, s.resends),
-                        None => (fallback_fps as i32, 20_000, false),
-                    };
-                    host_resends.store(s_resends, Ordering::Relaxed);
-                    cb.on_stream_info(width as i32, height as i32, &encoder, s_fps, s_kbps);
+                Msg::Info { width, height, encoder, streaming: s } => {
+                    cb.on_stream_info(width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
                     if rejoin_since.take().is_some() {
@@ -1360,7 +1335,6 @@ async fn run_session(
                     new_send,
                     new_recv,
                     &ctrl_tx,
-                    &host_resends,
                     &frame_q,
                     &audio_tx,
                     &peer.away,
@@ -1481,7 +1455,6 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 async fn run_video_rx(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
-    host_resends: Arc<AtomicBool>,
     frame_q: Arc<FrameQueue>,
     audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
 ) {
@@ -1590,7 +1563,6 @@ async fn run_video_rx(
             }
             _ = check.tick(), if busy => {
                 let now = Instant::now();
-                ro.resend = host_resends.load(Ordering::Relaxed);
                 for f in ro.resends(now) {
                     if let Some(shards) = asm.wanted(f) {
                         let _ = conn.send_datagram(Resend { frame: f, shards }.encode().into());

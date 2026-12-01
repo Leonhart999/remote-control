@@ -174,20 +174,15 @@ impl Quality {
     }
 
     fn read(r: &mut R) -> Result<Quality> {
-        let mut q = Quality {
+        Ok(Quality {
             fit_w: r.u16()?,
             fit_h: r.u16()?,
             short: r.u16()?,
             fps: r.u8()?,
             kbps: r.u32()?,
-            yuv444: false,
-            auto_fps: false,
-        };
-        q.yuv444 = r.u8()? != 0;
-        if let Ok(b) = r.u8() {
-            q.auto_fps = b != 0;
-        }
-        Ok(q)
+            yuv444: r.u8()? != 0,
+            auto_fps: r.u8()? != 0,
+        })
     }
 }
 
@@ -200,8 +195,6 @@ pub struct Streaming {
     /// Both ends can do 4:4:4 (the menu offers it).
     pub can444: bool,
     pub yuv444: bool,
-    /// The host sends video shards again when asked (`rc_stream::wire::Resend`).
-    pub resends: bool,
 }
 
 /// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
@@ -396,10 +389,8 @@ pub struct WindowDesc {
 pub enum Msg {
     /// Viewer -> host, first message. caps: CAN_HEVC. `proof`: an `rcd1`
     /// device proof when the viewer connects with a session key of its own
-    /// (see `ident`), empty when it connects with its device key. `quality`
-    /// after it (an older viewer sends none: `max_kbps` and `fps` then say
-    /// all, at the display's own size).
-    Hello { max_kbps: u32, fps: u8, caps: u8, proof: String, quality: Option<Quality>, vdisplay: Option<VdisplayHello> },
+    /// (see `ident`), empty when it connects with its device key.
+    Hello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello },
     /// Viewer -> host: the picture should be like this from now on.
     Quality(Quality),
     /// Host -> viewer: the host's user is being asked to allow this session.
@@ -430,9 +421,8 @@ pub enum Msg {
     RequestKeyframe,
     Ping { t_us: u64 },
     Pong { t_us: u64 },
-    /// Host -> viewer, sent before the first frame and whenever the stream
-    /// changes. `streaming` after the encoder's name (none from an older host).
-    Info { width: u16, height: u16, encoder: String, streaming: Option<Streaming> },
+    /// Host -> viewer, sent before the first frame and whenever the stream changes.
+    Info { width: u16, height: u16, encoder: String, streaming: Streaming },
     Stats(HostStats),
     /// Viewer -> host: move the cursor here and report where it ended up.
     Probe { x: u16, y: u16 },
@@ -457,15 +447,11 @@ pub enum Msg {
     /// On the meet ALPN, from the one who connected: who I am, where I am
     /// reachable (my home relay), the token of the other side's connection
     /// code if I am redeeming one, a change to its place in my device
-    /// list (`meet::EVENT_*`), the relays I give it (`grant`), and what I
-    /// am (`PLATFORM_*`; a computer, which older versions all are, says nothing).
-    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, grant: Option<String>, platform: u8 },
+    /// list (`meet::EVENT_*`), and what I am (`PLATFORM_*`).
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8 },
     /// The answer: the other side knows me, and where I stand in its device
-    /// list (`meet::EVENT_*`, as in a hello; 0 from an older version), and
-    /// what it is (`PLATFORM_*`, as in a hello).
-    /// Anything after `home` on the wire other than a grant, that event and
-    /// the platform (an older version's door sent more) is left unread.
-    MeetWelcome { name: String, home: String, grant: Option<String>, event: u8, platform: u8 },
+    /// list (`meet::EVENT_*`, as in a hello), and what it is (`PLATFORM_*`).
+    MeetWelcome { name: String, home: String, event: u8, platform: u8 },
     /// The answer: it does not (`meet::REFUSE_*`).
     MeetRefuse { reason: u8 },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
@@ -475,8 +461,8 @@ pub enum Msg {
     SelectMonitor { index: u8 },
     /// Host -> viewer: visible top-level application windows on the host desktop.
     Windows { list: Vec<WindowDesc> },
-    /// Viewer -> host: restore/focus window `hwnd` and adapt it to `(vw, vh)` viewport (`0` = exit single-window mode).
-    FocusWindow { hwnd: u64, vw: u16, vh: u16 },
+    /// Viewer -> host: stream only window `hwnd`, restored and focused (0 = the whole display again).
+    FocusWindow { hwnd: u64 },
     /// Host -> viewer: real Windows process/window icon as PNG bytes, keyed by `app_key`.
     AppIcon { app_key: String, png: Vec<u8> },
     /// Host -> viewer: real live thumbnail screenshot of `hwnd` as PNG bytes.
@@ -576,37 +562,9 @@ impl W {
         self.0.extend_from_slice(&v.as_bytes()[..n]);
         self
     }
-    /// A meet grant: `GRANT_MARK`, then the text; nothing for `None`.
-    fn grant(&mut self, g: &Option<String>) -> &mut Self {
-        if let Some(g) = g {
-            self.u8(GRANT_MARK).long_str(g);
-        }
-        self
-    }
-    /// A meet platform: `PLATFORM_MARK`, then the byte; nothing for a computer.
-    fn platform(&mut self, p: u8) -> &mut Self {
-        if p != PLATFORM_PC {
-            self.u8(PLATFORM_MARK).u8(p);
-        }
-        self
-    }
 }
 
-/// Starts a grant at the end of a meet message. Not 0, which an older
-/// version's welcome had there.
-const GRANT_MARK: u8 = 0xA7;
-/// Starts the event at the end of a welcome, after the grant.
-const EVENT_MARK: u8 = 0xA8;
-/// Starts the quality at the end of a hello.
-const QUALITY_MARK: u8 = 0xA9;
-/// Starts what is streamed at the end of an info.
-const STREAMING_MARK: u8 = 0xAA;
-/// Starts the platform byte at the very end of a meet hello or welcome
-/// (after the grant, and a welcome's event). Older versions stop before it.
-const PLATFORM_MARK: u8 = 0xAB;
-const VDISPLAY_MARK: u8 = 0xAC;
-
-/// A computer, or a sender too old to say.
+/// A computer.
 pub const PLATFORM_PC: u8 = 0;
 /// An Android phone (`crates/rc-proto` sends it).
 pub const PLATFORM_ANDROID: u8 = 1;
@@ -651,25 +609,6 @@ impl R<'_> {
     fn long_str(&mut self) -> Result<String> {
         let n = self.u16()? as usize;
         self.text(n)
-    }
-    /// What `W::grant` wrote, or `None` (an older version sent none).
-    fn grant(&mut self) -> Result<Option<String>> {
-        if self.0.first() != Some(&GRANT_MARK) {
-            return Ok(None);
-        }
-        self.u8()?;
-        Ok(Some(self.long_str()?))
-    }
-    /// What `W::platform` wrote, or `PLATFORM_PC` (a computer, or an older version).
-    fn platform(&mut self) -> u8 {
-        match self.0 {
-            [PLATFORM_MARK, p, rest @ ..] => {
-                let p = *p;
-                self.0 = rest;
-                p
-            }
-            _ => PLATFORM_PC,
-        }
     }
     fn text(&mut self, n: usize) -> Result<String> {
         if self.0.len() < n {
@@ -740,16 +679,10 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W(vec![0, 0, 0, 0, self.tag()]);
         match self {
-            Msg::Hello { max_kbps, fps, caps, proof, quality, vdisplay } => {
-                w.u32(*max_kbps).u8(*fps).u8(*caps).long_str(proof);
-                if let Some(q) = quality {
-                    w.u8(QUALITY_MARK);
-                    q.write(&mut w);
-                }
-                if let Some(v) = vdisplay {
-                    w.u8(VDISPLAY_MARK);
-                    v.write(&mut w);
-                }
+            Msg::Hello { caps, proof, quality, vdisplay } => {
+                w.u8(*caps).long_str(proof);
+                quality.write(&mut w);
+                vdisplay.write(&mut w);
             }
             Msg::Quality(q) => q.write(&mut w),
             Msg::Waiting => {}
@@ -799,32 +732,22 @@ impl Msg {
             Msg::Ping { t_us } | Msg::Pong { t_us } => {
                 w.u64(*t_us);
             }
-            Msg::Info { width, height, encoder, streaming } => {
-                let name = &encoder.as_bytes()[..encoder.len().min(200)];
-                w.u16(*width).u16(*height).u8(name.len() as u8);
-                w.0.extend_from_slice(name);
-                if let Some(s) = streaming {
-                    w.u8(STREAMING_MARK).u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1 | (s.resends as u8) << 2);
-                }
+            Msg::Info { width, height, encoder, streaming: s } => {
+                w.u16(*width).u16(*height).str(encoder);
+                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1);
             }
             Msg::Desktop { name } => {
-                let name = &name.as_bytes()[..name.len().min(200)];
-                w.u8(name.len() as u8);
-                w.0.extend_from_slice(name);
+                w.str(name);
             }
-            Msg::MeetHi { name, home, token, event, grant, platform } => {
+            Msg::MeetHi { name, home, token, event, platform } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
-                w.grant(grant).platform(*platform);
+                w.u8(*platform);
             }
-            Msg::MeetWelcome { name, home, grant, event, platform } => {
-                w.str(name).long_str(home).grant(grant);
-                if *event != 0 {
-                    w.u8(EVENT_MARK).u8(*event);
-                }
-                w.platform(*platform);
+            Msg::MeetWelcome { name, home, event, platform } => {
+                w.str(name).long_str(home).u8(*event).u8(*platform);
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
@@ -840,9 +763,7 @@ impl Msg {
                 w.u32(i.mask.len() as u32).0.extend_from_slice(&i.mask);
                 w.u32(i.color.len() as u32).0.extend_from_slice(&i.color);
                 let (dw, dh) = i.display_size();
-                if dw != i.width || dh != i.height {
-                    w.u16(dw).u16(dh);
-                }
+                w.u16(dw).u16(dh);
             }
             Msg::CursorUse { id } => {
                 w.u32(*id);
@@ -884,8 +805,8 @@ impl Msg {
                         .u16(win.rh);
                 }
             }
-            Msg::FocusWindow { hwnd, vw, vh } => {
-                w.u64(*hwnd).u16(*vw).u16(*vh);
+            Msg::FocusWindow { hwnd } => {
+                w.u64(*hwnd);
             }
             Msg::AppIcon { app_key, png } => {
                 w.str(app_key).u32(png.len() as u32).0.extend_from_slice(png);
@@ -937,22 +858,12 @@ impl Msg {
         let (&tag, body) = b.split_first().ok_or_else(|| anyhow::anyhow!("empty message"))?;
         let mut r = R(body);
         Ok(match tag {
-            1 => {
-                let (max_kbps, fps, caps, proof) = (r.u32()?, r.u8()?, r.u8()?, r.long_str()?);
-                let quality = if r.0.first() == Some(&QUALITY_MARK) {
-                    r.u8()?;
-                    Some(Quality::read(&mut r)?)
-                } else {
-                    None
-                };
-                let vdisplay = if r.0.first() == Some(&VDISPLAY_MARK) {
-                    r.u8()?;
-                    Some(VdisplayHello::read(&mut r)?)
-                } else {
-                    None
-                };
-                Msg::Hello { max_kbps, fps, caps, proof, quality, vdisplay }
-            }
+            1 => Msg::Hello {
+                caps: r.u8()?,
+                proof: r.long_str()?,
+                quality: Quality::read(&mut r)?,
+                vdisplay: VdisplayHello::read(&mut r)?,
+            },
             17 => Msg::Quality(Quality::read(&mut r)?),
             18 => Msg::InputTick { ms: r.u32()? },
             19 => Msg::Throttle { fps: r.u8()? },
@@ -965,16 +876,9 @@ impl Msg {
             8 => Msg::Ping { t_us: r.u64()? },
             9 => Msg::Pong { t_us: r.u64()? },
             10 => {
-                let (width, height, n) = (r.u16()?, r.u16()?, r.u8()? as usize);
-                let encoder = r.text(n)?;
-                let streaming = if r.0.first() == Some(&STREAMING_MARK) {
-                    r.u8()?;
-                    let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
-                    Some(Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0, resends: f & 4 != 0 })
-                } else {
-                    None
-                };
-                Msg::Info { width, height, encoder, streaming }
+                let (width, height, encoder) = (r.u16()?, r.u16()?, r.str()?);
+                let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
+                Msg::Info { width, height, encoder, streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0 } }
             }
             11 => Msg::Stats(HostStats {
                 fps: r.u16()?,
@@ -998,20 +902,13 @@ impl Msg {
             14 => Msg::Waiting,
             15 => Msg::Paused { on: r.u8()? != 0 },
             50 => Msg::SendSas,
-            51 => {
-                let n = r.u8()? as usize;
-                if r.0.len() < n {
-                    bail!("message too short");
-                }
-                Msg::Desktop { name: String::from_utf8_lossy(&r.0[..n]).into_owned() }
-            }
+            51 => Msg::Desktop { name: r.str()? },
             30 => {
                 let id = r.u32()?;
                 let (width, height, hot_x, hot_y) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
                 let mask = r.bytes()?;
                 let color = r.bytes()?;
-                let disp_w = r.u16().ok().filter(|&v| v > 0).unwrap_or(width);
-                let disp_h = r.u16().ok().filter(|&v| v > 0).unwrap_or(height);
+                let (disp_w, disp_h) = (r.u16()?, r.u16()?);
                 let image = CursorImage { width, height, hot_x, hot_y, disp_w, disp_h, color, mask };
                 if !image.valid() {
                     bail!("bad cursor image {width}x{height}");
@@ -1044,22 +941,9 @@ impl Msg {
             60 => {
                 let (name, home, event) = (r.str()?, r.long_str()?, r.u8()?);
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
-                let grant = r.grant()?;
-                Msg::MeetHi { name, home, token, event, grant, platform: r.platform() }
+                Msg::MeetHi { name, home, token, event, platform: r.u8()? }
             }
-            61 => {
-                let (name, home) = (r.str()?, r.long_str()?);
-                let grant = r.grant()?;
-                let event = match r.0 {
-                    [EVENT_MARK, e, rest @ ..] => {
-                        let e = *e;
-                        r.0 = rest;
-                        e
-                    }
-                    _ => 0,
-                };
-                Msg::MeetWelcome { name, home, grant, event, platform: r.platform() }
-            }
+            61 => Msg::MeetWelcome { name: r.str()?, home: r.long_str()?, event: r.u8()?, platform: r.u8()? },
             62 => Msg::MeetRefuse { reason: r.u8()? },
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
@@ -1091,11 +975,7 @@ impl Msg {
                 }
                 Msg::Windows { list }
             }
-            73 => Msg::FocusWindow {
-                hwnd: r.u64()?,
-                vw: r.u16().unwrap_or(0),
-                vh: r.u16().unwrap_or(0),
-            },
+            73 => Msg::FocusWindow { hwnd: r.u64()? },
             74 => Msg::AppIcon { app_key: r.str()?, png: r.bytes()? },
             75 => Msg::WindowThumb { hwnd: r.u64()?, png: r.bytes()? },
             76 => Msg::VirtualDisplayCreate {
@@ -1113,18 +993,11 @@ impl Msg {
                 let enabled = r.u8()? != 0;
                 let channels = r.u8()?.clamp(1, 2);
                 let mute_host = r.u8()? != 0;
-                let lossless = r.u8().unwrap_or(0) != 0;
-                let max_rate_hz = r.u32().unwrap_or(0);
-                let host_volume = match r.u8() {
-                    Ok(v) if v <= 100 => v,
-                    Ok(_) => HOST_VOL_UNCHANGED,
-                    Err(_) => {
-                        if mute_host {
-                            0
-                        } else {
-                            HOST_VOL_UNCHANGED
-                        }
-                    }
+                let lossless = r.u8()? != 0;
+                let max_rate_hz = r.u32()?;
+                let host_volume = match r.u8()? {
+                    v if v <= 100 => v,
+                    _ => HOST_VOL_UNCHANGED,
                 };
                 Msg::Audio(AudioCfg { enabled, channels, mute_host, lossless, max_rate_hz, host_volume })
             }
@@ -1138,21 +1011,15 @@ impl Msg {
 
 /// Reads one message from the control stream.
 pub async fn read_msg(recv: &mut iroh::endpoint::RecvStream) -> Result<Msg> {
-    loop {
-        let mut len = [0u8; 4];
-        recv.read_exact(&mut len).await?;
-        let len = u32::from_be_bytes(len) as usize;
-        if len > MAX_MSG {
-            bail!("control message of {len} bytes is too large");
-        }
-        let mut buf = vec![0u8; len];
-        recv.read_exact(&mut buf).await?;
-        match Msg::decode(&buf) {
-            // From a newer version: not for this one.
-            Err(e) if e.to_string().starts_with("unknown message type") => continue,
-            r => return r,
-        }
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_MSG {
+        bail!("control message of {len} bytes is too large");
     }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Msg::decode(&buf)
 }
 
 #[cfg(test)]
@@ -1162,22 +1029,20 @@ mod tests {
     #[test]
     fn messages_round_trip() {
         let all = [
-            Msg::Hello { max_kbps: 20_000, fps: 60, caps: CAN_HEVC, proof: String::new(), quality: None, vdisplay: None },
-            Msg::Hello { max_kbps: 20_000, fps: 60, caps: 0, proof: format!("rcd1{}", "x".repeat(300)), quality: None, vdisplay: None },
+            Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Quality::default(), vdisplay: VdisplayHello::default() },
+            Msg::Hello { caps: 0, proof: format!("rcd1{}", "x".repeat(300)), quality: Quality::default(), vdisplay: VdisplayHello::default() },
             Msg::Hello {
-                max_kbps: 20_000,
-                fps: 144,
                 caps: CAN_HEVC | CAN_HEVC444,
                 proof: "rcd1x".into(),
-                quality: Some(Quality { fit_w: 2560, fit_h: 1600, short: 0, fps: 144, kbps: 0, yuv444: true, auto_fps: true }),
-                vdisplay: Some(VdisplayHello {
+                quality: Quality { fit_w: 2560, fit_h: 1600, short: 0, fps: 144, kbps: 0, yuv444: true, auto_fps: true },
+                vdisplay: VdisplayHello {
                     auto_spec: VdisplaySpec { width: 2560, height: 1440, hz: 144, dpi_percent: 150 },
                     auto_mode: 2,
                     saved_spec: VdisplaySpec { width: 3440, height: 1440, hz: 100, dpi_percent: 100 },
                     controller_id: "peer-abc".into(),
                     last_display_id: r"\\.\DISPLAY1".into(),
                     read_only: true,
-                }),
+                },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
             Msg::Waiting,
@@ -1191,9 +1056,8 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2880, height: 1920, encoder: "Intel® H.264".into(), streaming: None },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Some(Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, resends: false }) },
-            Msg::Info { width: 1920, height: 1080, encoder: "NVIDIA".into(), streaming: Some(Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, resends: true }) },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1209,13 +1073,13 @@ mod tests {
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
-            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, grant: None, platform: PLATFORM_PC },
-            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, grant: Some(String::new()), platform: PLATFORM_ANDROID },
-            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, grant: Some("https://a/,https://b/ https://c/".into()), platform: PLATFORM_PC },
-            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), grant: None, event: 0, platform: PLATFORM_PC },
-            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), grant: Some("https://a/".into()), event: 0, platform: PLATFORM_PC },
-            Msg::MeetWelcome { name: "书房".into(), home: String::new(), grant: Some(String::new()), event: 3, platform: PLATFORM_ANDROID },
-            Msg::MeetWelcome { name: "x".into(), home: String::new(), grant: None, event: 1, platform: PLATFORM_PC },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC },
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
@@ -1249,7 +1113,7 @@ mod tests {
                     rh: 52428,
                 }],
             },
-            Msg::FocusWindow { hwnd: 0x0012_3456, vw: 1080, vh: 2412 },
+            Msg::FocusWindow { hwnd: 0x0012_3456 },
             Msg::AppIcon { app_key: "code".into(), png: vec![0x89, b'P', b'N', b'G', 1, 2, 3] },
             Msg::WindowThumb { hwnd: 0x0012_3456, png: vec![0x89, b'P', b'N', b'G', 4, 5, 6] },
             Msg::Audio(AudioCfg::default()),
@@ -1287,101 +1151,9 @@ mod tests {
 
     #[test]
     fn long_names_are_cut_on_a_character_boundary() {
-        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), grant: None, event: 0, platform: PLATFORM_PC }.encode();
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC }.encode();
         let Msg::MeetWelcome { name, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
-    }
-
-    #[test]
-    fn a_welcome_with_more_after_home_still_reads() {
-        let mut e = Msg::MeetWelcome { name: "书房".into(), home: "https://a/".into(), grant: None, event: 0, platform: PLATFORM_PC }.encode();
-        e.extend_from_slice(&[0, 0, 0, 3, b'r', b'c', b'd']);
-        let len = (e.len() - 4) as u32;
-        e[..4].copy_from_slice(&len.to_be_bytes());
-        assert_eq!(Msg::decode(&e[4..]).unwrap(), Msg::MeetWelcome { name: "书房".into(), home: "https://a/".into(), grant: None, event: 0, platform: PLATFORM_PC });
-    }
-
-    #[test]
-    fn meet_platform_is_a_tail_older_versions_do_not_read() {
-        // As a phone writes a hello and a welcome: the older message, then
-        // the mark and the platform.
-        let mut w = W(vec![0, 0, 0, 0, 60]);
-        w.str("OPPO PFEM10").long_str("").u8(3).u8(1);
-        w.0.extend_from_slice(&[9; 8]);
-        w.u8(GRANT_MARK).long_str("");
-        let old_hi = w.0.clone();
-        w.u8(PLATFORM_MARK).u8(PLATFORM_ANDROID);
-        let hi = |platform| Msg::MeetHi {
-            name: "OPPO PFEM10".into(),
-            home: String::new(),
-            token: Some([9; 8]),
-            event: 3,
-            grant: Some(String::new()),
-            platform,
-        };
-        assert_eq!(Msg::decode(&w.0[4..]).unwrap(), hi(PLATFORM_ANDROID));
-        // The same bytes without the tail are what an older version sends.
-        assert_eq!(Msg::decode(&old_hi[4..]).unwrap(), hi(PLATFORM_PC));
-        assert_eq!(hi(PLATFORM_PC).encode()[4..], old_hi[4..], "a computer writes what older versions wrote");
-        // Without a grant, and a welcome with and without an event.
-        let msgs = |platform| {
-            [
-                Msg::MeetHi { name: "p".into(), home: String::new(), token: None, event: 0, grant: None, platform },
-                Msg::MeetWelcome { name: "p".into(), home: String::new(), grant: None, event: 0, platform },
-                Msg::MeetWelcome { name: "p".into(), home: String::new(), grant: Some(String::new()), event: 1, platform },
-            ]
-        };
-        for (m, pc) in msgs(PLATFORM_ANDROID).into_iter().zip(msgs(PLATFORM_PC)) {
-            let (p, c) = (m.encode(), pc.encode());
-            assert_eq!(p.len(), c.len() + 2);
-            assert_eq!(p[4..c.len()], c[4..]);
-            assert_eq!(p[c.len()..], [PLATFORM_MARK, PLATFORM_ANDROID]);
-            assert_eq!(Msg::decode(&p[4..]).unwrap(), m);
-        }
-        // A newer platform number is kept; a mark without its byte is none.
-        let mut e = Msg::MeetWelcome { name: "p".into(), home: String::new(), grant: None, event: 2, platform: 9 }.encode();
-        assert!(matches!(Msg::decode(&e[4..]).unwrap(), Msg::MeetWelcome { platform: 9, event: 2, .. }));
-        e.truncate(e.len() - 1);
-        assert!(matches!(Msg::decode(&e[4..]).unwrap(), Msg::MeetWelcome { platform: PLATFORM_PC, event: 2, .. }));
-    }
-
-    #[test]
-    fn a_hello_and_an_info_from_an_older_version_still_read() {
-        // As an older viewer wrote its hello: no quality after the proof.
-        let mut w = W(vec![0, 0, 0, 0, 1]);
-        w.u32(20_000).u8(60).u8(0).long_str("rcd1");
-        assert_eq!(
-            Msg::decode(&w.0[4..]).unwrap(),
-            Msg::Hello { max_kbps: 20_000, fps: 60, caps: 0, proof: "rcd1".into(), quality: None, vdisplay: None }
-        );
-        let mut w = W(vec![0, 0, 0, 0, 10]);
-        w.u16(1920).u16(1080).str("NVIDIA");
-        assert_eq!(
-            Msg::decode(&w.0[4..]).unwrap(),
-            Msg::Info { width: 1920, height: 1080, encoder: "NVIDIA".into(), streaming: None }
-        );
-        // A Quality without the auto_fps byte (from an older peer) parses with auto_fps = false.
-        let q = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 60, kbps: 0, yuv444: true, auto_fps: false };
-        let e = Msg::Quality(q).encode();
-        assert_eq!(Msg::decode(&e[4..e.len() - 1]).unwrap(), Msg::Quality(q));
-        let h = Msg::Hello { max_kbps: 20_000, fps: 60, caps: CAN_HEVC, proof: "rcd1".into(), quality: Some(q), vdisplay: None };
-        let eh = h.encode();
-        assert_eq!(Msg::decode(&eh[4..eh.len() - 1]).unwrap(), h);
-        // Legacy CursorShape without trailing disp_w/disp_h defaults display size to bitmap size,
-        // and encoding with disp == raw omits the tail so older peers keep decoding cleanly.
-        let legacy_cursor = Msg::CursorShape {
-            id: 9,
-            image: CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, disp_w: 2, disp_h: 1, color: vec![1; 8], mask: vec![0x40, 0] },
-        };
-        let scaled_cursor = Msg::CursorShape {
-            id: 9,
-            image: CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, disp_w: 4, disp_h: 2, color: vec![1; 8], mask: vec![0x40, 0] },
-        };
-        let enc_legacy = legacy_cursor.encode();
-        let enc_scaled = scaled_cursor.encode();
-        assert_eq!(enc_scaled.len(), enc_legacy.len() + 4);
-        assert_eq!(&enc_scaled[4..enc_legacy.len()], &enc_legacy[4..]);
-        assert_eq!(Msg::decode(&enc_legacy[4..]).unwrap(), legacy_cursor);
     }
 
     #[test]

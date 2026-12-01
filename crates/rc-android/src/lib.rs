@@ -730,15 +730,9 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFocusWind
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
     hwnd: jlong,
-    view_width: jint,
-    view_height: jint,
 ) {
     if let Some(eng) = get_engine() {
-        eng.focus_window(
-            hwnd as u64,
-            view_width.clamp(0, u16::MAX as i32) as u16,
-            view_height.clamp(0, u16::MAX as i32) as u16,
-        );
+        eng.focus_window(hwnd as u64);
     }
 }
 

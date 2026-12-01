@@ -107,9 +107,8 @@ struct State {
     /// Where a 线路 choice goes (the session window's connection), and
     /// whether the menu offers it (a self-hosted relay to go through).
     line: Option<UnboundedSender<bool>>,
-    /// What the host streams now: picture size and the rest. None from a
-    /// host that does not know the menu (it keeps its own settings).
-    streaming: Option<((u32, u32), Option<Streaming>)>,
+    /// What the host streams now: picture size and the rest.
+    streaming: Option<((u32, u32), Streaming)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -235,8 +234,8 @@ pub fn saved(device: &str) -> Choice {
 
 /// The session with `device` starts: its saved choice, or the command
 /// line's frame rate and bitrate (not saved). Before the window exists the
-/// screen is the one under the pointer. Returns what to ask for in the hello.
-pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) -> (Choice, Quality) {
+/// screen is the one under the pointer.
+pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
     let mut choice = load(device).unwrap_or_default();
     let save = fps.is_none() && mbps.is_none();
     if let Some(f) = fps {
@@ -251,7 +250,6 @@ pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) -> (Choice, Quali
     log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
     *STATE.lock().unwrap() =
         Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
-    (choice, choice.quality(screen))
 }
 
 /// Where to send later choices.
@@ -493,7 +491,7 @@ pub fn follow_window(hwnd: HWND) {
 }
 
 /// The host said what it streams now (`Msg::Info`).
-pub fn set_streaming(size: (u32, u32), streaming: Option<Streaming>) {
+pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
     if let Some(s) = STATE.lock().unwrap().as_mut() {
         s.streaming = Some((size, streaming));
     }
@@ -501,7 +499,7 @@ pub fn set_streaming(size: (u32, u32), streaming: Option<Streaming>) {
 }
 
 /// For the menu's last line: what the host streams now, if it said.
-pub fn streaming() -> Option<((u32, u32), Option<Streaming>)> {
+pub fn streaming() -> Option<((u32, u32), Streaming)> {
     STATE.lock().unwrap().as_ref().and_then(|s| s.streaming)
 }
 
@@ -511,8 +509,8 @@ pub fn frames_fit_screen() -> bool {
     let g = STATE.lock().unwrap();
     let Some(s) = g.as_ref() else { return false };
     let fps = match s.streaming {
-        Some((_, Some(st))) => st.fps,
-        _ => s.choice.fps_on(s.screen),
+        Some((_, st)) => st.fps,
+        None => s.choice.fps_on(s.screen),
     };
     s.screen.hz > 1 && u16::from(fps) <= s.screen.hz
 }

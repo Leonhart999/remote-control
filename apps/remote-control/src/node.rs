@@ -27,9 +27,7 @@
 //! home and not told to others.
 //!
 //! A relay is this computer's own once it joined it with one of the relay's
-//! codes; nothing hands a relay on to other computers. Hellos and welcomes
-//! still carry an empty `grant`, so an older version on the other side
-//! drops a relay it was once given here.
+//! codes; nothing hands a relay on to other computers.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1062,7 +1060,7 @@ impl Shared {
         let event = self.wish(st, id);
         let home = url_list(&self.home_list(st));
         let token = st.peers.get(id).and_then(|p| p.token);
-        (Msg::MeetHi { name: st.settings.shown_name(), home, token, event, grant: Some(String::new()), platform: proto::PLATFORM_PC }, event)
+        (Msg::MeetHi { name: st.settings.shown_name(), home, token, event, platform: proto::PLATFORM_PC }, event)
     }
 
     /// Status of a connected device from its connection's selected path.
@@ -1229,7 +1227,6 @@ impl Shared {
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
-            grant: Some(String::new()),
             event,
             platform: proto::PLATFORM_PC,
         };
@@ -2972,9 +2969,7 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         return log!("desktop connection from {}: no control stream", remote.fmt_short());
     };
     let hello = match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await {
-        Ok(Ok(Msg::Hello { max_kbps, fps, caps, proof, quality, vdisplay })) => {
-            (host::Hello { max_kbps, fps, caps, quality, vdisplay }, proof)
-        }
+        Ok(Ok(Msg::Hello { caps, proof, quality, vdisplay })) => (host::Hello { caps, quality, vdisplay }, proof),
         _ => {
             conn.close(net::CLOSE_NOT_MET.into(), b"expected hello");
             return;
