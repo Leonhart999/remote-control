@@ -250,12 +250,214 @@ fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
 }
 
 pub fn run(a: ViewArgs) -> Result<()> {
-    crate::i18n::init_from_key(&a.key.clone().unwrap_or_else(net::default_key_path));
+    let key = a.key.clone().unwrap_or_else(net::default_key_path);
+    crate::i18n::init_from_key(&key);
+    crate::theme::init_from_key(&key);
     let r = run_inner(&a);
     if let Err(e) = &r {
         status(&format!("failed\t{e:#}"));
     }
     r
+}
+
+/// Interactive preview of the session control window (no network or keyboard hook).
+#[cfg(feature = "preview")]
+pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()> {
+    let key = net::default_key_path();
+    crate::i18n::init_from_key(&key);
+    crate::theme::init_from_key(&key);
+    window::set_preview_mode();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+    let state = window::WindowState::new(tx.clone(), (1920, 1080), true, false);
+    crate::quality::start("preview-device", None, None);
+    crate::quality::connect(tx.clone());
+    crate::quality::set_streaming(
+        (2560, 1440),
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false },
+    );
+    let _ = crate::audio::config::start("preview-device");
+    crate::audio::config::connect(tx.clone());
+    crate::audio::config::on_host_audio_state(70, false);
+
+    let initial_monitors = if no_display {
+        Vec::new()
+    } else {
+        vec![
+            crate::proto::MonitorDesc {
+                name: "DISPLAY1".into(),
+                id: "phys-1".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                primary: true,
+                rotation: 0,
+                hz: 144,
+                is_virtual: false,
+                kind: 0,
+                slot: 0,
+            },
+            crate::proto::MonitorDesc {
+                name: "DISPLAY2".into(),
+                id: "virt-1".into(),
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+                rotation: 0,
+                hz: 120,
+                is_virtual: true,
+                kind: crate::proto::VDISP_KIND_TEMP,
+                slot: 1,
+            },
+        ]
+    };
+    window::set_vdriver_status(crate::proto::VDRIVER_INSTALLED, String::new());
+    window::set_monitors(0, &initial_monitors);
+    window::set_no_display(no_display);
+    let initial_windows = if no_display {
+        Vec::new()
+    } else {
+        vec![
+            crate::proto::WindowDesc {
+                hwnd: 0x1001,
+                app_key: "code".into(),
+                app_name: "VS Code".into(),
+                title: "toolbar.rs — remote-control".into(),
+                monitor: 1,
+                minimized: false,
+                ..Default::default()
+            },
+            crate::proto::WindowDesc {
+                hwnd: 0x1002,
+                app_key: "explorer".into(),
+                app_name: crate::i18n::tr("文件", "Explorer").into(),
+                title: crate::i18n::tr("项目文档 — 文件资源管理器", "Project Docs — File Explorer").into(),
+                monitor: 1,
+                minimized: false,
+                ..Default::default()
+            },
+            crate::proto::WindowDesc {
+                hwnd: 0x1003,
+                app_key: "msedge".into(),
+                app_name: "Edge".into(),
+                title: crate::i18n::tr("设计规范参考 - Microsoft Edge", "Design Spec - Microsoft Edge").into(),
+                monitor: 0,
+                minimized: false,
+                ..Default::default()
+            },
+            crate::proto::WindowDesc {
+                hwnd: 0x1004,
+                app_key: "wechat".into(),
+                app_name: crate::i18n::tr("微信", "WeChat").into(),
+                title: crate::i18n::tr("微信", "WeChat").into(),
+                monitor: 0,
+                minimized: false,
+                ..Default::default()
+            },
+        ]
+    };
+    window::set_remote_windows(initial_windows.clone());
+
+    toolbar::update(
+        toolbar::Tone::Good,
+        crate::i18n::tr("局域网直连 · 3 ms", "LAN direct · 3 ms").into(),
+        vec![
+            (crate::i18n::tr("线路", "Route").into(), crate::i18n::tr("局域网直连", "LAN direct").into()),
+            (crate::i18n::tr("延迟", "Latency").into(), "3 ms".into()),
+            (crate::i18n::tr("画面", "Video").into(), "2560×1440 · 120 fps".into()),
+            (crate::i18n::tr("码率", "Bitrate").into(), "14.2 Mbps".into()),
+            (crate::i18n::tr("编码", "Codec").into(), "HEVC (NVENC)".into()),
+            (crate::i18n::tr("丢包", "Loss").into(), "0.0%".into()),
+        ],
+        false,
+    );
+
+    std::thread::Builder::new().name("preview-view-ctl".into()).spawn(move || {
+        let mut mons = initial_monitors;
+        let mut wins = initial_windows;
+        let mut idx = 0usize;
+        let mut next_id = 2u32;
+        while let Some(msg) = rx.blocking_recv() {
+            match msg {
+                Msg::SelectMonitor { index } => {
+                    if (index as usize) < mons.len() {
+                        idx = index as usize;
+                        window::set_monitors(idx, &mons);
+                    }
+                }
+                Msg::WatchWindows { mode } => {
+                    if mode >= crate::proto::WIN_WATCH_LIST {
+                        window::set_remote_windows(wins.clone());
+                    }
+                }
+                Msg::MoveWindowToMonitor { hwnd, monitor } => {
+                    if let Some(pos) = wins.iter().position(|w| w.hwnd == hwnd) {
+                        let mut w = wins.remove(pos);
+                        w.monitor = monitor;
+                        w.minimized = false;
+                        wins.insert(0, w);
+                        window::set_remote_windows(wins.clone());
+                    }
+                }
+                Msg::VirtualDisplayCreate { width, height, hz, auto, .. } => {
+                    let id = format!("virt-{next_id}");
+                    next_id += 1;
+                    mons.push(crate::proto::MonitorDesc {
+                        name: format!("DISPLAY{}", mons.len() + 1),
+                        id,
+                        x: 0,
+                        y: 0,
+                        width: width.into(),
+                        height: height.into(),
+                        primary: mons.is_empty(),
+                        rotation: 0,
+                        hz,
+                        is_virtual: true,
+                        kind: if auto { crate::proto::VDISP_KIND_AUTO } else { crate::proto::VDISP_KIND_TEMP },
+                        slot: mons.len() as u8,
+                    });
+                    idx = mons.len() - 1;
+                    window::set_no_display(false);
+                    window::set_monitors(idx, &mons);
+                    let pic = window::picture();
+                    if !pic.is_invalid() {
+                        unsafe {
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pic), None, false);
+                        }
+                    }
+                }
+                Msg::VirtualDisplayClose { id } => {
+                    mons.retain(|m| m.id != id);
+                    if idx >= mons.len() {
+                        idx = mons.len().saturating_sub(1);
+                    }
+                    window::set_monitors(idx, &mons);
+                    if mons.is_empty() {
+                        window::set_no_display(true);
+                    }
+                }
+                Msg::VirtualDisplayDriverInstall => {
+                    window::set_vdriver_status(crate::proto::VDRIVER_INSTALLED, String::new());
+                }
+                Msg::Audio(cfg) => {
+                    if cfg.host_volume <= 100 {
+                        crate::audio::config::on_host_audio_state(cfg.host_volume, cfg.host_volume == 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })?;
+
+    let _pic = window::create(state, name, (1180, 700))?;
+    if start_full {
+        window::toggle_fullscreen();
+    }
+    window::run_loop();
+    Ok(())
 }
 
 /// How this window reaches the host, on either 线路.
@@ -548,6 +750,9 @@ fn spawn_ctrl_read(
                 }
                 Msg::HostAudioState { volume, muted } => {
                     crate::audio::config::on_host_audio_state(volume, muted);
+                }
+                Msg::Windows { list } => {
+                    window::set_remote_windows(list);
                 }
                 _ => {}
             }

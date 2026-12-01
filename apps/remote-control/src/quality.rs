@@ -185,6 +185,9 @@ fn load(device: &str) -> Option<Choice> {
 }
 
 fn store(device: &str, choice: &Choice) -> std::io::Result<()> {
+    if cfg!(feature = "preview") {
+        return Ok(());
+    }
     let path = path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut out: String = text
@@ -365,6 +368,9 @@ pub fn current_device_id() -> Option<String> {
 }
 
 pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
+    if cfg!(feature = "preview") {
+        return;
+    }
     let mut p = vdisp_pref(device);
     let before = p.clone();
     f(&mut p);

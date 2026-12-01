@@ -620,6 +620,16 @@ enum InjectCmd {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Option<(u8, Vec<crate::proto::WindowDesc>)>>,
     },
+    ListWindows {
+        monitors: Vec<crate::proto::MonitorDesc>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
+    },
+    MoveWindowToMonitor {
+        hwnd: u64,
+        monitor: u8,
+        monitors: Vec<crate::proto::MonitorDesc>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
+    },
     ReleaseAll { display: windows::Win32::Foundation::RECT },
     Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
@@ -692,6 +702,13 @@ async fn control_loop(
                     let res = crate::winlist::focus_window_only(hwnd, &monitors)
                         .map(|mon_idx| (mon_idx, crate::winlist::enumerate(&monitors)));
                     let _ = reply.send(res);
+                }
+                InjectCmd::ListWindows { monitors, reply } => {
+                    let _ = reply.send(crate::winlist::enumerate(&monitors));
+                }
+                InjectCmd::MoveWindowToMonitor { hwnd, monitor, monitors, reply } => {
+                    let _ = crate::winlist::move_window_to_monitor(hwnd, monitor, &monitors);
+                    let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
                 InjectCmd::ReleaseAll { display } => {
                     inj.set_display(display);
@@ -950,6 +967,29 @@ async fn control_loop(
             }
             Msg::WatchWindows { mode } => {
                 sh.set_win_watch_mode(mode);
+                if !want_windows && mode >= crate::proto::WIN_WATCH_LIST {
+                    let monitors = crate::monitors::snapshot(&sh.monitors);
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if inj_tx.send(InjectCmd::ListWindows { monitors, reply: reply_tx }).is_ok()
+                        && let Ok(list) = reply_rx.await
+                    {
+                        let _ = wtx.send(Msg::Windows { list });
+                    }
+                }
+            }
+            Msg::MoveWindowToMonitor { hwnd, monitor } => {
+                if !read_only && hwnd != 0 {
+                    let monitors = crate::monitors::snapshot(&sh.monitors);
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if inj_tx
+                        .send(InjectCmd::MoveWindowToMonitor { hwnd, monitor, monitors, reply: reply_tx })
+                        .is_ok()
+                        && let Ok(list) = reply_rx.await
+                    {
+                        log!("moved window 0x{hwnd:x} onto display {}", monitor as u32 + 1);
+                        let _ = wtx.send(Msg::Windows { list });
+                    }
+                }
             }
             Msg::RequestKeyframe => sh.want_key.store(true, Ordering::Relaxed),
             Msg::Quality(q) => {

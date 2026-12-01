@@ -5,15 +5,26 @@
 //! border colours need Windows 11; on Windows 10 those calls fail and the
 //! frame stays the system's.
 
+use std::{
+    path::Path,
+    sync::{
+        Once,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+};
+
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         Graphics::Dwm::{
-            DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+            DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Controls::MARGINS,
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             WindowsAndMessaging::{
                 HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, SM_CXICON,
@@ -26,28 +37,10 @@ use windows::{
 
 use crate::gdi::rgb;
 
-/// Title bars, the lobby's side pane, the confirmation popup.
+/// Fallback dark surface for the lobby host window before first frame.
 pub const CHROME: u32 = 0x1b1c20;
-/// The lobby's content area, one step up from the chrome.
-pub const LAYER: u32 = 0x222428;
-/// Device rows on the content area.
-pub const CARD: u32 = 0x2a2c31;
-/// Menus and dialogs above everything else.
-pub const RAISED: u32 = 0x2d2f34;
 /// The window border.
 pub const BORDER: u32 = 0x313338;
-pub const TEXT: u32 = 0xe6e7ea;
-pub const DIM: u32 = 0x8f939b;
-pub const ACCENT: u32 = 0x3b7fe0;
-pub const ACCENT_HOVER: u32 = 0x4b8be6;
-pub const ACCENT_PRESSED: u32 = 0x3471c9;
-/// Secondary buttons on the chrome, with their edge: what the lobby's
-/// buttons (light veils) come out as there.
-pub const BUTTON: u32 = 0x292a2e;
-pub const BUTTON_HOVER: u32 = 0x343539;
-pub const BUTTON_EDGE: u32 = 0x36373b;
-pub const DANGER_BTN: u32 = 0xc93b36;
-pub const DANGER_BTN_HOVER: u32 = 0xdc4a45;
 
 /// Colours the native frame of a top-level window: dark caption buttons,
 /// the caption in `caption` (the surface right below it), a quiet border,
@@ -93,7 +86,236 @@ pub fn set_icon(hwnd: HWND) {
     }
 }
 
+/// Whether the lobby's window shows the system's acrylic backdrop; the lobby
+/// then paints its layers translucent over it.
+static GLASS: AtomicBool = AtomicBool::new(false);
+
+pub fn glass() -> bool {
+    GLASS.load(Ordering::Relaxed)
+}
+
+fn win_build() -> u32 {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Puts the system's acrylic backdrop behind the whole window (the frame
+/// extended into the client area) and says whether it took. Needs Windows 11
+/// 22H2 (build 22621); older systems and failed calls keep the window opaque.
+/// Windows itself draws a plain colour instead while transparency effects are
+/// off, on battery saver and over Remote Desktop.
+pub fn backdrop(hwnd: HWND) -> bool {
+    let build = win_build();
+    if build < 22621 {
+        crate::log!("lobby: backdrop: build {build} < 22621, staying opaque");
+        return false;
+    }
+    let all = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    let ok = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &DWMSBT_TRANSIENTWINDOW as *const _ as *const _,
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .is_ok()
+            && DwmExtendFrameIntoClientArea(hwnd, &all).is_ok()
+    };
+    crate::log!("lobby: backdrop: {}", if ok { "acrylic" } else { "failed, staying opaque" });
+    if ok {
+        // A caption colour would paint over the backdrop in the title bar.
+        set(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_DEFAULT);
+        GLASS.store(true, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Applies Windows 11 native Acrylic (`DWMSBT_TRANSIENTWINDOW`), borderless frame
+/// (`DWMWA_COLOR_NONE`), native rounded corners (`DWMWCP_ROUND`), and active
+/// dark/light mode to a floating bar or popup window (`WS_POPUP`, not `WS_EX_LAYERED`).
+pub fn floating_backdrop(hwnd: HWND) -> bool {
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
+    set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+    set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+    if win_build() < 22621 {
+        return false;
+    }
+    let all = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &DWMSBT_TRANSIENTWINDOW as *const _ as *const _,
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .is_ok()
+            && DwmExtendFrameIntoClientArea(hwnd, &all).is_ok()
+    }
+}
+
+/// Re-applies dark/light DWM tone and borderless attribute to an existing
+/// floating glass window when the theme changes.
+pub fn refresh_floating_backdrop(hwnd: HWND) {
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
+    set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+}
+
+/// UI appearance preference (auto follows Windows' app theme).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePref {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemePref::Auto => "auto",
+            ThemePref::Light => "light",
+            ThemePref::Dark => "dark",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => ThemePref::Light,
+            "dark" => ThemePref::Dark,
+            _ => ThemePref::Auto,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            ThemePref::Auto => 0,
+            ThemePref::Light => 1,
+            ThemePref::Dark => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => ThemePref::Light,
+            2 => ThemePref::Dark,
+            _ => ThemePref::Auto,
+        }
+    }
+}
+
+/// User preference (`ThemePref`) and whether Windows' apps use the light theme
+/// (Settings > Personalization > Colors). System value is read once and again
+/// when Windows says it changed ([`refresh_light`]).
+static PREF: AtomicU8 = AtomicU8::new(0);
+static PREF_INIT: Once = Once::new();
+static SYS_LIGHT: AtomicBool = AtomicBool::new(false);
+static SYS_LIGHT_READ: Once = Once::new();
+
+fn ensure_pref() {
+    PREF_INIT.call_once(|| {
+        // Preview builds can start in light or dark without touching Windows' setting,
+        // while still letting the Settings theme switch override it live.
+        #[cfg(feature = "preview")]
+        if let Ok(t) = std::env::var("RC_PREVIEW_THEME") {
+            let p = ThemePref::parse(&t);
+            if p != ThemePref::Auto {
+                PREF.store(p.to_u8(), Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+pub fn pref() -> ThemePref {
+    ensure_pref();
+    ThemePref::from_u8(PREF.load(Ordering::Relaxed))
+}
+
+/// Updates the appearance preference; returns true if the active light/dark state changed.
+pub fn set_pref(pref: ThemePref) -> bool {
+    let before = light();
+    PREF_INIT.call_once(|| {});
+    PREF.store(pref.to_u8(), Ordering::Relaxed);
+    light() != before
+}
+
+/// Loads `theme=` from the settings file next to `key` and applies it.
+pub fn init_from_key(key: &Path) {
+    #[cfg(feature = "preview")]
+    if std::env::var_os("RC_PREVIEW_THEME").is_some() {
+        ensure_pref();
+        return;
+    }
+    let settings = crate::store::Settings::load(&crate::store::settings_path(key));
+    set_pref(settings.theme);
+}
+
+fn system_light() -> bool {
+    SYS_LIGHT_READ.call_once(|| SYS_LIGHT.store(read_system_light(), Ordering::Relaxed));
+    SYS_LIGHT.load(Ordering::Relaxed)
+}
+
+pub fn light() -> bool {
+    match pref() {
+        ThemePref::Auto => system_light(),
+        ThemePref::Light => true,
+        ThemePref::Dark => false,
+    }
+}
+
+/// Reads Windows' app theme again; true if the active light/dark state changed.
+pub fn refresh_light() -> bool {
+    let before = light();
+    let now = read_system_light();
+    SYS_LIGHT_READ.call_once(|| {});
+    SYS_LIGHT.store(now, Ordering::Relaxed);
+    light() != before
+}
+
+fn read_system_light() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+        .is_ok_and(|v| v != 0)
+}
+
+/// The lobby's frame in the app theme: caption buttons, the backdrop's
+/// own tone, the border.
+pub fn lobby_frame(hwnd: HWND) {
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
+    set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+}
+
+/// Colours the native frame of the remote-session window in the active theme,
+/// leaving corners to the system (`system_corners`) so fullscreen flip stays direct.
+pub fn viewer_frame(hwnd: HWND, caption: u32) {
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
+    set(hwnd, DWMWA_CAPTION_COLOR, &rgb(caption));
+    set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_DEFAULT);
+}
+
 fn set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) {
     // Unknown attributes fail on older Windows; the frame then stays as it was.
     let _ = unsafe { DwmSetWindowAttribute(hwnd, attr, value as *const T as *const _, size_of::<T>() as u32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pref_round_trip() {
+        assert_eq!(ThemePref::parse("auto"), ThemePref::Auto);
+        assert_eq!(ThemePref::parse("light"), ThemePref::Light);
+        assert_eq!(ThemePref::parse("LIGHT"), ThemePref::Light);
+        assert_eq!(ThemePref::parse("dark"), ThemePref::Dark);
+        assert_eq!(ThemePref::parse("Dark"), ThemePref::Dark);
+        assert_eq!(ThemePref::parse("unknown"), ThemePref::Auto);
+        for p in [ThemePref::Auto, ThemePref::Light, ThemePref::Dark] {
+            assert_eq!(ThemePref::parse(p.as_str()), p);
+        }
+    }
 }
