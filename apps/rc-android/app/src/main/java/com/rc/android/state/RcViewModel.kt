@@ -960,13 +960,21 @@ class RcViewModel : ViewModel(), NativeCallback {
             "error" -> SessionPhase.Error
             else -> SessionPhase.Idle
         }
+        // Fullscreen shows nothing about a lost session: the hub says why and offers to reconnect.
+        val leave = (phase == SessionPhase.Disconnected || phase == SessionPhase.Error) &&
+            _ui.value.layer == AppLayer.Fullscreen
         _ui.update { st ->
             maybeAutoOpenNoDisplay(
                 st.copy(
                     sessionPhase = phase,
                     sessionMessage = message,
+                    layer = if (leave) AppLayer.Hub else st.layer,
+                    activeWindow = if (leave) null else st.activeWindow,
                 ),
             )
+        }
+        if (phase != SessionPhase.Connected && phase != SessionPhase.Paused) {
+            _liveStats.value = LiveStats()
         }
         if (cleared) {
             // Nothing shows this session any more: once it ends, only its service is left.
