@@ -67,7 +67,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             CallWindowProcW, GCLP_HBRBACKGROUND, GWLP_WNDPROC, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-            SetClassLongPtrW, SetWindowLongPtrW, WM_ERASEBKGND, WM_NCACTIVATE, WNDPROC,
+            SetClassLongPtrW, SetWindowLongPtrW, WM_ERASEBKGND, WM_NCACTIVATE, WM_SETTINGCHANGE, WNDPROC,
         },
     },
     core::{Interface, s},
@@ -128,6 +128,17 @@ unsafe extern "system" fn no_erase_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
     // title bar then always looks active too.
     if msg == WM_NCACTIVATE && theme::glass() {
         return unsafe { CallWindowProcW(proc_fn, hwnd, msg, WPARAM(1), lparam) };
+    }
+    // The app theme changed (light / dark): new frame, and a repaint draws
+    // the lobby in the new colours.
+    if msg == WM_SETTINGCHANGE && lparam.0 != 0 {
+        let what = unsafe { windows::core::PCWSTR(lparam.0 as *const u16).to_string() }.unwrap_or_default();
+        if what == "ImmersiveColorSet" && theme::refresh_light() {
+            theme::lobby_frame(hwnd);
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+        }
     }
     unsafe { CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam) }
 }
@@ -938,7 +949,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             .with_title(self.cfg.title)
             .with_inner_size(LogicalSize::new(self.cfg.inner_size[0], self.cfg.inner_size[1]))
             .with_min_inner_size(LogicalSize::new(self.cfg.min_inner_size[0], self.cfg.min_inner_size[1]))
-            .with_theme(Some(Theme::Dark))
+            .with_theme(Some(if theme::light() { Theme::Light } else { Theme::Dark }))
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).context("create lobby window")?);
 
@@ -949,6 +960,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
 
         install_no_erase(hwnd);
         theme::frame(hwnd, theme::CHROME);
+        theme::lobby_frame(hwnd);
         // Acrylic behind the window where the system has it; opaque otherwise.
         theme::backdrop(hwnd);
         theme::set_icon(hwnd);
@@ -969,7 +981,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             ViewportId::ROOT,
             event_loop,
             Some(window.scale_factor() as f32),
-            Some(Theme::Dark),
+            Some(if theme::light() { Theme::Light } else { Theme::Dark }),
             Some(renderer.max_texture_side()),
         );
 

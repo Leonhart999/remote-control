@@ -39,53 +39,214 @@ const fn hex(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
-/// White at `a`/255 over whatever is below, so a button or field looks
-/// right on every surface (side pane, rows, toasts).
-const fn veil(a: u8) -> Color32 {
-    Color32::from_rgba_premultiplied(a, a, a, a)
+/// `c` (0xRRGGBB) at opacity `a`, premultiplied.
+const fn rgba(c: u32, a: f32) -> Color32 {
+    Color32::from_rgba_premultiplied(
+        (((c >> 16) & 0xff) as f32 * a + 0.5) as u8,
+        (((c >> 8) & 0xff) as f32 * a + 0.5) as u8,
+        ((c & 0xff) as f32 * a + 0.5) as u8,
+        (255.0 * a + 0.5) as u8,
+    )
 }
 
-// ---- Glass: the window shows the system's acrylic backdrop ----
+/// A neutral overlay at `a`/255, so a button or field looks right on every
+/// surface: white over the dark theme, black (fainter) over the light one.
+fn veil(a: u8) -> Color32 {
+    if theme::light() {
+        Color32::from_black_alpha((a as f32 * 0.55).round() as u8)
+    } else {
+        Color32::from_rgba_premultiplied(a, a, a, a)
+    }
+}
+
+// ---- The two themes: the window shows the system's acrylic backdrop ----
 
 fn glass() -> bool {
     theme::glass()
 }
 
-/// `c` at opacity `a`, premultiplied.
-fn tinted(c: u32, a: f32) -> Color32 {
-    let c = hex(c);
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+/// One theme's colours, the demo's tokens (`docs/redesign/desktop.html`:
+/// `lobby7.css` over `desktop.css`), premultiplied. The lobby follows the
+/// app theme Windows uses ([`theme::light`]).
+#[allow(dead_code)] // Some tokens wait for the areas not restyled yet.
+struct Pal {
+    /// The window's tint over the backdrop (`--win-bg`).
+    tint: Color32,
+    /// The window where there is no backdrop.
+    solid: Color32,
+    text: Color32,
+    text2: Color32,
+    text3: Color32,
+    card: Color32,
+    fill: Color32,
+    fill_hover: Color32,
+    /// The light that follows the pointer over a card.
+    sheen: Color32,
+    field: Color32,
+    field_focus: Color32,
+    stroke: Color32,
+    sep: Color32,
+    /// A card's 1px rim: top left, a third in, bottom right.
+    rim_hi: Color32,
+    rim_mid: Color32,
+    rim_lo: Color32,
+    /// The small shadow under cards (`--sh-sm`).
+    shadow: Color32,
+    /// Menus, toasts and dialogs inside the window.
+    pop: Color32,
+    /// The side pane's selected line.
+    nav_ind: Color32,
+    /// The primary button, top to bottom (one colour in the dark theme).
+    btn_primary: Color32,
+    btn_primary_lo: Color32,
+    on_accent: Color32,
+    /// The inner top light of raised controls.
+    btn_rim: Color32,
+    /// A switch that is on, top to bottom; one that is off.
+    switch_on: Color32,
+    switch_on_lo: Color32,
+    switch_off: Color32,
+    green: Color32,
+    green_tint: Color32,
+    amber: Color32,
+    amber_text: Color32,
+    amber_tint: Color32,
+    red: Color32,
+    red_tint: Color32,
+    danger: Color32,
+    /// The dot of a device or relay that is not there.
+    gone: Color32,
+    /// The ring around a status dot.
+    dot_ring: Color32,
+    /// A card that asks to be remembered: warm, strong on the left.
+    ask: [Color32; 3],
+    ask_glow: Color32,
+    scrim: Color32,
+    /// The consent window.
+    dlg_solid: Color32,
+    dlg_edge: Color32,
+    /// Device pictures.
+    av: Color32,
 }
 
-/// How much of the window's tint, rgba(10,12,20,a), lies over the backdrop.
-const TINT_ALPHA: f32 = 0.62;
+static DARK: Pal = Pal {
+    tint: rgba(0x0a0c14, 0.62),
+    solid: hex(0x15171f),
+    text: hex(0xf5f5f7),
+    text2: rgba(0xebebf5, 0.64),
+    text3: rgba(0xebebf5, 0.40),
+    card: rgba(0xffffff, 0.05),
+    fill: rgba(0xffffff, 0.07),
+    fill_hover: rgba(0xffffff, 0.11),
+    sheen: rgba(0xffffff, 0.05),
+    field: rgba(0x000000, 0.30),
+    field_focus: rgba(0x000000, 0.40),
+    stroke: rgba(0xffffff, 0.08),
+    sep: rgba(0xffffff, 0.06),
+    rim_hi: rgba(0xffffff, 0.20),
+    rim_mid: rgba(0xffffff, 0.04),
+    rim_lo: rgba(0xffffff, 0.07),
+    shadow: rgba(0x000000, 0.35),
+    pop: rgba(0x282a34, 0.96),
+    nav_ind: rgba(0xffffff, 0.10),
+    btn_primary: hex(0xf2f2f4),
+    btn_primary_lo: hex(0xf2f2f4),
+    on_accent: hex(0x16171b),
+    btn_rim: rgba(0xffffff, 0.12),
+    switch_on: rgba(0xffffff, 0.44),
+    switch_on_lo: rgba(0xffffff, 0.28),
+    switch_off: rgba(0x000000, 0.26),
+    green: hex(0x30d158),
+    green_tint: rgba(0x30d158, 0.14),
+    amber: hex(0xffb340),
+    amber_text: hex(0xffc865),
+    amber_tint: rgba(0xffb340, 0.13),
+    red: hex(0xff453a),
+    red_tint: rgba(0xff453a, 0.16),
+    danger: hex(0xff6961),
+    gone: hex(0x5c5f6b),
+    dot_ring: rgba(0x10121a, 0.95),
+    ask: [rgba(0xffba40, 0.30), rgba(0xffaa32, 0.15), rgba(0xffa028, 0.06)],
+    ask_glow: rgba(0xffa028, 0.42),
+    scrim: rgba(0x020308, 0.48),
+    dlg_solid: hex(0x24252c),
+    dlg_edge: rgba(0xffffff, 0.10),
+    av: rgba(0xffffff, 0.10),
+};
 
-/// Selection, hover, focus: neutral white on the glass, the blue accent otherwise.
+static LIGHT: Pal = Pal {
+    tint: rgba(0xf8f9fc, 0.58),
+    solid: hex(0xeef0f4),
+    text: hex(0x1d1d1f),
+    text2: rgba(0x3c3c43, 0.72),
+    text3: rgba(0x3c3c43, 0.46),
+    card: rgba(0xffffff, 0.64),
+    fill: rgba(0xffffff, 0.62),
+    fill_hover: rgba(0xffffff, 0.92),
+    sheen: rgba(0xffffff, 0.90),
+    field: rgba(0xffffff, 0.55),
+    field_focus: rgba(0xffffff, 0.85),
+    stroke: rgba(0x000000, 0.075),
+    sep: rgba(0x3c3c43, 0.12),
+    rim_hi: rgba(0xffffff, 1.0),
+    rim_mid: rgba(0xffffff, 0.25),
+    rim_lo: rgba(0xffffff, 0.70),
+    shadow: rgba(0x282c36, 0.20),
+    pop: rgba(0xfcfcfe, 0.97),
+    nav_ind: rgba(0xffffff, 0.78),
+    btn_primary: hex(0x2c2d33),
+    btn_primary_lo: hex(0x1b1c20),
+    on_accent: hex(0xffffff),
+    btn_rim: rgba(0xffffff, 0.90),
+    switch_on: rgba(0x3c3e4a, 0.62),
+    switch_on_lo: rgba(0x2c2e38, 0.70),
+    switch_off: rgba(0x000000, 0.09),
+    green: hex(0x28b44c),
+    green_tint: rgba(0x34c759, 0.14),
+    amber: hex(0xff9500),
+    amber_text: hex(0xc26a00),
+    amber_tint: rgba(0xff9500, 0.12),
+    red: hex(0xff3b30),
+    red_tint: rgba(0xff3b30, 0.10),
+    danger: hex(0xe0352b),
+    gone: hex(0xaeaeb2),
+    dot_ring: rgba(0xffffff, 0.95),
+    ask: [rgba(0xffb020, 0.34), rgba(0xffb028, 0.16), rgba(0xffb028, 0.06)],
+    ask_glow: rgba(0xff9600, 0.32),
+    scrim: rgba(0xe4e5e9, 0.38),
+    dlg_solid: hex(0xfbfbfc),
+    dlg_edge: rgba(0x000000, 0.12),
+    av: rgba(0xffffff, 0.70),
+};
+
+/// The colours of the app theme Windows uses now.
+fn pal() -> &'static Pal {
+    if theme::light() { &LIGHT } else { &DARK }
+}
+
+/// Selection, hover, focus: neutral, the text's colour (no blue).
 fn accent() -> Color32 {
-    if glass() { Color32::WHITE } else { ACCENT_BLUE }
+    pal().text
 }
 
-/// Link-like text and icons: plain text colour on the glass (no blue).
+/// Link-like text and icons: the text's colour (no blue).
 fn link() -> Color32 {
-    if glass() { TEXT } else { LINK_BLUE }
+    pal().text
 }
 
-/// A fill that says how something is (red, amber, green): neutral on the
-/// glass, where status colours go only on dots and short text.
-fn status_fill(c: Color32, a: f32) -> Color32 {
-    if glass() { veil(13) } else { c.gamma_multiply(a) }
+/// A fill that says how something is (red, amber, green): neutral, the
+/// status colour goes only on dots and short text.
+fn status_fill(_c: Color32, _a: f32) -> Color32 {
+    veil(13)
 }
 
-/// Cards on the glass: white at 5%.
-const GLASS_CARD: Color32 = veil(13);
-
-/// Menus, dialogs and toasts: nearly opaque on the glass (no blur inside the window).
+/// Menus, dialogs and toasts.
 fn raised() -> Color32 {
-    if glass() { tinted(0x262832, 0.97) } else { RAISED }
+    pal().pop
 }
 
-/// The glass card's 1px rim: about 20% white at the top left, fading to
-/// about 7% (the demo's `linear-gradient(165deg, …)`, toned down).
+/// A card's 1px rim, the demo's `linear-gradient(165deg, rim-hi, rim-mid
+/// 30%, transparent 60%, rim-lo)`.
 fn rim(p: &egui::Painter, rect: Rect, radius: f32) {
     use egui::epaint::{CornerRadiusF32, PathShape, PathStroke, tessellator::path::rounded_rectangle};
     let mut points = Vec::new();
@@ -94,41 +255,18 @@ fn rim(p: &egui::Painter, rect: Rect, radius: f32) {
     let dir = vec2(a.sin(), -a.cos());
     let len = (rect.width() * dir.x.abs() + rect.height() * dir.y.abs()).max(1.0);
     let center = rect.center();
-    const STOPS: [(f32, f32); 3] = [(0.0, 0.20), (0.35, 0.07), (1.0, 0.07)];
+    let c = pal();
+    let stops = [(0.0, c.rim_hi), (0.3, c.rim_mid), (0.6, Color32::TRANSPARENT), (1.0, c.rim_lo)];
     let stroke = PathStroke::new_uv(1.0, move |_, pos| {
         let t = ((pos - center).dot(dir) / len + 0.5).clamp(0.0, 1.0);
-        let i = STOPS.iter().position(|s| s.0 >= t).unwrap_or(STOPS.len() - 1).max(1);
-        let (t0, a0) = STOPS[i - 1];
-        let (t1, a1) = STOPS[i];
+        let i = stops.iter().position(|s| s.0 >= t).unwrap_or(stops.len() - 1).max(1);
+        let (t0, c0) = stops[i - 1];
+        let (t1, c1) = stops[i];
         let k = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
-        veil(((a0 + (a1 - a0) * k) * 255.0).round() as u8)
+        c0.lerp_to_gamma(c1, k)
     });
     p.add(egui::Shape::Path(PathShape { points, closed: true, fill: Color32::TRANSPARENT, stroke }));
 }
-
-/// The content area on the right.
-const BG: Color32 = hex(theme::LAYER);
-/// The side pane on the left; the title bar has the same colour.
-const PANE: Color32 = hex(theme::CHROME);
-const CARD: Color32 = hex(theme::CARD);
-const RAISED: Color32 = hex(theme::RAISED);
-const BORDER: Color32 = hex(theme::BORDER);
-const TEXT: Color32 = hex(theme::TEXT);
-const DIM: Color32 = hex(theme::DIM);
-/// Hints in empty fields.
-const FAINT: Color32 = hex(0x6b6f77);
-const GREEN: Color32 = hex(0x3fb950);
-const AMBER: Color32 = hex(0xd29922);
-/// Amber text, lighter than the amber of dots and bars.
-const AMBER_TEXT: Color32 = hex(0xe3b34a);
-const RED: Color32 = hex(0xe5534b);
-/// Text of buttons that end or delete something.
-const DANGER: Color32 = hex(0xff8a83);
-const ACCENT_BLUE: Color32 = hex(theme::ACCENT);
-/// Text in the accent's colour, readable on the dark surfaces.
-const LINK_BLUE: Color32 = hex(0x8db6f0);
-/// The dot of a device or relay that is not there.
-const GONE: Color32 = hex(0x5a5e66);
 /// Corners of buttons and text fields.
 const CONTROL_RADIUS: u8 = 6;
 /// Corners of the cards that hold rows and settings.
@@ -268,6 +406,9 @@ impl NetCheck {
     }
 
     fn start(&self, ctx: &egui::Context, input: crate::doctor::DoctorInput) {
+        if super::backend::PREVIEW {
+            return;
+        }
         let gen_id = {
             let mut sh = self.shared.lock().unwrap();
             sh.gen_id += 1;
@@ -304,6 +445,9 @@ impl NetCheck {
     }
 
     fn start_fix(&self, ctx: &egui::Context, action: crate::doctor::FixAction, label: String) {
+        if super::backend::PREVIEW {
+            return;
+        }
         {
             let mut sh = self.shared.lock().unwrap();
             if sh.fixing.is_some() {
@@ -371,6 +515,11 @@ impl SelfUpdate {
     }
 
     fn start_check(&self, ctx: &egui::Context) {
+        if super::backend::PREVIEW {
+            self.fail(tr("预览版不检查更新", "The preview does not check for updates").into());
+            ctx.request_repaint();
+            return;
+        }
         {
             let mut s = self.state.lock().unwrap();
             if matches!(*s, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(_)) {
@@ -478,7 +627,8 @@ pub struct App {
 pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
     host::run(
         host::Config {
-            title: "Remote Control",
+            // The preview's own title: nothing that looks for the real lobby's window finds it.
+            title: if super::backend::PREVIEW { "Remote Control 预览" } else { "Remote Control" },
             inner_size: [920.0, 600.0],
             min_inner_size: [720.0, 460.0],
             hidden,
@@ -566,26 +716,47 @@ fn setup(ctx: &egui::Context) {
     icons.extend(regular);
     fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
     ctx.set_fonts(fonts);
-    // Dark whatever the system uses, and winit keeps the frame's caption
-    // buttons dark too when the system theme changes.
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
-    let mut v = egui::Visuals::dark();
-    let g = glass();
-    v.panel_fill = if g { Color32::TRANSPARENT } else { PANE };
-    v.window_fill = raised();
-    v.window_stroke = Stroke::new(1.0, if g { veil(24) } else { BORDER });
+    apply_theme(ctx);
+    // winit emits 1.0 LineDelta per wheel notch regardless of Windows' scroll-lines
+    // setting, and egui's 40pt default is ~2.5x slower than native Windows scrolling.
+    let mut lines: u32 = 3;
+    // SAFETY: `lines` is a valid out-pointer for a `u32` as required by `SPI_GETWHEELSCROLLLINES`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&raw mut lines).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() {
+        lines = 3;
+    }
+    let speed = if lines == u32::MAX { 400.0 } else { (lines as f32) * 36.0 };
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = speed);
+}
+
+/// The egui style in the app theme Windows uses now; again when it changes.
+fn apply_theme(ctx: &egui::Context) {
+    let light = theme::light();
+    let which = if light { egui::Theme::Light } else { egui::Theme::Dark };
+    ctx.set_theme(which);
+    let c = pal();
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.panel_fill = Color32::TRANSPARENT;
+    v.window_fill = c.pop;
+    v.window_stroke = Stroke::new(1.0, c.stroke);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(8);
-    v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(115) };
-    v.popup_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(115) };
-    v.extreme_bg_color = if g { Color32::from_black_alpha(56) } else { hex(theme::CHROME) };
-    v.text_edit_bg_color = Some(if g { Color32::from_black_alpha(56) } else { veil(10) });
+    v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
+    v.popup_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
+    v.extreme_bg_color = c.field;
+    v.text_edit_bg_color = Some(c.field);
     v.faint_bg_color = veil(6);
-    v.selection.bg_fill = if g { veil(60) } else { accent().gamma_multiply(0.5) };
+    v.selection.bg_fill = veil(60);
     // Also the outline of the text field that has the focus.
-    v.selection.stroke = Stroke::new(1.0, if g { veil(150) } else { accent() });
-    v.override_text_color = Some(TEXT);
+    v.selection.stroke = Stroke::new(1.0, veil(150));
+    v.override_text_color = Some(c.text);
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = v.panel_fill;
     w.noninteractive.weak_bg_fill = v.panel_fill;
@@ -597,11 +768,11 @@ fn setup(ctx: &egui::Context) {
         state.weak_bg_fill = veil(fill);
         state.bg_fill = veil(fill + 10);
         state.bg_stroke = Stroke::new(1.0, veil(stroke));
-        state.fg_stroke = Stroke::new(1.5, TEXT);
+        state.fg_stroke = Stroke::new(1.5, c.text);
         state.corner_radius = CornerRadius::same(CONTROL_RADIUS);
         state.expansion = 0.0;
     }
-    ctx.style_mut_of(egui::Theme::Dark, |s| {
+    ctx.style_mut_of(which, |s| {
         s.visuals = v;
         s.spacing.item_spacing = Vec2::new(10.0, 8.0);
         s.spacing.button_padding = Vec2::new(12.0, 6.0);
@@ -620,23 +791,6 @@ fn setup(ctx: &egui::Context) {
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
     });
-    // winit emits 1.0 LineDelta per wheel notch regardless of Windows' scroll-lines
-    // setting, and egui's 40pt default is ~2.5x slower than native Windows scrolling.
-    let mut lines: u32 = 3;
-    // SAFETY: `lines` is a valid out-pointer for a `u32` as required by `SPI_GETWHEELSCROLLLINES`.
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
-            0,
-            Some((&raw mut lines).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    if ok.is_err() {
-        lines = 3;
-    }
-    let speed = if lines == u32::MAX { 400.0 } else { (lines as f32) * 36.0 };
-    ctx.options_mut(|o| o.input_options.line_scroll_speed = speed);
 }
 
 fn bold(size: f32) -> FontId {
@@ -755,46 +909,25 @@ impl<'a> Btn<'a> {
         let down = on && r.is_pointer_button_down_on();
         let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), hot, 0.12);
         let none = Color32::TRANSPARENT;
-        let gl = glass();
+        let c = pal();
         let (fill, edge, text) = match self.look {
-            Look::Normal if self.color == Some(GREEN) && gl => (veil(22), veil(18), GREEN),
-            Look::Normal if self.color == Some(GREEN) => (GREEN.gamma_multiply(0.11), GREEN.gamma_multiply(0.28), GREEN),
-            Look::Normal if gl => (
+            Look::Normal if self.color == Some(c.green) => (veil(22), veil(18), c.green),
+            Look::Normal => (
                 if down { veil(16) } else { veil(22).lerp_to_gamma(veil(36), ht) },
                 veil(18).lerp_to_gamma(veil(30), ht),
-                TEXT,
+                c.text,
             ),
-            Look::Normal => (
-                if down { veil(10) } else { veil(16).lerp_to_gamma(veil(26), ht) },
-                veil(13).lerp_to_gamma(veil(24), ht),
-                TEXT,
-            ),
-            // Flat light button with dark text: no gradient, no glow.
-            Look::Primary if gl => (
-                if down { hex(0xe2e2e6) } else { hex(0xf2f2f4).lerp_to_gamma(Color32::WHITE, ht) },
-                none,
-                hex(0x16171b),
-            ),
+            // Flat, no glow: light on the dark theme, dark on the light one.
             Look::Primary => (
-                if down {
-                    hex(theme::ACCENT_PRESSED)
-                } else {
-                    accent().lerp_to_gamma(hex(theme::ACCENT_HOVER), ht)
-                },
+                if down { c.btn_primary_lo } else { c.btn_primary.lerp_to_gamma(c.btn_primary_lo, 0.5 * ht) },
                 none,
-                Color32::WHITE,
+                c.on_accent,
             ),
-            Look::Soft if !on => (veil(10), none, DIM),
-            Look::Soft if gl => (if down { veil(20) } else { veil(26).lerp_to_gamma(veil(41), ht) }, veil(18), TEXT),
-            Look::Soft => (
-                accent().gamma_multiply(if down { 0.14 } else { 0.16 + 0.10 * ht }),
-                none,
-                link().lerp_to_gamma(hex(0xb5d0f7), ht),
-            ),
-            Look::Ghost => (veil(if down { 10 } else { 16 }).gamma_multiply(ht), none, DIM.lerp_to_gamma(TEXT, ht)),
-            Look::Danger if gl => (if down { veil(14) } else { veil(18).lerp_to_gamma(veil(30), ht) }, veil(16), DANGER),
-            Look::Danger => (RED.gamma_multiply(if down { 0.14 } else { 0.16 + 0.10 * ht }), none, DANGER),
-            Look::Link => (accent().gamma_multiply(if gl { 0.10 } else { 0.14 } * ht), none, link()),
+            Look::Soft if !on => (veil(10), none, c.text2),
+            Look::Soft => (if down { veil(20) } else { veil(26).lerp_to_gamma(veil(41), ht) }, veil(18), c.text),
+            Look::Ghost => (veil(if down { 10 } else { 16 }).gamma_multiply(ht), none, c.text2.lerp_to_gamma(c.text, ht)),
+            Look::Danger => (if down { veil(14) } else { veil(18).lerp_to_gamma(veil(30), ht) }, veil(16), c.danger),
+            Look::Link => (veil(26).gamma_multiply(ht), none, link()),
         };
         let text = self.color.unwrap_or(text);
         let fade = if on || self.look == Look::Soft { 1.0 } else { 0.4 };
@@ -818,13 +951,13 @@ fn icon_button(ui: &mut egui::Ui, c: char, size: f32, icon: f32, name: &str, red
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
     let hot = r.hovered() || r.has_focus();
     if hot {
-        let fill = if red { status_fill(RED, 0.16) } else { veil(16) };
+        let fill = if red { status_fill(pal().red, 0.16) } else { veil(16) };
         ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
     }
     let color = match (hot, red) {
-        (true, true) => DANGER,
-        (true, false) => TEXT,
-        _ => DIM,
+        (true, true) => pal().danger,
+        (true, false) => pal().text,
+        _ => pal().text2,
     };
     glyph(ui.painter(), rect.center(), c, icon, color);
     r.on_hover_text(name)
@@ -844,20 +977,13 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, name: &str) -> egui::
     let hot = enabled && r.hovered();
     let down = enabled && r.is_pointer_button_down_on();
     let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), hot, 0.12);
-    let (ring, fill, knob) = if glass() {
-        // 演示：打开 = 透亮的玻璃轨道，关闭 = 压暗的轨道，滑块一直是白色。
-        (
-            veil(26).lerp_to_gamma(veil(40), ht).lerp_to_gamma(veil(56), t),
-            Color32::from_black_alpha(66).lerp_to_gamma(veil(92), t),
-            hex(0xe6e7ea).lerp_to_gamma(Color32::WHITE, t),
-        )
-    } else {
-        (
-            veil(115).lerp_to_gamma(veil(179), ht).lerp_to_gamma(accent(), t),
-            Color32::TRANSPARENT.lerp_to_gamma(accent(), t),
-            hex(0xc9cbd0).lerp_to_gamma(Color32::WHITE, t),
-        )
-    };
+    // On: a bright glass track; off: a darkened one; the knob stays white.
+    let c = pal();
+    let (ring, fill, knob) = (
+        veil(26).lerp_to_gamma(veil(40), ht).lerp_to_gamma(veil(56), t),
+        c.switch_off.lerp_to_gamma(c.switch_on.lerp_to_gamma(c.switch_on_lo, 0.5), t),
+        hex(0xe6e7ea).lerp_to_gamma(Color32::WHITE, t),
+    );
     ui.painter().rect(rect, 10.0, fill.gamma_multiply(fade), Stroke::new(1.0, ring.gamma_multiply(fade)), StrokeKind::Inside);
     let radius = 6.0 + 0.8 * ht;
     let stretch = if down { 3.0 } else { 0.0 };
@@ -910,16 +1036,13 @@ enum Lead {
 /// A banner: what is going on now, with its buttons.
 fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl FnOnce(&mut egui::Ui)) {
     let (base, fg) = match tint {
-        Tint::Red => (RED, DANGER),
+        Tint::Red => (pal().red, pal().danger),
         Tint::Blue => (accent(), link()),
-        Tint::Amber => (AMBER, AMBER_TEXT),
+        Tint::Amber => (pal().amber, pal().amber_text),
     };
-    // On the glass the banner is a neutral card: the colour stays on the icon.
-    let (fill, edge) = if glass() {
-        (veil(13), veil(20))
-    } else {
-        (base.gamma_multiply(if matches!(tint, Tint::Red) { 0.12 } else { 0.10 }), base.gamma_multiply(0.24))
-    };
+    // A neutral card: the colour stays on the icon.
+    let (fill, edge) = (veil(13), veil(20));
+    let _ = base;
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, edge))
@@ -947,7 +1070,7 @@ fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl F
             }
             let text_x = full.left() + 18.0 + 12.0;
             let label_w = (btn_left - text_x).max(40.0);
-            let g_h = ui.painter().layout(text.to_string(), font(14.0), TEXT, label_w).size().y;
+            let g_h = ui.painter().layout(text.to_string(), font(14.0), pal().text, label_w).size().y;
             let top_pad = ((32.0 - g_h) / 2.0).max(0.0);
             let mut left = ui.new_child(
                 UiBuilder::new().max_rect(Rect::from_min_size(pos2(text_x, full.top() + top_pad), vec2(label_w, f32::INFINITY))),
@@ -970,7 +1093,7 @@ fn section_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right: 
         ui.add_space(4.0);
         ui.label(RichText::new(title).font(bold(13.0)));
         if let Some(n) = note {
-            ui.label(RichText::new(n).size(12.0).color(DIM));
+            ui.label(RichText::new(n).size(12.0).color(pal().text2));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), right);
     });
@@ -982,35 +1105,21 @@ fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
 }
 
 fn group_highlighted(ui: &mut egui::Ui, hi: f32, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    if glass() {
-        // Glass card: white 6% (brighter while highlighted) and the rim on top of the rows.
-        let r = Frame::new()
-            .fill(GLASS_CARD.lerp_to_gamma(veil(30), hi))
-            .corner_radius(GROUP_RADIUS)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.0;
-                add(ui);
-            })
-            .response;
-        rim(ui.painter(), r.rect, GROUP_RADIUS as f32);
-        if hi > 0.0 {
-            ui.painter().rect_stroke(r.rect, GROUP_RADIUS, Stroke::new(1.0 + 0.5 * hi, veil((150.0 * hi) as u8)), StrokeKind::Inside);
-        }
-        return r;
-    }
-    let fill = if hi > 0.0 { CARD.lerp_to_gamma(accent(), 0.10 * hi) } else { CARD };
-    let stroke = if hi > 0.0 { Stroke::new(1.0 + 0.5 * hi, veil(8).lerp_to_gamma(accent(), hi)) } else { Stroke::new(1.0, veil(8)) };
-    Frame::new()
-        .fill(fill)
+    // A glass card (brighter while highlighted) with the rim on top of its lines.
+    let r = Frame::new()
+        .fill(pal().card.lerp_to_gamma(veil(30), hi))
         .corner_radius(GROUP_RADIUS)
-        .stroke(stroke)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             add(ui);
         })
-        .response
+        .response;
+    rim(ui.painter(), r.rect, GROUP_RADIUS as f32);
+    if hi > 0.0 {
+        ui.painter().rect_stroke(r.rect, GROUP_RADIUS, Stroke::new(1.0 + 0.5 * hi, veil((150.0 * hi) as u8)), StrokeKind::Inside);
+    }
+    r
 }
 
 /// One line of a settings card: an icon (or a dot), a title, a line under
@@ -1039,7 +1148,7 @@ impl<'a> Item<'a> {
     }
 
     fn desc(mut self, d: &'a str) -> Self {
-        self.desc = Some((d, DIM));
+        self.desc = Some((d, pal().text2));
         self
     }
 
@@ -1065,7 +1174,7 @@ impl<'a> Item<'a> {
         let indent = 34.0;
         let text_w = (w - 2.0 * PAD.x - right_w - indent).max(160.0);
         let fade = if self.enabled { 1.0 } else { 0.45 };
-        let title = ui.painter().layout(self.title.to_string(), self.title_font, TEXT.gamma_multiply(fade), text_w);
+        let title = ui.painter().layout(self.title.to_string(), self.title_font, pal().text.gamma_multiply(fade), text_w);
         let title_w = title.size().x;
         let title_h = title.size().y;
         let desc = self.desc.map(|(d, c)| {
@@ -1088,13 +1197,13 @@ impl<'a> Item<'a> {
         let y = rect.center().y - text_h / 2.0;
         let lead_at = pos2(x + 10.0, rect.center().y);
         match self.lead {
-            Lead::Icon(c) => glyph(p, lead_at, c, 18.0, DIM.gamma_multiply(fade)),
+            Lead::Icon(c) => glyph(p, lead_at, c, 18.0, pal().text2.gamma_multiply(fade)),
             Lead::Dot(c) => {
                 p.circle_filled(lead_at, 3.5, c.gamma_multiply(fade));
             }
-            Lead::Spin => spin(ui, lead_at, 6.0, 1.5, DIM),
+            Lead::Spin => spin(ui, lead_at, 6.0, 1.5, pal().text2),
         }
-        p.galley(pos2(x + indent, y), title, TEXT);
+        p.galley(pos2(x + indent, y), title, pal().text);
         if let Some((tag, bg, fg)) = self.title_badge {
             let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg.gamma_multiply(fade));
             let bw = g.size().x + 12.0;
@@ -1105,7 +1214,7 @@ impl<'a> Item<'a> {
             p.galley(pos2(bx + 6.0, by + (bh - g.size().y) / 2.0), g, fg);
         }
         if let Some(g) = desc {
-            p.galley(pos2(x + indent, y + title_h + 1.0), g, DIM);
+            p.galley(pos2(x + indent, y + title_h + 1.0), g, pal().text2);
         }
         let right_rect = Rect::from_min_max(pos2(rect.right() - PAD.x - right_w, rect.top()), pos2(rect.right() - PAD.x, rect.bottom()));
         ui.scope_builder(UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
@@ -1130,21 +1239,21 @@ fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -
     let hot_t = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.12);
     let p = ui.painter();
     // On the glass: a neutral slider (white 10%, hover 4%), no blue bar.
-    let alpha = if glass() { (26.0 * on_t).max(10.0 * hot_t) } else { (16.0 * on_t).max(10.0 * hot_t) }.round() as u8;
+    let alpha = (26.0 * on_t).max(10.0 * hot_t).round() as u8;
     if alpha > 0 {
         p.rect_filled(rect, CONTROL_RADIUS, veil(alpha));
     }
-    if on_t > 0.02 && !glass() {
+    if false {
         let half = 8.0 * on_t;
         let cy = rect.center().y;
         let bar = Rect::from_min_max(pos2(rect.left(), cy - half), pos2(rect.left() + 3.0, cy + half));
         p.rect_filled(bar, 2.0, accent().gamma_multiply(on_t));
     }
-    let ic_color = DIM.lerp_to_gamma(TEXT, on_t.max(hot_t * 0.7));
+    let ic_color = pal().text2.lerp_to_gamma(pal().text, on_t.max(hot_t * 0.7));
     glyph(p, pos2(rect.left() + 20.0, rect.center().y), c, 16.0, ic_color);
-    p.text(pos2(rect.left() + 40.0, rect.center().y), Align2::LEFT_CENTER, text, font(14.0), TEXT);
+    p.text(pos2(rect.left() + 40.0, rect.center().y), Align2::LEFT_CENTER, text, font(14.0), pal().text);
     if let Some(n) = count {
-        p.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, n.to_string(), font(12.0), DIM);
+        p.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, n.to_string(), font(12.0), pal().text2);
     }
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1166,12 +1275,12 @@ fn menu_item_enabled(
     let t = if enabled { ui.ctx().animate_bool_with_time(r.id, ui.rect_contains_pointer(rect), 0.1) } else { 0.0 };
     let p = ui.painter();
     if t > 0.0 {
-        let fill = if danger && !glass() { RED.gamma_multiply(0.16 * t) } else { veil(16).gamma_multiply(t) };
+        let fill = veil(16).gamma_multiply(t);
         p.rect_filled(rect, CONTROL_RADIUS, fill);
     }
-    let color = if !enabled { FAINT } else if danger { DANGER } else { TEXT };
+    let color = if !enabled { pal().text3 } else if danger { pal().danger } else { pal().text };
     if let Some(c) = icon {
-        let ic_color = if !enabled { FAINT } else if danger { DANGER } else { DIM };
+        let ic_color = if !enabled { pal().text3 } else if danger { pal().danger } else { pal().text2 };
         glyph(p, pos2(rect.left() + 18.0, rect.center().y), c, 14.0, ic_color);
     }
     let g = p.layout_no_wrap(text.to_string(), font(14.0), color);
@@ -1179,10 +1288,10 @@ fn menu_item_enabled(
     let w = g.size().x;
     p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, color);
     if let Some(s) = sub {
-        p.text(pos2(x + w + 8.0, rect.center().y), Align2::LEFT_CENTER, s, font(12.0), if enabled { DIM } else { FAINT });
+        p.text(pos2(x + w + 8.0, rect.center().y), Align2::LEFT_CENTER, s, font(12.0), if enabled { pal().text2 } else { pal().text3 });
     }
     if tick {
-        glyph(p, pos2(rect.right() - 16.0, rect.center().y), ic::CHECK, 12.0, if enabled { link() } else { FAINT });
+        glyph(p, pos2(rect.right() - 16.0, rect.center().y), ic::CHECK, 12.0, if enabled { link() } else { pal().text3 });
     }
     if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
 }
@@ -1198,7 +1307,7 @@ fn menu_sep(ui: &mut egui::Ui) {
 
 fn menu_head(ui: &mut egui::Ui, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, text, font(12.0), DIM);
+    ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, text, font(12.0), pal().text2);
 }
 
 fn ago(s: u64) -> String {
@@ -1227,12 +1336,12 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
                 "Requests to connect as a trusted device. Agree so both sides can connect anytime",
             )
             .into(),
-            AMBER_TEXT,
+            pal().amber_text,
             false,
         );
     }
     match session {
-        Some(SessionInfo { state: SessionState::Connecting, .. }) => return (tr("正在连接…", "Connecting…").into(), DIM, true),
+        Some(SessionInfo { state: SessionState::Connecting, .. }) => return (tr("正在连接…", "Connecting…").into(), pal().text2, true),
         Some(SessionInfo { state: SessionState::Waiting, since }) => {
             let left = 30u64.saturating_sub(since.elapsed().as_secs());
             let s = if is_en() {
@@ -1246,16 +1355,16 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
             } else {
                 "等待对方确认".into()
             };
-            return (s, DIM, true);
+            return (s, pal().text2, true);
         }
         Some(SessionInfo { state: SessionState::Connected, .. }) => return (tr("控制中", "Controlling").into(), link(), false),
         Some(SessionInfo { state: SessionState::Paused, .. }) => {
-            return (tr("控制中 · 画面暂停", "Controlling · Video paused").into(), AMBER_TEXT, false);
+            return (tr("控制中 · 画面暂停", "Controlling · Video paused").into(), pal().amber_text, false);
         }
         None => {}
     }
     if d.ask == Ask::Out {
-        return (tr("等待对方确认", "Waiting for acceptance").into(), DIM, true);
+        return (tr("等待对方确认", "Waiting for acceptance").into(), pal().text2, true);
     }
     let via = match d.met.as_str() {
         _ if d.listed => "",
@@ -1276,22 +1385,22 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
             } else {
                 format!("在线 · {:.0} ms{way}", rtt_ms.max(1.0))
             };
-            (label, DIM, false)
+            (label, pal().text2, false)
         }
-        Status::Checking => (tr("正在连接…", "Connecting…").into(), DIM, true),
-        Status::Offline => (tr("离线", "Offline").into(), DIM, false),
-        Status::Unreachable => (tr("无法连接", "Unable to connect").into(), AMBER_TEXT, false),
-        Status::Refused(r) => (meet::refusal_text(r).into(), AMBER_TEXT, false),
+        Status::Checking => (tr("正在连接…", "Connecting…").into(), pal().text2, true),
+        Status::Offline => (tr("离线", "Offline").into(), pal().text2, false),
+        Status::Unreachable => (tr("无法连接", "Unable to connect").into(), pal().amber_text, false),
+        Status::Refused(r) => (meet::refusal_text(r).into(), pal().amber_text, false),
     };
     (format!("{s}{via}"), color, busy)
 }
 
 fn tone_look(t: Tone) -> (char, Color32) {
     match t {
-        Tone::Ok => (ic::OK, GREEN),
+        Tone::Ok => (ic::OK, pal().green),
         Tone::Info => (ic::INFO, link()),
-        Tone::Warn => (ic::WARN, AMBER),
-        Tone::Err => (ic::ERR, DANGER),
+        Tone::Warn => (ic::WARN, pal().amber),
+        Tone::Err => (ic::ERR, pal().danger),
     }
 }
 
@@ -1308,17 +1417,16 @@ fn short_host(urls: &str) -> String {
 }
 
 impl host::LobbyApp for App {
-    /// What shows around the content area's round corner; on the glass, the
-    /// window's tint over the backdrop, premultiplied.
+    /// Under everything: the window's tint over the backdrop, or its solid
+    /// colour where there is none; premultiplied.
     fn clear_color(&self) -> [f32; 4] {
-        if glass() {
-            let a = TINT_ALPHA;
-            return [10.0 / 255.0 * a, 12.0 / 255.0 * a, 20.0 / 255.0 * a, a];
-        }
-        PANE.to_normalized_gamma_f32()
+        if glass() { pal().tint } else { pal().solid }.to_normalized_gamma_f32()
     }
 
     fn on_close(&mut self, _ctx: &egui::Context) {
+        if super::backend::PREVIEW {
+            std::process::exit(0);
+        }
         self.hide_to_tray();
     }
 
@@ -1328,6 +1436,12 @@ impl host::LobbyApp for App {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Windows switched between light and dark since the last frame.
+        static STYLED_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let light = theme::light();
+        if STYLED_LIGHT.swap(light, std::sync::atomic::Ordering::Relaxed) != light || ctx.theme() != if light { egui::Theme::Light } else { egui::Theme::Dark } {
+            apply_theme(&ctx);
+        }
         let snap = self.b.snap();
         self.host_only = snap.host_only;
         self.take_notices(&snap);
@@ -1370,12 +1484,12 @@ impl host::LobbyApp for App {
         if self.page != Page::Devices {
             self.renaming = None;
         }
-        let gl = glass();
+
         egui::Panel::left("me")
             .resizable(false)
             .show_separator_line(false)
             .exact_size(236.0)
-            .frame(Frame::new().fill(if gl { Color32::TRANSPARENT } else { PANE }).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 14 }))
+            .frame(Frame::new().inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 14 }))
             .show(ui, |ui| self.left(ui, &snap));
         // The content area lies on the pane like a sheet: round where it
         // meets the pane and the title bar, with a faint edge there. It runs
@@ -1383,9 +1497,9 @@ impl host::LobbyApp for App {
         // on the left and at the top. On the glass there is no sheet: the
         // cards lie on the window's tint (the demo, `lobby7.css`).
         let layer = Frame::new()
-            .fill(if gl { Color32::TRANSPARENT } else { BG })
+            .fill(Color32::TRANSPARENT)
             .corner_radius(CornerRadius { nw: 8, ne: 0, sw: 0, se: 0 })
-            .stroke(if gl { Stroke::NONE } else { Stroke::new(1.0, veil(12)) })
+            .stroke(Stroke::NONE)
             .outer_margin(Margin { left: 0, right: -2, top: 0, bottom: -2 })
             .inner_margin(Margin { left: 27, right: 9, top: 1, bottom: 0 });
         let page_t = match self.page_anim {
@@ -1650,24 +1764,24 @@ impl App {
             p.rect_filled(rect, 8.0, veil((12.0 * me_ht).round() as u8));
         }
         let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
-        p.rect_filled(av, 10.0, accent().gamma_multiply(if glass() { 0.10 } else { 0.16 }));
+        p.rect_filled(av, 10.0, accent().gamma_multiply(0.10));
         glyph(p, av.center(), ic::DESKTOP, 20.0, link());
         let x = av.right() + 12.0;
         let name = if snap.name.is_empty() { "…" } else { &snap.name };
-        let g = one_line(ui, name, bold(16.0), TEXT, rect.right() - x - 8.0);
+        let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
         let top = av.center().y - (g.size().y + 17.0) / 2.0;
         let gh = g.size().y;
-        ui.painter().galley(pos2(x, top), g, TEXT);
+        ui.painter().galley(pos2(x, top), g, pal().text);
         let (dot, state) = if snap.me.is_empty() {
-            (GONE, tr("本机 · 正在启动", "This PC · Starting"))
+            (pal().gone, tr("本机 · 正在启动", "This PC · Starting"))
         } else if snap.host_only {
-            (GREEN, tr("本机 · 在线 · 只被控", "Online · Host Only"))
+            (pal().green, tr("本机 · 在线 · 只被控", "Online · Host Only"))
         } else {
-            (GREEN, tr("本机 · 在线", "This PC · Online"))
+            (pal().green, tr("本机 · 在线", "This PC · Online"))
         };
         let y = top + gh + 9.0;
         ui.painter().circle_filled(pos2(x + 3.5, y), 3.5, dot);
-        ui.painter().text(pos2(x + 13.0, y), Align2::LEFT_CENTER, state, font(12.0), DIM);
+        ui.painter().text(pos2(x + 13.0, y), Align2::LEFT_CENTER, state, font(12.0), pal().text2);
         if me_resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tr("点击前往设置修改设备名称", "Click to change device name in Settings"))
@@ -1695,14 +1809,15 @@ impl App {
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理自建中转", "Manage private relays")));
                 let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.14);
                 let p = ui.painter();
-                if glass() {
-                    p.rect_filled(card, 10.0, GLASS_CARD.lerp_to_gamma(veil(36), ht));
+                {
+                    p.rect_filled(card, 10.0, pal().card.lerp_to_gamma(veil(36), ht));
                     rim(p, card, 10.0);
-                } else if ht > 0.0 {
+                }
+                if false {
                     p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
                 }
                 let head_y = card.top() + 8.0 + 9.0;
-                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("自建中转", "Private Relays"), font(12.0), DIM);
+                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("自建中转", "Private Relays"), font(12.0), pal().text2);
                 if ht > 0.02 {
                     p.text(
                         pos2(card.right() - 8.0, head_y),
@@ -1716,21 +1831,21 @@ impl App {
                 for relay in &relays {
                     let row_rect = Rect::from_min_size(pos2(card.left(), ry), vec2(card.width(), 22.0));
                     let (color, state) = match relay.state.as_str() {
-                        "home" => (GREEN, tr("首选 · 已连接", "Primary · Connected")),
-                        "on" => (GREEN, tr("已连接", "Connected")),
-                        "pdown" => (AMBER, tr("首选不可用", "Primary down")),
-                        "down" => (AMBER, tr("未连接", "Not connected")),
-                        "fail" => (AMBER, tr("连接失败", "Unreachable")),
-                        _ => (GONE, "…"),
+                        "home" => (pal().green, tr("首选 · 已连接", "Primary · Connected")),
+                        "on" => (pal().green, tr("已连接", "Connected")),
+                        "pdown" => (pal().amber, tr("首选不可用", "Primary down")),
+                        "down" => (pal().amber, tr("未连接", "Not connected")),
+                        "fail" => (pal().amber, tr("连接失败", "Unreachable")),
+                        _ => (pal().gone, "…"),
                     };
                     let p = ui.painter();
                     p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, color);
-                    let right = p.layout_no_wrap(state.to_string(), font(12.0), DIM);
+                    let right = p.layout_no_wrap(state.to_string(), font(12.0), pal().text2);
                     let rw = right.size().x;
-                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, DIM);
-                    let host = one_line(ui, &short_host(&relay.url), font(12.0), TEXT, row_rect.width() - 23.0 - rw - 16.0);
+                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, pal().text2);
+                    let host = one_line(ui, &short_host(&relay.url), font(12.0), pal().text, row_rect.width() - 23.0 - rw - 16.0);
                     let hy = row_rect.center().y - host.size().y / 2.0;
-                    ui.painter().galley(pos2(row_rect.left() + 23.0, hy), host, TEXT);
+                    ui.painter().galley(pos2(row_rect.left() + 23.0, hy), host, pal().text);
                     ry += 22.0;
                 }
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1749,14 +1864,15 @@ impl App {
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理虚拟屏", "Manage virtual displays")));
                 let ht = ui.ctx().animate_bool_with_time(r.id.with("vdhot"), r.hovered(), 0.14);
                 let p = ui.painter();
-                if glass() {
-                    p.rect_filled(card, 10.0, GLASS_CARD.lerp_to_gamma(veil(36), ht));
+                {
+                    p.rect_filled(card, 10.0, pal().card.lerp_to_gamma(veil(36), ht));
                     rim(p, card, 10.0);
-                } else if ht > 0.0 {
+                }
+                if false {
                     p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
                 }
                 let head_y = card.top() + 8.0 + 9.0;
-                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("虚拟屏", "Virtual Displays"), font(12.0), DIM);
+                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("虚拟屏", "Virtual Displays"), font(12.0), pal().text2);
                 if ht > 0.02 {
                     p.text(
                         pos2(card.right() - 8.0, head_y),
@@ -1773,12 +1889,12 @@ impl App {
                     let res = format!("{}×{}", vd.width, vd.height);
                     let p = ui.painter();
                     p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, accent());
-                    let right = p.layout_no_wrap(res, font(12.0), DIM);
+                    let right = p.layout_no_wrap(res, font(12.0), pal().text2);
                     let rw = right.size().x;
-                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, DIM);
-                    let label = one_line(ui, &name, font(12.0), TEXT, row_rect.width() - 23.0 - rw - 16.0);
+                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, pal().text2);
+                    let label = one_line(ui, &name, font(12.0), pal().text, row_rect.width() - 23.0 - rw - 16.0);
                     let ly = row_rect.center().y - label.size().y / 2.0;
-                    ui.painter().galley(pos2(row_rect.left() + 23.0, ly), label, TEXT);
+                    ui.painter().galley(pos2(row_rect.left() + 23.0, ly), label, pal().text);
                     ry += 22.0;
                 }
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1909,7 +2025,7 @@ impl App {
                     ui.ctx().request_repaint_after(Duration::from_millis(200));
                     Btn::new(tr("已复制，1 小时内有效", "Copied · valid for 1 hr"))
                         .icon(ic::CHECK)
-                        .color(GREEN)
+                        .color(pal().green)
                         .show(ui)
                         .on_hover_text(tip);
                 } else if Btn::new(tr("复制本机连接码", "Copy Connection Code"))
@@ -1944,7 +2060,7 @@ impl App {
                         "Unused connection codes (you'll be asked before connecting)",
                     ))
                     .size(12.0)
-                    .color(DIM),
+                    .color(pal().text2),
                 );
                 for c in codes {
                     Frame::new().fill(veil(13)).corner_radius(13).inner_margin(Margin { left: 10, right: 2, top: 2, bottom: 2 }).show(ui, |ui| {
@@ -1999,7 +2115,7 @@ impl App {
         if !any && !snap.me.is_empty() {
             ui.add_space(56.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(ic::DEVICES.to_string()).font(FontId::new(40.0, FontFamily::Name(ICONS.into()))).color(FAINT));
+                ui.label(RichText::new(ic::DEVICES.to_string()).font(FontId::new(40.0, FontFamily::Name(ICONS.into()))).color(pal().text3));
                 ui.add_space(4.0);
                 ui.label(tr("还没有设备", "No devices yet"));
                 let hint = if snap.host_only {
@@ -2013,7 +2129,7 @@ impl App {
                         "Devices on the same LAN appear automatically; across networks, copy your code or paste one above",
                     )
                 };
-                ui.label(RichText::new(hint).size(12.0).color(DIM));
+                ui.label(RichText::new(hint).size(12.0).color(pal().text2));
             });
         }
     }
@@ -2025,11 +2141,9 @@ impl App {
         let focused = ui.memory(|m| m.has_focus(id));
         let focus_t = ui.ctx().animate_bool_with_time(id.with("focus"), focused, 0.14);
         let mut submit = None;
-        let (border, bg) = if glass() {
+        let (border, bg) = {
             // The demo's field: darkened glass, a white edge with the focus.
-            (veil(23).lerp_to_gamma(veil(200), focus_t), Color32::from_black_alpha(56).lerp_to_gamma(Color32::from_black_alpha(77), focus_t))
-        } else {
-            (veil(16).lerp_to_gamma(accent(), focus_t), veil(10).lerp_to_gamma(veil(14), focus_t))
+            (veil(23).lerp_to_gamma(veil(200), focus_t), pal().field.lerp_to_gamma(pal().field_focus, focus_t))
         };
         let frame = Frame::new()
             .fill(bg)
@@ -2041,7 +2155,7 @@ impl App {
                 ui.spacing_mut().interact_size.y = 40.0;
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    glyph(ui.painter(), r.center(), ic::LINK, 16.0, DIM.lerp_to_gamma(link(), focus_t));
+                    glyph(ui.painter(), r.center(), ic::LINK, 16.0, pal().text2.lerp_to_gamma(link(), focus_t));
                     let empty = self.paste.trim().is_empty();
                     let btn_w = if empty { 0.0 } else { 58.0 };
                     let mut edit = TextEdit::singleline(&mut self.paste)
@@ -2052,7 +2166,7 @@ impl App {
                         .desired_width((ui.available_width() - btn_w).max(60.0));
                     if !focused {
                         edit = edit.hint_text(
-                            RichText::new(tr("粘贴对方连接码，加入设备列表", "Paste a connection code to add a device")).color(FAINT),
+                            RichText::new(tr("粘贴对方连接码，加入设备列表", "Paste a connection code to add a device")).color(pal().text3),
                         );
                     }
                     let e = ui.add(edit);
@@ -2071,7 +2185,7 @@ impl App {
             ui.painter().rect_stroke(
                 frame.response.rect.expand(1.5),
                 9.5,
-                Stroke::new(2.5, accent().gamma_multiply(if glass() { 0.10 } else { 0.18 } * focus_t)),
+                Stroke::new(2.5, accent().gamma_multiply(0.10 * focus_t)),
                 StrokeKind::Outside,
             );
         }
@@ -2108,11 +2222,11 @@ impl App {
         let bottom = if last && !why_open { GROUP_RADIUS } else { 0 };
         let corners = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
         if asked {
-            p.rect_filled(rect, corners, if glass() { veil(8) } else { AMBER.gamma_multiply(0.07) });
+            p.rect_filled(rect, corners, veil(8));
             let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 10.0), pos2(rect.left() + 3.0, rect.bottom() - 10.0));
-            p.rect_filled(bar, 2.0, AMBER);
+            p.rect_filled(bar, 2.0, pal().amber);
         } else if hi > 0.0 {
-            p.rect_filled(rect, corners, accent().gamma_multiply(if glass() { 0.14 } else { 0.22 } * hi));
+            p.rect_filled(rect, corners, accent().gamma_multiply(0.14 * hi));
         } else if row_ht > 0.0 {
             p.rect_filled(rect, corners, veil((8.0 * row_ht).round() as u8));
         }
@@ -2122,17 +2236,17 @@ impl App {
         // The picture.
         let av = Rect::from_min_size(pos2(rect.left() + 14.0, rect.center().y - 18.0), Vec2::splat(36.0));
         let (fill, fg) = if !d.listed {
-            (veil(16), DIM)
-        } else if d.auto || glass() {
-            (accent().gamma_multiply(if glass() { 0.10 } else { 0.16 }), link())
+            (veil(16), pal().text2)
+        } else if true {
+            (accent().gamma_multiply(0.10), link())
         } else {
             (hex(0x8b7cf6).gamma_multiply(0.16), hex(0xb6a8ff))
         };
         p.rect_filled(av, 9.0, fill);
         glyph(&p, av.center(), if d.phone { ic::PHONE } else { ic::DESKTOP }, 18.0, fg);
         let dot = av.right_bottom() - vec2(3.0, 3.0);
-        p.circle_filled(dot, 6.0, if glass() { tinted(0x1e202a, 0.95) } else { CARD });
-        let dot_color = if session.is_some() { accent() } else if online { GREEN } else if unreachable { AMBER } else { GONE };
+        p.circle_filled(dot, 6.0, pal().dot_ring);
+        let dot_color = if session.is_some() { accent() } else if online { pal().green } else if unreachable { pal().amber } else { pal().gone };
         p.circle_filled(dot, 4.0, dot_color);
 
         // The buttons, from the right.
@@ -2222,7 +2336,7 @@ impl App {
         let x = rect.left() + ROW_TEXT;
         let w = text_right - x;
         let (sub, sub_color, busy) = sub_line(d, session);
-        let name = one_line(ui, &d.name, font(15.0), TEXT, w);
+        let name = one_line(ui, &d.name, font(15.0), pal().text, w);
         let sub = one_line(ui, &sub, font(12.0), sub_color, w - if busy { 17.0 } else { 0.0 });
         let (nh, sh) = (name.size().y, sub.size().y);
         let y = rect.center().y - (nh + 1.0 + sh) / 2.0;
@@ -2246,11 +2360,11 @@ impl App {
                 }
             }
         } else {
-            p.galley(pos2(x, y), name, TEXT);
+            p.galley(pos2(x, y), name, pal().text);
         }
         let mut sx = x;
         if busy {
-            spin(ui, pos2(x + 5.5, y + nh + 1.0 + sh / 2.0), 5.0, 1.5, DIM);
+            spin(ui, pos2(x + 5.5, y + nh + 1.0 + sh / 2.0), 5.0, 1.5, pal().text2);
             sx += 17.0;
         }
         p.galley(pos2(sx, y + nh + 1.0), sub, sub_color);
@@ -2273,7 +2387,7 @@ impl App {
                         "Cannot establish a direct connection, usually due to NAT/firewall restrictions. Try enabling IPv6 on your router or adding a private relay in Settings.",
                     )
                 };
-                ui.label(RichText::new(why).size(13.0).color(DIM));
+                ui.label(RichText::new(why).size(13.0).color(pal().text2));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if Btn::new(tr("重试", "Retry")).show(ui).clicked() {
@@ -2303,7 +2417,9 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             if can_term && menu_item_enabled(ui, Some(ic::TERM), tr("终端", "Terminal"), None, false, false, online).clicked() {
                 ui.close();
-                if let Err(e) = crate::term::open_window(d.id, &d.name) {
+                if super::backend::PREVIEW {
+                    self.b.preview_only();
+                } else if let Err(e) = crate::term::open_window(d.id, &d.name) {
                     let msg = if is_en() { format!("Could not open terminal: {e:#}") } else { format!("无法打开终端：{e:#}") };
                     self.toast(Tone::Err, msg);
                 }
@@ -2369,7 +2485,7 @@ impl App {
         egui::Area::new(Id::new("confirm")).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             Frame::new()
                 .fill(raised())
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(1.0, pal().stroke))
                 .corner_radius(12)
                 .inner_margin(20)
                 .shadow(Shadow { offset: [0, 24], blur: 60, spread: 0, color: Color32::from_black_alpha(140) })
@@ -2378,8 +2494,8 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
                         let (badge, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        ui.painter().rect_filled(badge, 10.0, RED.gamma_multiply(0.16));
-                        glyph(ui.painter(), badge.center(), ic::DEL, 20.0, DANGER);
+                        ui.painter().rect_filled(badge, 10.0, pal().red.gamma_multiply(0.16));
+                        glyph(ui.painter(), badge.center(), ic::DEL, 20.0, pal().danger);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             let title = if is_en() { format!("Remove \"{}\"?", c.name) } else { format!("删除「{}」？", c.name) };
@@ -2391,7 +2507,7 @@ impl App {
                                         "Both devices will forget each other, and this PC's relay will stop forwarding for it immediately. To reconnect later, share a new connection code.",
                                     ))
                                     .size(13.0)
-                                    .color(DIM),
+                                    .color(pal().text2),
                                 )
                                 .wrap(),
                             );
@@ -2455,7 +2571,7 @@ impl App {
                         let a = 1.0 - ((t.elapsed().as_secs_f32() - 1.4) / 0.3).clamp(0.0, 1.0);
                         if a > 0.0 {
                             ui.ctx().request_repaint();
-                            ui.label(RichText::new(tr("✓ 已保存", "✓ Saved")).size(12.0).color(GREEN.gamma_multiply(a)));
+                            ui.label(RichText::new(tr("✓ 已保存", "✓ Saved")).size(12.0).color(pal().green.gamma_multiply(a)));
                         }
                     }
                 });
@@ -2750,7 +2866,9 @@ impl App {
             });
             ui.add_space(12.0);
         }
-        if let Some(act) = skill_act {
+        if skill_act.is_some() && super::backend::PREVIEW {
+            self.b.preview_only();
+        } else if let Some(act) = skill_act {
             match act {
                 SkillAct::Install => match crate::term::install_skill() {
                     Ok(where_) => {
@@ -2959,9 +3077,9 @@ impl App {
 
             // 1. Overall verdict banner
             let (v_base, v_fg, v_icon) = match rep.level {
-                Level::Ok => (GREEN, GREEN, ic::OK),
-                Level::Warn => (AMBER, AMBER_TEXT, ic::WARN),
-                Level::Err => (RED, DANGER, ic::ERR),
+                Level::Ok => (pal().green, pal().green, ic::OK),
+                Level::Warn => (pal().amber, pal().amber_text, ic::WARN),
+                Level::Err => (pal().red, pal().danger, ic::ERR),
                 Level::Info => (accent(), link(), ic::INFO),
             };
             Frame::new()
@@ -2989,9 +3107,9 @@ impl App {
                         UiBuilder::new().max_rect(Rect::from_min_size(pos2(text_x, full.top()), vec2(label_w, f32::INFINITY))),
                     );
                     left.spacing_mut().item_spacing.y = 2.0;
-                    left.add(egui::Label::new(RichText::new(&rep.headline).font(bold(13.5)).color(TEXT)).wrap());
+                    left.add(egui::Label::new(RichText::new(&rep.headline).font(bold(13.5)).color(pal().text)).wrap());
                     if !rep.summary.is_empty() {
-                        left.add(egui::Label::new(RichText::new(&rep.summary).size(12.0).color(DIM)).wrap());
+                        left.add(egui::Label::new(RichText::new(&rep.summary).size(12.0).color(pal().text2)).wrap());
                     }
                     let total_h = left.min_rect().height().max(acts.min_rect().height()).max(22.0);
                     ui.allocate_exact_size(vec2(full.width(), total_h), Sense::hover());
@@ -3005,10 +3123,10 @@ impl App {
                 .collect();
             for item in expanded {
                 let (base, fg, icon) = match item.level {
-                    Level::Err => (RED, DANGER, ic::ERR),
-                    Level::Warn => (AMBER, AMBER_TEXT, ic::WARN),
+                    Level::Err => (pal().red, pal().danger, ic::ERR),
+                    Level::Warn => (pal().amber, pal().amber_text, ic::WARN),
                     Level::Info => (accent(), link(), ic::INFO),
-                    Level::Ok => (GREEN, GREEN, ic::OK),
+                    Level::Ok => (pal().green, pal().green, ic::OK),
                 };
                 Frame::new()
                     .fill(veil(5))
@@ -3022,13 +3140,13 @@ impl App {
                             let ir = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover()).0;
                             glyph(ui.painter(), ir.center(), icon, 14.0, fg);
                             ui.add_space(3.0);
-                            ui.add(egui::Label::new(RichText::new(&item.title).font(bold(13.0)).color(TEXT)).wrap());
+                            ui.add(egui::Label::new(RichText::new(&item.title).font(bold(13.0)).color(pal().text)).wrap());
                         });
                         if !item.detail.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&item.detail).size(12.0).color(DIM)).wrap());
+                            ui.add(egui::Label::new(RichText::new(&item.detail).size(12.0).color(pal().text2)).wrap());
                         }
                         if !item.guidance.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&item.guidance).size(12.5).color(TEXT.gamma_multiply(0.92))).wrap());
+                            ui.add(egui::Label::new(RichText::new(&item.guidance).size(12.5).color(pal().text.gamma_multiply(0.92))).wrap());
                         }
                         if !item.actions.is_empty() {
                             ui.add_space(3.0);
@@ -3083,7 +3201,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 5.0;
                         for item in compact {
                             ui.horizontal(|ui| {
-                                let (icon, col) = if item.level == Level::Ok { (ic::CHECK, GREEN) } else { (ic::INFO, link()) };
+                                let (icon, col) = if item.level == Level::Ok { (ic::CHECK, pal().green) } else { (ic::INFO, link()) };
                                 let ir = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover()).0;
                                 glyph(ui.painter(), ir.center(), icon, 11.5, col);
                                 ui.add_space(3.0);
@@ -3092,7 +3210,7 @@ impl App {
                                 } else {
                                     format!("{}  ·  {}", item.title, item.detail)
                                 };
-                                ui.add(egui::Label::new(RichText::new(line).size(12.5).color(DIM)).wrap());
+                                ui.add(egui::Label::new(RichText::new(line).size(12.5).color(pal().text2)).wrap());
                             });
                         }
                     });
@@ -3111,7 +3229,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ms = rep.elapsed_ms;
                     let note = if is_en() { format!("Completed in {ms} ms") } else { format!("耗时 {ms} ms") };
-                    ui.label(RichText::new(note).size(11.5).color(FAINT));
+                    ui.label(RichText::new(note).size(11.5).color(pal().text3));
                 });
             });
             if self.net_check.show_raw && !rep.raw_lines.is_empty() {
@@ -3123,7 +3241,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let text = rep.raw_lines.join("\n");
-                        ui.add(egui::Label::new(RichText::new(text).monospace().size(11.5).color(DIM)).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).monospace().size(11.5).color(pal().text2)).wrap());
                     });
             }
         });
@@ -3171,7 +3289,7 @@ impl App {
                 if probing {
                     let (rect, r) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, false, tip));
-                    glyph(ui.painter(), rect.center(), ic::REFRESH, 13.0, FAINT);
+                    glyph(ui.painter(), rect.center(), ic::REFRESH, 13.0, pal().text3);
                     r.on_hover_text(tip);
                 } else if icon_button(ui, ic::REFRESH, 22.0, 13.0, tip, false)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3191,32 +3309,32 @@ impl App {
                 let primary = matches!(r.state.as_str(), "home" | "pdown");
                 let via = host_of(&r.via);
                 let (state, color): (String, _) = match r.state.as_str() {
-                    "home" => (tr("首选 · 已连接", "Primary · Connected").into(), GREEN),
-                    "on" => (tr("已连接", "Connected").into(), GREEN),
+                    "home" => (tr("首选 · 已连接", "Primary · Connected").into(), pal().green),
+                    "on" => (tr("已连接", "Connected").into(), pal().green),
                     "pdown" if !r.via.is_empty() => (
                         if is_en() { format!("Primary unavailable, using {via} for now") } else { format!("首选不可用，临时走 {via}") },
-                        AMBER,
+                        pal().amber,
                     ),
-                    "pdown" => (tr("首选不可用", "Primary unavailable").into(), AMBER),
-                    "down" => (tr("未连接", "Not connected").into(), AMBER),
-                    "fail" => (tr("连接失败", "Connection failed").into(), AMBER),
-                    _ => (tr("正在连接…", "Connecting…").into(), GONE),
+                    "pdown" => (tr("首选不可用", "Primary unavailable").into(), pal().amber),
+                    "down" => (tr("未连接", "Not connected").into(), pal().amber),
+                    "fail" => (tr("连接失败", "Connection failed").into(), pal().amber),
+                    _ => (tr("正在连接…", "Connecting…").into(), pal().gone),
                 };
                 let desc_suffix = match r.rtt_ms {
                     Some(ms) => {
                         let ms = ms.max(1);
-                        let sc = if ms >= 200 { AMBER_TEXT } else { DIM };
+                        let sc = if ms >= 200 { pal().amber_text } else { pal().text2 };
                         Some((format!(" · {ms} ms"), sc))
                     }
-                    None if r.state == "wait" => Some((tr(" · 测速中…", " · Testing…").to_string(), DIM)),
-                    None if matches!(r.state.as_str(), "down" | "pdown") => Some((tr(" · 超时", " · Timed out").to_string(), AMBER_TEXT)),
+                    None if r.state == "wait" => Some((tr(" · 测速中…", " · Testing…").to_string(), pal().text2)),
+                    None if matches!(r.state.as_str(), "down" | "pdown") => Some((tr(" · 超时", " · Timed out").to_string(), pal().amber_text)),
                     None => None,
                 };
                 let host = host_of(&r.url);
                 let (mut remove, mut pick, mut unpick) = (false, false, false);
                 let line = Item {
                     title_font: FontId::monospace(13.0),
-                    desc: Some((&state, if color == AMBER { AMBER_TEXT } else { DIM })),
+                    desc: Some((&state, if color == pal().amber { pal().amber_text } else { pal().text2 })),
                     desc_suffix,
                     ..Item::new(Lead::Dot(color), &host).first(i == 0)
                 };
@@ -3265,7 +3383,7 @@ impl App {
                     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, veil(13)));
                 }
                 let row_top = rect.top() + 12.0;
-                glyph(ui.painter(), pos2(rect.left() + 24.0, row_top + 16.0), ic::SERVER, 18.0, DIM);
+                glyph(ui.painter(), pos2(rect.left() + 24.0, row_top + 16.0), ic::SERVER, 18.0, pal().text2);
                 let inner = Rect::from_min_size(pos2(rect.left() + 48.0, row_top), vec2(rect.width() - 48.0 - 14.0, 32.0));
                 ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -3304,7 +3422,7 @@ impl App {
                         "Run rc-relay ui on your relay server to get a relay code",
                     ),
                     font(11.5),
-                    DIM,
+                    pal().text2,
                 );
                 ui.advance_cursor_after_rect(rect);
             } else {
@@ -3374,7 +3492,7 @@ impl App {
                         {
                             self.b.vdisplay_driver(false, snap.service);
                         }
-                        ui.label(RichText::new(tr("已安装", "Installed")).font(font(13.0)).color(GREEN));
+                        ui.label(RichText::new(tr("已安装", "Installed")).font(font(13.0)).color(pal().green));
                         if icon_button(
                             ui,
                             ic::INFO,
@@ -3407,7 +3525,7 @@ impl App {
                         {
                             self.vdisp_err_open = !self.vdisp_err_open;
                         }
-                        ui.label(RichText::new(tr("安装失败", "Failed")).font(font(13.0)).color(DANGER));
+                        ui.label(RichText::new(tr("安装失败", "Failed")).font(font(13.0)).color(pal().danger));
                     } else {
                         let mut btn = Btn::new(tr("安装", "Install")).look(Look::Primary);
                         if !snap.service {
@@ -3439,7 +3557,7 @@ impl App {
                     "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏\n如无需要，可不安装",
                     "Enables:\n· Remote desktop even with no monitor or laptop lid closed\n· Extra virtual displays for phones or other PCs as side screens\nOptional if you don't need it",
                 );
-                ui.painter().text(pos2(tx, rect.top() + 8.0), Align2::LEFT_TOP, info_text, font(12.0), DIM);
+                ui.painter().text(pos2(tx, rect.top() + 8.0), Align2::LEFT_TOP, info_text, font(12.0), pal().text2);
                 let btn_area = Rect::from_min_max(pos2(rect.right() - 90.0, rect.bottom() - 34.0), pos2(rect.right() - 14.0, rect.bottom() - 8.0));
                 ui.scope_builder(UiBuilder::new().max_rect(btn_area).layout(Layout::right_to_left(Align::Center)), |ui| {
                     if Btn::new(tr("收起", "Hide")).look(Look::Ghost).show(ui).clicked() {
@@ -3456,8 +3574,8 @@ impl App {
                 } else {
                     fail_err.to_string()
                 };
-                let g = ui.painter().layout(msg, font(12.0), DANGER, (rect.width() - 140.0).max(120.0));
-                ui.painter().galley(pos2(rect.left() + 48.0, rect.center().y - g.size().y / 2.0), g, DANGER);
+                let g = ui.painter().layout(msg, font(12.0), pal().danger, (rect.width() - 140.0).max(120.0));
+                ui.painter().galley(pos2(rect.left() + 48.0, rect.center().y - g.size().y / 2.0), g, pal().danger);
                 let btn_area = Rect::from_min_max(pos2(rect.right() - 90.0, rect.top()), pos2(rect.right() - 14.0, rect.bottom()));
                 ui.scope_builder(UiBuilder::new().max_rect(btn_area).layout(Layout::right_to_left(Align::Center)), |ui| {
                     if Btn::new(tr("收起", "Hide")).look(Look::Ghost).show(ui).clicked() {
@@ -3554,7 +3672,7 @@ impl App {
 
                     // Resolution presets + numeric inputs
                     ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("分辨率", "Size")).font(font(12.5)).color(DIM)));
+                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("分辨率", "Size")).font(font(12.5)).color(pal().text2)));
                         for &(pw, ph, label) in &[
                             (1280u16, 720u16, "1280×720"),
                             (1920, 1080, "1920×1080"),
@@ -3576,14 +3694,14 @@ impl App {
                         ui.add_space(66.0);
                         ui.add(TextEdit::singleline(&mut self.vdisp_w).desired_width(62.0).margin(FIELD_MARGIN));
                         self.vdisp_w.retain(|c| c.is_ascii_digit());
-                        ui.label(RichText::new("×").font(font(13.0)).color(DIM));
+                        ui.label(RichText::new("×").font(font(13.0)).color(pal().text2));
                         ui.add(TextEdit::singleline(&mut self.vdisp_h).desired_width(62.0).margin(FIELD_MARGIN));
                         self.vdisp_h.retain(|c| c.is_ascii_digit());
                     });
 
                     // Refresh rate presets + numeric input on next row
                     ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("刷新率", "Refresh")).font(font(12.5)).color(DIM)));
+                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("刷新率", "Refresh")).font(font(12.5)).color(pal().text2)));
                         for &phz in &[60u16, 120, 144, 165, 240] {
                             let active = parsed_hz == Some(phz);
                             let label = phz.to_string();
@@ -3599,7 +3717,7 @@ impl App {
                         ui.add_space(66.0);
                         ui.add(TextEdit::singleline(&mut self.vdisp_hz).desired_width(62.0).margin(FIELD_MARGIN));
                         self.vdisp_hz.retain(|c| c.is_ascii_digit());
-                        ui.label(RichText::new("Hz").font(font(12.5)).color(DIM));
+                        ui.label(RichText::new("Hz").font(font(12.5)).color(pal().text2));
                     });
 
                     let spec_ok = match (parsed_w, parsed_h, parsed_hz) {
@@ -3610,7 +3728,7 @@ impl App {
                     if let Err(err) = &spec_ok {
                         ui.horizontal(|ui| {
                             ui.add_space(66.0);
-                            ui.label(RichText::new(format!("{err}")).font(font(12.0)).color(DANGER));
+                            ui.label(RichText::new(format!("{err}")).font(font(12.0)).color(pal().danger));
                         });
                     }
 
@@ -3618,7 +3736,7 @@ impl App {
                         ui.label(
                             RichText::new(tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot"))
                                 .font(font(12.0))
-                                .color(DIM),
+                                .color(pal().text2),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if Btn::new(tr("创建", "Create")).look(Look::Primary).enabled(!busy && spec_ok.is_ok()).show(ui).clicked()
@@ -3646,7 +3764,7 @@ impl App {
                     let corners = CornerRadius { nw: 0, ne: 0, sw: GROUP_RADIUS, se: GROUP_RADIUS };
                     ui.painter().rect_filled(rect, corners, veil(6));
                 }
-                let color = if at_limit { GONE } else { link() };
+                let color = if at_limit { pal().gone } else { link() };
                 glyph(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), ic::PLUS, 16.0, color);
                 ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, label, font(14.0), color);
                 if at_limit {
@@ -3655,7 +3773,7 @@ impl App {
                         Align2::RIGHT_CENTER,
                         tr("最多 4 块虚拟屏", "Max 4 virtual displays"),
                         font(12.0),
-                        FAINT,
+                        pal().text3,
                     );
                 }
                 if !at_limit && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -3716,9 +3834,9 @@ impl App {
                                 let (c, color) = tone_look(t.tone);
                                 let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
                                 glyph(ui.painter(), r.center(), c, 15.0, color);
-                                let g = ui.painter().layout(t.text.clone(), font(13.0), TEXT, max_text);
+                                let g = ui.painter().layout(t.text.clone(), font(13.0), pal().text, max_text);
                                 let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
-                                ui.painter().galley(r.min, g, TEXT);
+                                ui.painter().galley(r.min, g, pal().text);
                                 ui.spacing_mut().item_spacing.x = 2.0;
                                 if t.undo.is_some() {
                                     undo = Btn::new(tr("撤回", "Undo")).look(Look::Link).show(ui).clicked();

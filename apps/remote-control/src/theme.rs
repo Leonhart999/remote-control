@@ -33,10 +33,6 @@ use crate::gdi::rgb;
 
 /// Title bars, the lobby's side pane, the confirmation popup.
 pub const CHROME: u32 = 0x1b1c20;
-/// The lobby's content area, one step up from the chrome.
-pub const LAYER: u32 = 0x222428;
-/// Device rows on the content area.
-pub const CARD: u32 = 0x2a2c31;
 /// Menus and dialogs above everything else.
 pub const RAISED: u32 = 0x2d2f34;
 /// The window border.
@@ -140,6 +136,48 @@ pub fn backdrop(hwnd: HWND) -> bool {
         GLASS.store(true, Ordering::Relaxed);
     }
     ok
+}
+
+/// Whether Windows' apps use the light theme (Settings > Personalization >
+/// Colors); the lobby follows it. Read once and again when the system says
+/// it changed ([`refresh_light`]).
+static LIGHT: AtomicBool = AtomicBool::new(false);
+static LIGHT_READ: std::sync::Once = std::sync::Once::new();
+
+pub fn light() -> bool {
+    LIGHT_READ.call_once(|| LIGHT.store(read_light(), Ordering::Relaxed));
+    LIGHT.load(Ordering::Relaxed)
+}
+
+/// Reads the app theme again; true if it changed.
+pub fn refresh_light() -> bool {
+    let now = read_light();
+    LIGHT_READ.call_once(|| {});
+    LIGHT.swap(now, Ordering::Relaxed) != now
+}
+
+fn read_light() -> bool {
+    // The preview can be shown in either theme without touching Windows' setting.
+    if cfg!(feature = "preview")
+        && let Ok(t) = std::env::var("RC_PREVIEW_THEME")
+    {
+        return t.trim().eq_ignore_ascii_case("light");
+    }
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+        .is_ok_and(|v| v != 0)
+}
+
+/// The lobby's frame in the app theme: caption buttons, the backdrop's
+/// own tone, the border.
+pub fn lobby_frame(hwnd: HWND) {
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
+    if light() {
+        set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_DEFAULT);
+    } else {
+        set(hwnd, DWMWA_BORDER_COLOR, &rgb(BORDER));
+    }
 }
 
 fn set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) {

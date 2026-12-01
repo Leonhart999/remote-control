@@ -141,6 +141,31 @@ pub enum Ask {
     In,
 }
 
+/// Built with `--features preview`: see `Cargo.toml`.
+pub const PREVIEW: bool = cfg!(feature = "preview");
+
+/// The preview's made-up devices, one of each kind the list draws.
+fn preview_snap() -> String {
+    let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
+    let mut t = format!("me\t{}\t0\n", id(9));
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\n");
+    t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
+    t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
+    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone)
+    let devs = [
+        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0"),
+        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1"),
+        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0"),
+        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0"),
+        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0"),
+        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0"),
+    ];
+    for (n, listed, auto, st, rtt, path, lan, name, ask, phone) in devs {
+        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\n", id(n)));
+    }
+    t
+}
+
 fn parse_snap(text: &str) -> (Snap, bool) {
     let mut s = Snap::default();
     let mut has_lang = false;
@@ -548,6 +573,12 @@ impl Backend {
             visible: visible.into(),
             shown: Default::default(),
         });
+        if PREVIEW {
+            *sh.trouble.lock().unwrap() = None;
+            *sh.snap.lock().unwrap() = parse_snap(&preview_snap()).0;
+            log!("lobby: preview: made-up devices, no node, no service");
+            return Ok(Backend { sh });
+        }
         if !own_node && service_up() {
             log!("lobby: the service runs: talking to it");
             *sh.mode.lock().unwrap() = Mode::Remote;
@@ -584,6 +615,11 @@ impl Backend {
 
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.sh.repaint.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// The preview's answer to anything that would act on the computer.
+    pub fn preview_only(&self) {
+        self.sh.note(Tone::Info, crate::i18n::tr("预览版不执行这个操作", "The preview does not do this"));
     }
 
     pub fn snap(&self) -> Snap {
@@ -719,6 +755,9 @@ impl Backend {
 
     /// Opens a session window to `id` (one per device).
     pub fn control(&self, id: EndpointId, name: &str) {
+        if PREVIEW {
+            return self.preview_only();
+        }
         {
             let mut s = self.sh.sessions.lock().unwrap();
             if s.contains_key(&id) {
@@ -781,6 +820,9 @@ impl Backend {
 
     /// Installs (`true`) or removes the service: one UAC prompt.
     pub fn service(&self, install: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
         *self.sh.busy.lock().unwrap() = Some(
             if install {
                 crate::i18n::tr(
@@ -879,6 +921,9 @@ impl Backend {
     }
 
     pub fn vdisplay_driver(&self, install: bool, service_running: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
         if self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
             return;
         }
