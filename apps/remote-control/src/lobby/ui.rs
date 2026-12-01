@@ -818,9 +818,13 @@ fn one_line(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32)
 /// A turning ring, for something going on (`.spin`): a faint ring with a
 /// quarter of it in `color`, once round in 0.7 s.
 fn spin(ui: &egui::Ui, at: Pos2, r: f32, width: f32, color: Color32) {
-    let p = ui.painter();
+    w_spin(ui.painter(), at, r, width, color);
+}
+
+/// [`spin`] on a painter of its own (one that is faded, say).
+fn w_spin(p: &egui::Painter, at: Pos2, r: f32, width: f32, color: Color32) {
     p.circle_stroke(at, r, Stroke::new(width, w_accent_tint2()));
-    let start = ui.input(|i| i.time) as f32 * std::f32::consts::TAU / 0.7;
+    let start = p.ctx().input(|i| i.time) as f32 * std::f32::consts::TAU / 0.7;
     let points = (0..=12)
         .map(|k| {
             let a = start + k as f32 / 12.0 * std::f32::consts::FRAC_PI_2;
@@ -828,7 +832,7 @@ fn spin(ui: &egui::Ui, at: Pos2, r: f32, width: f32, color: Color32) {
         })
         .collect();
     p.add(egui::Shape::line(points, Stroke::new(width, color)));
-    ui.ctx().request_repaint_after(Duration::from_millis(16));
+    p.ctx().request_repaint_after(Duration::from_millis(16));
 }
 
 // ---- Shared widget helpers: the demo's colours, easings and CSS-like shadows ----
@@ -1195,11 +1199,18 @@ struct Btn<'a> {
     /// The accessible name, when the text alone would repeat on every row.
     name: Option<String>,
     height: Option<f32>,
+    busy: bool,
 }
 
 impl<'a> Btn<'a> {
     fn new(text: &'a str) -> Self {
-        Btn { text, icon: None, look: Look::Normal, small: false, min_width: 0.0, enabled: true, color: None, name: None, height: None }
+        Btn { text, icon: None, look: Look::Normal, small: false, min_width: 0.0, enabled: true, color: None, name: None, height: None, busy: false }
+    }
+
+    /// A turning ring before the text (`<span class="spin">`): it is at it.
+    fn busy(mut self) -> Self {
+        self.busy = true;
+        self
     }
 
     fn look(mut self, look: Look) -> Self {
@@ -1262,7 +1273,13 @@ impl<'a> Btn<'a> {
         };
         let icon_size = if h >= 30.0 { 14.0 } else { 13.0 };
         let g = ui.painter().layout_no_wrap(self.text.to_string(), bold(size), Color32::PLACEHOLDER);
-        let icon_w = if self.icon.is_some() { icon_size + 6.0 } else { 0.0 };
+        let icon_w = if self.busy {
+            13.0 + 6.0
+        } else if self.icon.is_some() {
+            icon_size + 6.0
+        } else {
+            0.0
+        };
         let w = (g.size().x + icon_w + 2.0 * pad).max(self.min_width);
         let on = self.enabled && ui.is_enabled();
         let (rect, r) = ui.allocate_exact_size(vec2(w, h), if on { Sense::click() } else { Sense::hover() });
@@ -1336,7 +1353,10 @@ impl<'a> Btn<'a> {
         let g = if scale == 1.0 { g } else { p.layout_no_wrap(self.text.to_string(), bold(size * scale), Color32::PLACEHOLDER) };
         let icon_w = icon_w * scale;
         let mut x = br.center().x - (icon_w + g.size().x) / 2.0;
-        if let Some(ch) = self.icon {
+        if self.busy {
+            w_spin(&p, pos2(x + 6.5 * scale, br.center().y), 5.5 * scale, 2.0, w_accent_text());
+            x += icon_w;
+        } else if let Some(ch) = self.icon {
             glyph(&p, pos2(x + icon_size * scale / 2.0, br.center().y), ch, icon_size * scale, text);
             x += icon_w;
         }
@@ -1542,6 +1562,19 @@ fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
 /// for the card to paint under them, clipped to its corners.
 fn set_rows_id() -> Id {
     Id::new("set_rows")
+}
+
+/// Gives the card's line at `rect` its hover (`.item:hover`, .2s), drawn
+/// by the card under its lines.
+fn set_row_hover(ui: &egui::Ui, rect: Rect, id: Id, hot: bool) {
+    let ht = w_anim(ui.ctx(), id.with("hot"), hot as u8 as f32, 0.2, W_EASE);
+    if ht > 0.0 {
+        ui.ctx().data_mut(|d| {
+            if let Some(rows) = d.get_temp_mut_or_default::<Option<Vec<(Rect, f32)>>>(set_rows_id()) {
+                rows.push((rect, ht));
+            }
+        });
+    }
 }
 
 /// `hi`: how much the card still shows it was jumped to (1 to 0): a ring
@@ -1830,15 +1863,7 @@ impl<'a> Item<'a> {
         if !self.first {
             ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
         }
-        let hot = self.enabled && ui.rect_contains_pointer(rect);
-        let ht = w_anim(ui.ctx(), resp.id.with("hot"), hot as u8 as f32, 0.2, W_EASE);
-        if ht > 0.0 {
-            ui.ctx().data_mut(|d| {
-                if let Some(rows) = d.get_temp_mut_or_default::<Option<Vec<(Rect, f32)>>>(set_rows_id()) {
-                    rows.push((rect, ht));
-                }
-            });
-        }
+        set_row_hover(ui, rect, resp.id, self.enabled && ui.rect_contains_pointer(rect));
         let mut p = ui.painter().clone();
         if !self.enabled {
             p.multiply_opacity(0.45);
@@ -3920,27 +3945,30 @@ impl App {
         let probing = self.relay_probe_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
 
         let mut manual_refresh = false;
-        section_head_with(
+        set_head_with(
             ui,
             tr("自建中转", "Private Relays"),
             Some(tr(
                 "直连受阻时走中转；未设首选时每次连接自动选最快的",
                 "Used when direct P2P fails; without a primary, each connection takes the fastest",
             )),
+            if relays.is_empty() { 0.0 } else { 26.0 },
             |ui| {
                 if relays.is_empty() {
                     return;
                 }
-                let tip = tr("重新测速", "Re-test latency");
                 if probing {
-                    let (rect, r) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                    // `.sh-act.spinning`: turned off while its icon turns, once in .75s.
+                    let tip = tr("测速中…", "Probing…");
+                    let (rect, r) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, false, tip));
-                    glyph(ui.painter(), rect.center(), ic::REFRESH, 13.0, pal().text3);
+                    let mut p = ui.painter().clone();
+                    p.multiply_opacity(0.42);
+                    let turn = (ui.input(|i| i.time) / 0.75).fract() as f32 * std::f32::consts::TAU;
+                    w_glyph(&p, rect.center(), ic::REFRESH, 13.0, pal().text2, turn);
+                    ui.ctx().request_repaint();
                     r.on_hover_text(tip);
-                } else if icon_button(ui, ic::REFRESH, 22.0, 13.0, tip, false)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
+                } else if icon_button(ui, ic::REFRESH, 26.0, 13.0, tr("重新测速", "Re-test latency"), false).clicked() {
                     manual_refresh = true;
                 }
             },
@@ -3986,7 +4014,7 @@ impl App {
                 };
                 line.show(ui, |ui| {
                     let rem_acc = if is_en() { format!("Remove {host}") } else { format!("移除 {host}") };
-                    remove = icon_button(ui, ic::DEL, 32.0, 16.0, &rem_acc, true).clicked();
+                    remove = icon_button(ui, ic::DEL, 32.0, 14.0, &rem_acc, true).clicked();
                     if primary {
                         let acc = if is_en() { format!("Clear {host} as primary") } else { format!("取消首选 {host}") };
                         unpick = Btn::new(tr("取消首选", "Clear Primary"))
@@ -4023,30 +4051,32 @@ impl App {
                 }
             }
             let first = relays.is_empty();
-            if self.adding_relay {
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
+            let adding = self.adding_relay;
+            // `.item.add-form`: slides down into place (.3s) when opened.
+            reveal(ui, Id::new("relay-add-form"), adding, 0.0, |ui| {
+                let c = pal();
+                let w = ui.available_width();
+                // padding 12, a 32px field, 5px, the 17.4px hint, 12.
+                let (rect, _) = ui.allocate_exact_size(vec2(w, 78.4), Sense::hover());
                 if !first {
-                    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, veil(13)));
+                    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
                 }
-                let row_top = rect.top() + 12.0;
-                glyph(ui.painter(), pos2(rect.left() + 24.0, row_top + 16.0), ic::SERVER, 18.0, pal().text2);
-                let inner = Rect::from_min_size(pos2(rect.left() + 48.0, row_top), vec2(rect.width() - 48.0 - 14.0, 32.0));
+                let top = rect.top() + 12.0;
+                glyph(ui.painter(), pos2(rect.left() + 25.0, top + 9.0), ic::SERVER, 17.0, w_accent_text());
+                let inner = Rect::from_min_max(pos2(rect.left() + 48.0, top), pos2(rect.right() - 14.0, top + 32.0));
                 ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let ready = !running && !self.relay_paste.trim().is_empty();
                     let add = if running {
-                        Btn::new(tr("添加中…", "Adding…")).enabled(false).show(ui)
+                        Btn::new(tr("添加中…", "Adding…")).busy().enabled(false).show(ui)
                     } else {
                         Btn::new(tr("添加", "Add")).look(Look::Primary).enabled(ready).show(ui)
                     };
                     let cancel = Btn::new(tr("取消", "Cancel")).look(Look::Ghost).show(ui).clicked();
-                    let e = ui.add_enabled(
-                        !running,
-                        TextEdit::singleline(&mut self.relay_paste)
-                            .hint_text(tr("粘贴中转码", "Paste relay code"))
-                            .desired_width(ui.available_width())
-                            .margin(FIELD_MARGIN),
-                    );
+                    ui.add_space(6.0);
+                    let hint = RichText::new(tr("粘贴中转码", "Paste relay code")).color(c.text3);
+                    let edit = TextEdit::singleline(&mut self.relay_paste).hint_text(hint);
+                    let e = set_field(ui, edit, vec2(ui.available_width(), 32.0), 12, font(14.0), !running);
                     if ui.ctx().memory(|m| m.focused().is_none()) && !running && self.relay_paste.is_empty() {
                         e.request_focus();
                     }
@@ -4060,31 +4090,30 @@ impl App {
                         self.b.start_job(format!("relay-claim\t{}", self.relay_paste.replace(['\t', '\r', '\n'], " ")));
                     }
                 });
-                ui.painter().text(
-                    pos2(rect.left() + 48.0, rect.top() + 50.0),
-                    Align2::LEFT_TOP,
-                    tr(
-                        "在自建中转服务器上运行 rc-relay ui 获取中转码",
-                        "Run rc-relay ui on your relay server to get a relay code",
-                    ),
-                    font(11.5),
-                    pal().text2,
-                );
-                ui.advance_cursor_after_rect(rect);
-            } else {
+                // The hint, with the command in the code font.
+                let (before, after) = if is_en() { ("Run ", " on your relay server to get a relay code") } else { ("在自建中转服务器上运行 ", " 获取中转码") };
+                let fmt = |f: FontId| TextFormat { font_id: f, color: c.text2, line_height: Some(17.4), ..Default::default() };
+                let mut job = LayoutJob::default();
+                job.append(before, 0.0, fmt(font(12.0)));
+                job.append("rc-relay ui", 0.0, fmt(FontId::monospace(12.0)));
+                job.append(after, 0.0, fmt(font(12.0)));
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(pos2(rect.left() + 48.0, top + 32.0 + 5.0), g, c.text2);
+            });
+            if !adding {
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
                 let add_label = tr("添加中转服务器", "Add Private Relay");
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, add_label));
                 if !first {
-                    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, veil(13)));
+                    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal().sep));
                 }
-                if r.hovered() {
-                    let top = if first { GROUP_RADIUS } else { 0 };
-                    let corners = CornerRadius { nw: top, ne: top, sw: GROUP_RADIUS, se: GROUP_RADIUS };
-                    ui.painter().rect_filled(rect, corners, veil(6));
-                }
-                glyph(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), ic::PLUS, 16.0, link());
-                ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, add_label, font(14.0), link());
+                let hot = r.hovered();
+                set_row_hover(ui, rect, r.id, hot);
+                // `.item.add:hover svg`: the plus turns a quarter and grows (.5s spring).
+                let k = w_anim(ui.ctx(), r.id.with("plus"), hot as u8 as f32, 0.5, W_SPRING);
+                let col = w_accent_text();
+                w_glyph(ui.painter(), pos2(rect.left() + 25.0, rect.center().y), ic::PLUS, 17.0 * (1.0 + 0.15 * k), col, k * std::f32::consts::FRAC_PI_2);
+                ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, add_label, bold(14.0), col);
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.adding_relay = true;
                 }
