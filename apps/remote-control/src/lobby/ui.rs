@@ -815,11 +815,12 @@ fn one_line(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32)
     ui.painter().layout_job(job)
 }
 
-/// A turning ring, for something going on.
+/// A turning ring, for something going on (`.spin`): a faint ring with a
+/// quarter of it in `color`, once round in 0.7 s.
 fn spin(ui: &egui::Ui, at: Pos2, r: f32, width: f32, color: Color32) {
     let p = ui.painter();
-    p.circle_stroke(at, r, Stroke::new(width, veil(38)));
-    let start = ui.input(|i| i.time) as f32 * std::f32::consts::TAU / 0.8;
+    p.circle_stroke(at, r, Stroke::new(width, w_accent_tint2()));
+    let start = ui.input(|i| i.time) as f32 * std::f32::consts::TAU / 0.7;
     let points = (0..=12)
         .map(|k| {
             let a = start + k as f32 / 12.0 * std::f32::consts::FRAC_PI_2;
@@ -827,15 +828,352 @@ fn spin(ui: &egui::Ui, at: Pos2, r: f32, width: f32, color: Color32) {
         })
         .collect();
     p.add(egui::Shape::line(points, Stroke::new(width, color)));
-    ui.ctx().request_repaint_after(Duration::from_millis(33));
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
+}
+
+// ---- Shared widget helpers: the demo's colours, easings and CSS-like shadows ----
+
+/// `--accent-text`: the icons of settings lines, links, 添加.
+fn w_accent_text() -> Color32 {
+    if theme::light() { hex(0x0066d6) } else { hex(0x6cb6ff) }
+}
+
+/// `--accent`: the focus ring of a text field, the ring of a card jumped to.
+fn w_accent() -> Color32 {
+    if theme::light() { hex(0x007aff) } else { hex(0x0a84ff) }
+}
+
+/// `--accent-tint`, neutral in both themes.
+fn w_accent_tint() -> Color32 {
+    if theme::light() { rgba(0x000000, 0.06) } else { rgba(0xffffff, 0.10) }
+}
+
+fn w_accent_tint2() -> Color32 {
+    if theme::light() { rgba(0x000000, 0.10) } else { rgba(0xffffff, 0.16) }
+}
+
+fn w_accent_glow() -> Color32 {
+    if theme::light() { rgba(0x000000, 0.18) } else { rgba(0xffffff, 0.22) }
+}
+
+/// `--row-hover`: a line under the pointer.
+fn w_row_hover() -> Color32 {
+    if theme::light() { rgba(0xffffff, 0.50) } else { rgba(0xffffff, 0.035) }
+}
+
+/// `--sh-sm`, the shadow under cards.
+fn w_shadow_sm() -> WShadow {
+    if theme::light() { WShadow::outer(0.0, 6.0, 16.0, -8.0, pal().shadow) } else { WShadow::outer(0.0, 6.0, 18.0, -6.0, pal().shadow) }
+}
+
+/// CSS `filter: brightness(k)` on a premultiplied colour.
+fn w_bright(c: Color32, k: f32) -> Color32 {
+    let a = c.a() as f32;
+    let f = |v: u8| (v as f32 * k).min(a).round() as u8;
+    Color32::from_rgba_premultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
+}
+
+/// A CSS `cubic-bezier` timing function.
+#[derive(Clone, Copy, PartialEq)]
+struct WEase(f32, f32, f32, f32);
+
+/// `--ease`, `--ease-out`, `--spring` (runs past the end and back),
+/// `--spring-soft`, and CSS `ease`.
+const W_EASE: WEase = WEase(0.2, 0.8, 0.2, 1.0);
+const W_EASE_OUT: WEase = WEase(0.16, 1.0, 0.3, 1.0);
+const W_SPRING: WEase = WEase(0.34, 1.56, 0.64, 1.0);
+const W_CSS_EASE: WEase = WEase(0.25, 0.1, 0.25, 1.0);
+
+impl WEase {
+    fn at(self, t: f32) -> f32 {
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        let WEase(x1, y1, x2, y2) = self;
+        let bez = |a: f32, b: f32, u: f32| {
+            let v = 1.0 - u;
+            3.0 * v * v * u * a + 3.0 * v * u * u * b + u * u * u
+        };
+        let slope = |a: f32, b: f32, u: f32| {
+            let v = 1.0 - u;
+            3.0 * v * v * a + 6.0 * v * u * (b - a) + 3.0 * u * u * (1.0 - b)
+        };
+        // Newton first, halving where the curve is too flat for it.
+        let mut u = t;
+        for _ in 0..8 {
+            let d = slope(x1, x2, u);
+            if d.abs() < 1e-6 {
+                break;
+            }
+            u = (u - (bez(x1, x2, u) - t) / d).clamp(0.0, 1.0);
+        }
+        if (bez(x1, x2, u) - t).abs() > 1e-3 {
+            let (mut lo, mut hi) = (0.0, 1.0);
+            for _ in 0..24 {
+                u = (lo + hi) / 2.0;
+                if bez(x1, x2, u) < t { lo = u } else { hi = u }
+            }
+        }
+        bez(y1, y2, u)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WAnim {
+    from: f32,
+    to: f32,
+    start: f64,
+    dur: f32,
+    ease: WEase,
+}
+
+/// A CSS transition: when `target` changes, the value runs from where it
+/// is to `target` in `dur` seconds along `ease`. The first frame shows `target`.
+fn w_anim(ctx: &egui::Context, id: Id, target: f32, dur: f32, ease: WEase) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let at = |a: &WAnim| {
+        if a.dur <= 0.0 {
+            return a.to;
+        }
+        let p = ((now - a.start) as f32 / a.dur).clamp(0.0, 1.0);
+        a.from + (a.to - a.from) * a.ease.at(p)
+    };
+    let a = ctx.data_mut(|d| {
+        let a = d.get_temp_mut_or_insert_with(id, || WAnim { from: target, to: target, start: 0.0, dur: 0.0, ease });
+        if a.to != target {
+            let cur = at(a);
+            *a = WAnim { from: cur, to: target, start: now, dur, ease };
+        }
+        *a
+    });
+    if now < a.start + a.dur as f64 {
+        ctx.request_repaint();
+    }
+    at(&a)
+}
+
+/// One CSS `box-shadow`.
+#[derive(Clone, Copy)]
+struct WShadow {
+    x: f32,
+    y: f32,
+    blur: f32,
+    spread: f32,
+    color: Color32,
+    inset: bool,
+}
+
+impl WShadow {
+    const fn outer(x: f32, y: f32, blur: f32, spread: f32, color: Color32) -> Self {
+        WShadow { x, y, blur, spread, color, inset: false }
+    }
+
+    const fn inset(x: f32, y: f32, blur: f32, spread: f32, color: Color32) -> Self {
+        WShadow { x, y, blur, spread, color, inset: true }
+    }
+
+    fn alpha(mut self, a: f32) -> Self {
+        self.color = self.color.gamma_multiply(a.clamp(0.0, 1.0));
+        self
+    }
+}
+
+/// Points around a rounded rectangle, clockwise from the top left, with
+/// their outward normals: denser near the corners, where shadows change.
+fn w_outline(rect: Rect, radius: f32, near: f32) -> Vec<(Pos2, Vec2)> {
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0);
+    let segs = ((r / 2.5).ceil() as usize).clamp(2, 10);
+    let corners = [
+        (pos2(rect.right() - r, rect.top() + r), -90f32),
+        (pos2(rect.right() - r, rect.bottom() - r), 0.0),
+        (pos2(rect.left() + r, rect.bottom() - r), 90.0),
+        (pos2(rect.left() + r, rect.top() + r), 180.0),
+    ];
+    let mut out = Vec::new();
+    for (i, &(c, a0)) in corners.iter().enumerate() {
+        for k in 0..=segs {
+            let a = (a0 + 90.0 * k as f32 / segs as f32).to_radians();
+            let n = vec2(a.cos(), a.sin());
+            out.push((c + n * r, n));
+        }
+        // The edge to the next corner.
+        let (from, n) = *out.last().unwrap();
+        let next = corners[(i + 1) % 4];
+        let a1 = (next.1).to_radians();
+        let to = next.0 + vec2(a1.cos(), a1.sin()) * r;
+        let len = (to - from).length();
+        if len > 1.0 {
+            let dir = (to - from) / len;
+            let mut s: Vec<f32> = Vec::new();
+            for f in [0.15, 0.35, 0.6, 1.0, 1.5, 2.2] {
+                s.push(near * f);
+                s.push(len - near * f);
+            }
+            let step = (near * 2.5).max(24.0);
+            let mut x = step;
+            while x < len {
+                s.push(x);
+                x += step;
+            }
+            s.retain(|&v| v > 0.5 && v < len - 0.5);
+            s.sort_by(f32::total_cmp);
+            s.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+            out.extend(s.into_iter().map(|v| (from + dir * v, n)));
+        }
+    }
+    out
+}
+
+/// Signed distance from `q` to a rounded rectangle (negative inside).
+fn w_sdf(rect: Rect, r: f32, q: Pos2) -> f32 {
+    let c = rect.center();
+    let h = (rect.size() / 2.0).max(Vec2::ZERO);
+    let r = r.min(h.x).min(h.y).max(0.0);
+    let dx = (q.x - c.x).abs() - (h.x - r);
+    let dy = (q.y - c.y).abs() - (h.y - r);
+    vec2(dx.max(0.0), dy.max(0.0)).length() + dx.max(dy).min(0.0) - r
+}
+
+/// The normal distribution's CDF.
+fn w_phi(x: f32) -> f32 {
+    // Abramowitz & Stegun 7.1.26 for erf.
+    let z = x / std::f32::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t * (-z * z).exp();
+    0.5 * (1.0 + y.copysign(z))
+}
+
+/// A CSS `box-shadow` of a rounded rectangle, drawn only where CSS draws
+/// it: outside the box for an outer shadow (so a see-through card stays
+/// clear), inside for an inset one.
+fn w_shadow(rect: Rect, radius: f32, s: WShadow) -> egui::Shape {
+    if s.color.a() == 0 || !rect.is_positive() {
+        return egui::Shape::Noop;
+    }
+    let sigma = (s.blur / 2.0).max(0.4);
+    let moved = rect.translate(vec2(s.x, s.y));
+    let (caster, cr) = if s.inset {
+        (moved.shrink(s.spread), (radius - s.spread).max(0.0))
+    } else {
+        (moved.expand(s.spread), (radius + s.spread).max(0.0))
+    };
+    let cover = |q: Pos2| w_phi(-w_sdf(caster, cr, q) / sigma);
+    let reach = s.x.abs().max(s.y.abs()) + s.spread.abs() + 3.0 * sigma + 1.0;
+    let depth = if s.inset { reach.min(rect.width().min(rect.height()) / 2.0) } else { reach };
+    let rings = ((depth / 1.5).ceil() as usize).clamp(3, 10);
+    let outline = w_outline(rect, radius, depth);
+    let n = outline.len() as u32;
+    let mut mesh = egui::Mesh::default();
+    for k in 0..=rings {
+        let d = depth * (k as f32 / rings as f32).powf(1.5);
+        for &(q, nrm) in &outline {
+            let v = if s.inset { q - nrm * d } else { q + nrm * d };
+            let a = if s.inset { 1.0 - cover(v) } else { cover(v) };
+            mesh.colored_vertex(v, s.color.gamma_multiply(a));
+        }
+    }
+    for k in 0..rings as u32 {
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (a, b, c, d) = (k * n + i, k * n + j, (k + 1) * n + i, (k + 1) * n + j);
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// A rounded rectangle filled top to bottom from `top` to `bottom`, with
+/// a soft 1px edge like egui's own shapes.
+fn w_fill(rect: Rect, radius: f32, top: Color32, bottom: Color32) -> egui::Shape {
+    if top == bottom {
+        return egui::Shape::rect_filled(rect, radius, top);
+    }
+    let outline = w_outline(rect, radius, 4.0);
+    let n = outline.len() as u32;
+    let col = |y: f32| top.lerp_to_gamma(bottom, ((y - rect.top()) / rect.height()).clamp(0.0, 1.0));
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), col(rect.center().y));
+    for &(q, nrm) in &outline {
+        let v = q - nrm * 0.5;
+        mesh.colored_vertex(v, col(v.y));
+    }
+    for &(q, nrm) in &outline {
+        mesh.colored_vertex(q + nrm * 0.5, Color32::TRANSPARENT);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        mesh.add_triangle(0, 1 + i, 1 + j);
+        mesh.add_triangle(1 + i, 1 + j, 1 + n + i);
+        mesh.add_triangle(1 + j, 1 + n + j, 1 + n + i);
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// The light that follows the pointer over a card (`radial-gradient(…
+/// circle at the pointer, sheen, transparent)`), kept inside its corners.
+fn w_sheen(rect: Rect, radius: f32, at: Pos2, reach: f32, color: Color32) -> egui::Shape {
+    let area = rect.intersect(Rect::from_center_size(at, Vec2::splat(2.0 * reach)));
+    if !area.is_positive() || color.a() == 0 {
+        return egui::Shape::Noop;
+    }
+    let step = 14.0;
+    let nx = (area.width() / step).ceil().max(1.0) as u32;
+    let ny = (area.height() / step).ceil().max(1.0) as u32;
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let inside = |q: Pos2| {
+        let cx = q.x.clamp(rect.left() + r, rect.right() - r);
+        let cy = q.y.clamp(rect.top() + r, rect.bottom() - r);
+        let c = pos2(cx, cy);
+        let v = q - c;
+        if v.length() > r { c + v.normalized() * r } else { q }
+    };
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let q = inside(pos2(
+                area.left() + area.width() * i as f32 / nx as f32,
+                area.top() + area.height() * j as f32 / ny as f32,
+            ));
+            let a = (1.0 - (q - at).length() / reach).max(0.0);
+            mesh.colored_vertex(q, color.gamma_multiply(a));
+        }
+    }
+    for j in 0..ny {
+        for i in 0..nx {
+            let a = j * (nx + 1) + i;
+            let (b, c, d) = (a + 1, a + nx + 1, a + nx + 2);
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// A status dot (`.pdot`): 7px, with a glow of its own colour unless it is grey.
+fn w_dot(p: &egui::Painter, at: Pos2, c: Color32) {
+    if c != pal().gone {
+        p.add(w_shadow(Rect::from_center_size(at, Vec2::splat(7.0)), 3.5, WShadow::outer(0.0, 0.0, 6.0, 0.0, c)));
+    }
+    p.circle_filled(at, 3.5, c);
+}
+
+/// Draws the icon `c` centred on `at`, turned by `angle` (radians, clockwise).
+fn w_glyph(p: &egui::Painter, at: Pos2, c: char, size: f32, color: Color32, angle: f32) {
+    let g = p.layout_no_wrap(c.to_string(), FontId::new(size, FontFamily::Name(ICONS.into())), color);
+    let pos = at - g.size() / 2.0;
+    p.add(egui::epaint::TextShape::new(pos, g, color).with_angle_and_anchor(angle, Align2::CENTER_CENTER));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Look {
     Normal,
-    /// The main action, filled with the accent.
+    /// The main action: light on the dark theme, dark on the light one.
     Primary,
-    /// The accent, softly: 控制.
+    /// A soft tint with the accent's text: 添加 in the code field.
     Soft,
     /// No fill until the pointer is on it.
     Ghost,
@@ -844,6 +1182,8 @@ enum Look {
     Link,
 }
 
+/// A pill button (the demo's `button`), its looks `.primary`, `.soft`,
+/// `.ghost`, `.danger`, `.link`.
 struct Btn<'a> {
     text: &'a str,
     icon: Option<char>,
@@ -854,11 +1194,12 @@ struct Btn<'a> {
     color: Option<Color32>,
     /// The accessible name, when the text alone would repeat on every row.
     name: Option<String>,
+    height: Option<f32>,
 }
 
 impl<'a> Btn<'a> {
     fn new(text: &'a str) -> Self {
-        Btn { text, icon: None, look: Look::Normal, small: false, min_width: 0.0, enabled: true, color: None, name: None }
+        Btn { text, icon: None, look: Look::Normal, small: false, min_width: 0.0, enabled: true, color: None, name: None, height: None }
     }
 
     fn look(mut self, look: Look) -> Self {
@@ -871,6 +1212,7 @@ impl<'a> Btn<'a> {
         self
     }
 
+    /// 22px high, as on a chip.
     fn small(mut self) -> Self {
         self.small = true;
         self
@@ -896,126 +1238,214 @@ impl<'a> Btn<'a> {
         self
     }
 
+    /// Another height than 32 (the demo's 30, 28, 26); the text gets smaller with it.
+    fn height(mut self, h: f32) -> Self {
+        self.height = Some(h);
+        self
+    }
+
     fn show(self, ui: &mut egui::Ui) -> egui::Response {
-        let (h, size, pad, radius) = if self.small { (22.0, 12.0, 8.0, 11.0) } else { (32.0, 14.0, 12.0, CONTROL_RADIUS as f32) };
-        let g = ui.painter().layout_no_wrap(self.text.to_string(), font(size), Color32::PLACEHOLDER);
-        let icon_w = if self.icon.is_some() { size + 6.0 } else { 0.0 };
+        let h = self.height.unwrap_or(if self.small { 22.0 } else { 32.0 });
+        let size = if h >= 32.0 {
+            13.0
+        } else if h >= 29.0 {
+            12.5
+        } else {
+            12.0
+        };
+        let pad = if self.look == Look::Link || (h <= 28.0 && !self.small) {
+            10.0
+        } else if self.small {
+            9.0
+        } else {
+            14.0
+        };
+        let icon_size = if h >= 30.0 { 14.0 } else { 13.0 };
+        let g = ui.painter().layout_no_wrap(self.text.to_string(), bold(size), Color32::PLACEHOLDER);
+        let icon_w = if self.icon.is_some() { icon_size + 6.0 } else { 0.0 };
         let w = (g.size().x + icon_w + 2.0 * pad).max(self.min_width);
-        let on = self.enabled;
+        let on = self.enabled && ui.is_enabled();
         let (rect, r) = ui.allocate_exact_size(vec2(w, h), if on { Sense::click() } else { Sense::hover() });
         let name = self.name.unwrap_or_else(|| self.text.to_string());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, &name));
+        let ctx = ui.ctx().clone();
         let hot = on && (r.hovered() || r.has_focus());
         let down = on && r.is_pointer_button_down_on();
-        let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), hot, 0.12);
-        let none = Color32::TRANSPARENT;
+        // Fills and colours take .2s, shadows .25s; a press shrinks in .1s and
+        // springs back in .45s.
+        let ht = w_anim(&ctx, r.id.with("hot"), hot as u8 as f32, 0.2, W_EASE);
+        let st = w_anim(&ctx, r.id.with("sh"), hot as u8 as f32, 0.25, W_EASE);
+        let press = w_anim(&ctx, r.id.with("down"), down as u8 as f32, if down { 0.1 } else { 0.45 }, W_SPRING);
+        let scale = 1.0 - 0.07 * press;
+        let br = Rect::from_center_size(rect.center(), rect.size() * scale);
+        let rad = br.height() / 2.0;
         let c = pal();
-        let (fill, edge, text) = match self.look {
-            Look::Normal if self.color == Some(c.green) => (veil(22), veil(18), c.green),
-            Look::Normal => (
-                if down { veil(16) } else { veil(22).lerp_to_gamma(veil(36), ht) },
-                veil(18).lerp_to_gamma(veil(30), ht),
-                c.text,
-            ),
-            // Flat, no glow: light on the dark theme, dark on the light one.
-            Look::Primary => (
-                if down { c.btn_primary_lo } else { c.btn_primary.lerp_to_gamma(c.btn_primary_lo, 0.5 * ht) },
-                none,
-                c.on_accent,
-            ),
-            Look::Soft if !on => (veil(10), none, c.text2),
-            Look::Soft => (if down { veil(20) } else { veil(26).lerp_to_gamma(veil(41), ht) }, veil(18), c.text),
-            Look::Ghost => (veil(if down { 10 } else { 16 }).gamma_multiply(ht), none, c.text2.lerp_to_gamma(c.text, ht)),
-            Look::Danger => (if down { veil(14) } else { veil(18).lerp_to_gamma(veil(30), ht) }, veil(16), c.danger),
-            Look::Link => (veil(26).gamma_multiply(ht), none, link()),
+        let none = Color32::TRANSPARENT;
+        // A disabled parent already fades everything; a button turned off fades itself.
+        let mut p = ui.painter().clone();
+        if !self.enabled {
+            p.multiply_opacity(0.42);
+        }
+        let rim_top = |p: &egui::Painter, col: Color32| {
+            p.add(w_shadow(br, rad, WShadow::inset(0.0, 1.0, 0.0, 0.0, col)));
+        };
+        let text = match self.look {
+            Look::Normal if self.color == Some(c.green) => {
+                p.rect(br, rad, c.green_tint, Stroke::new(1.0, c.green_tint), StrokeKind::Inside);
+                c.green
+            }
+            Look::Normal => {
+                p.rect(br, rad, c.fill.lerp_to_gamma(c.fill_hover, ht), Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+                rim_top(&p, c.btn_rim);
+                c.text
+            }
+            Look::Primary => {
+                let k = if hot { 1.06 } else { 1.0 };
+                if on {
+                    let glow = w_accent_glow();
+                    p.add(w_shadow(br, rad, WShadow::outer(0.0, 8.0 + 2.0 * st, 18.0 + 6.0 * st, -6.0, glow)));
+                }
+                p.add(w_fill(br, rad, w_bright(c.btn_primary, k), w_bright(c.btn_primary_lo, k)));
+                if on {
+                    rim_top(&p, rgba(0xffffff, 0.38 + 0.07 * st));
+                    p.add(w_shadow(br, rad, WShadow::inset(0.0, -1.0, 0.0, 0.0, rgba(0x000000, 0.12))));
+                }
+                c.on_accent
+            }
+            Look::Soft => {
+                p.rect_filled(br, rad, w_accent_tint().lerp_to_gamma(w_accent_tint2(), ht));
+                rim_top(&p, c.btn_rim);
+                w_accent_text()
+            }
+            Look::Ghost => {
+                p.rect_filled(br, rad, none.lerp_to_gamma(c.fill, ht));
+                c.text2.lerp_to_gamma(c.text, ht)
+            }
+            Look::Danger => {
+                let k = if hot { 1.15 } else { 1.0 };
+                p.rect_filled(br, rad, w_bright(c.red_tint, k));
+                rim_top(&p, c.btn_rim);
+                w_bright(c.danger, k)
+            }
+            Look::Link => {
+                p.rect_filled(br, rad, none.lerp_to_gamma(w_accent_tint(), ht));
+                w_accent_text()
+            }
         };
         let text = self.color.unwrap_or(text);
-        let fade = if on || self.look == Look::Soft { 1.0 } else { 0.4 };
-        let draw_rect = if down { rect.shrink(0.5) } else { rect };
-        let p = ui.painter();
-        p.rect(draw_rect, radius, fill.gamma_multiply(fade), Stroke::new(1.0, edge.gamma_multiply(fade)), StrokeKind::Inside);
-        let mut x = draw_rect.center().x - (icon_w + g.size().x) / 2.0;
-        if let Some(c) = self.icon {
-            glyph(p, pos2(x + size / 2.0, draw_rect.center().y), c, size, text.gamma_multiply(fade));
+        let g = if scale == 1.0 { g } else { p.layout_no_wrap(self.text.to_string(), bold(size * scale), Color32::PLACEHOLDER) };
+        let icon_w = icon_w * scale;
+        let mut x = br.center().x - (icon_w + g.size().x) / 2.0;
+        if let Some(ch) = self.icon {
+            glyph(&p, pos2(x + icon_size * scale / 2.0, br.center().y), ch, icon_size * scale, text);
             x += icon_w;
         }
-        p.galley(pos2(x, draw_rect.center().y - g.size().y / 2.0), g, text.gamma_multiply(fade));
+        p.galley(pos2(x, br.center().y - g.size().y / 2.0), g, text);
         if on { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
     }
 }
 
-/// A square button with an icon: no fill until the pointer is on it. `red`:
-/// it deletes something, and turns red under the pointer.
+/// A round button with an icon (`button.icon`): no fill until the pointer
+/// is on it. `red`: it deletes something, and turns red under the pointer.
 fn icon_button(ui: &mut egui::Ui, c: char, size: f32, icon: f32, name: &str, red: bool) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
-    let hot = r.hovered() || r.has_focus();
-    if hot {
-        let fill = if red { status_fill(pal().red, 0.16) } else { veil(16) };
-        ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
-    }
-    let color = match (hot, red) {
-        (true, true) => pal().danger,
-        (true, false) => pal().text,
-        _ => pal().text2,
-    };
-    glyph(ui.painter(), rect.center(), c, icon, color);
-    r.on_hover_text(name)
+    let on = ui.is_enabled();
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), if on { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, name));
+    let ctx = ui.ctx().clone();
+    let hot = on && (r.hovered() || r.has_focus());
+    let down = on && r.is_pointer_button_down_on();
+    let ht = w_anim(&ctx, r.id.with("hot"), hot as u8 as f32, 0.2, W_EASE);
+    let press = w_anim(&ctx, r.id.with("down"), down as u8 as f32, if down { 0.1 } else { 0.45 }, W_SPRING);
+    let scale = 1.0 - 0.07 * press;
+    let br = Rect::from_center_size(rect.center(), rect.size() * scale);
+    let p = pal();
+    let (fill, color) = if red { (p.red_tint, p.danger) } else { (p.fill, p.text) };
+    let painter = ui.painter();
+    painter.rect_filled(br, br.height() / 2.0, Color32::TRANSPARENT.lerp_to_gamma(fill, ht));
+    glyph(painter, br.center(), c, icon * scale, p.text2.lerp_to_gamma(color, ht));
+    let r = r.on_hover_text(name);
+    if on { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
 }
 
-/// An on/off switch, Windows 11 style: a ring with a grey knob, filled with
-/// the accent and a white knob when on.
+/// An on/off switch (`.sw`, iOS 26 style): off, a darkened track sunk in;
+/// on, a bright glass track. The white knob springs across, and while
+/// pressed it stretches and turns into a glass lens.
 fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, name: &str) -> egui::Response {
-    let (rect, mut r) = ui.allocate_exact_size(vec2(40.0, 20.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, mut r) = ui.allocate_exact_size(vec2(46.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && r.clicked() {
         *on = !*on;
         r.mark_changed();
     }
     r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, name));
-    let t = ui.ctx().animate_bool_with_time_and_easing(r.id, *on, 0.18, easing::cubic_out);
-    let fade = if enabled { 1.0 } else { 0.35 };
-    let hot = enabled && r.hovered();
+    let ctx = ui.ctx().clone();
+    let id = r.id;
     let down = enabled && r.is_pointer_button_down_on();
-    let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), hot, 0.12);
-    // On: a bright glass track; off: a darkened one; the knob stays white.
+    let left = w_anim(&ctx, id.with("left"), if !*on { 2.0 } else if down { 14.0 } else { 20.0 }, 0.42, W_SPRING);
+    let kw = w_anim(&ctx, id.with("w"), if down { 30.0 } else { 24.0 }, 0.3, W_SPRING);
+    let ks = w_anim(&ctx, id.with("s"), if down { 1.22 } else { 1.0 }, 0.35, W_SPRING);
+    let lens = w_anim(&ctx, id.with("lens"), down as u8 as f32, 0.25, W_CSS_EASE);
+    // The track's colour is the off colour fading (.3s); the on gradient
+    // and the shadows switch at once, as CSS does.
+    let off = w_anim(&ctx, id.with("bg"), if *on { 0.0 } else { 1.0 }, 0.3, W_EASE);
     let c = pal();
-    let (ring, fill, knob) = (
-        veil(26).lerp_to_gamma(veil(40), ht).lerp_to_gamma(veil(56), t),
-        c.switch_off.lerp_to_gamma(c.switch_on.lerp_to_gamma(c.switch_on_lo, 0.5), t),
-        hex(0xe6e7ea).lerp_to_gamma(Color32::WHITE, t),
-    );
-    ui.painter().rect(rect, 10.0, fill.gamma_multiply(fade), Stroke::new(1.0, ring.gamma_multiply(fade)), StrokeKind::Inside);
-    let radius = 6.0 + 0.8 * ht;
-    let stretch = if down { 3.0 } else { 0.0 };
-    let x = egui::lerp(rect.left() + 10.0 + stretch * 0.5..=rect.right() - 11.0 - stretch * 0.5, t);
-    let knob = knob.gamma_multiply(fade);
-    let knob_rect = Rect::from_center_size(pos2(x, rect.center().y), vec2(radius * 2.0 + stretch, radius * 2.0));
-    ui.painter().rect_filled(knob_rect, radius, knob);
+    let light = theme::light();
+    let mut p = ui.painter().clone();
+    if !enabled {
+        p.multiply_opacity(0.35);
+    }
+    let rad = 14.0;
+    if *on && !light {
+        p.add(w_shadow(rect, rad, WShadow::outer(0.0, 0.0, 16.0, -6.0, rgba(0xffffff, 0.45))));
+    }
+    p.rect_filled(rect, rad, c.switch_off.gamma_multiply(off));
+    if *on {
+        p.add(w_fill(rect, rad, c.switch_on, c.switch_on_lo));
+    }
+    let shadows: &[WShadow] = match (light, *on) {
+        (false, false) => &[WShadow::inset(0.0, 1.0, 2.0, 0.0, rgba(0x000000, 0.28)), WShadow::inset(0.0, 0.0, 0.0, 1.0, rgba(0xffffff, 0.07))],
+        (false, true) => &[WShadow::inset(0.0, 1.0, 0.0, 0.0, rgba(0xffffff, 0.40)), WShadow::inset(0.0, 0.0, 0.0, 1.0, rgba(0xffffff, 0.16))],
+        (true, false) => &[WShadow::inset(0.0, 1.0, 2.0, 0.0, rgba(0x000000, 0.12))],
+        (true, true) => &[WShadow::inset(0.0, 1.0, 0.0, 0.0, rgba(0xffffff, 0.22))],
+    };
+    for s in shadows {
+        if s.blur == 0.0 && s.x == 0.0 && s.y == 0.0 {
+            p.rect_stroke(rect, rad, Stroke::new(s.spread, s.color), StrokeKind::Inside);
+        } else {
+            p.add(w_shadow(rect, rad, *s));
+        }
+    }
+    let knob = Rect::from_min_size(pos2(rect.left() + left, rect.top() + 2.0), vec2(kw, 24.0));
+    let knob = Rect::from_center_size(knob.center(), knob.size() * ks);
+    let kr = knob.height() / 2.0;
+    for s in [WShadow::outer(0.0, 3.0, 8.0, 0.0, rgba(0x000000, 0.2)), WShadow::outer(0.0, 1.0, 1.0, 0.0, rgba(0x000000, 0.1))] {
+        p.add(w_shadow(knob, kr, s.alpha(1.0 - lens)));
+    }
+    p.add(w_shadow(knob, kr, WShadow::outer(0.0, 6.0, 16.0, 0.0, rgba(0x000000, 0.22)).alpha(lens)));
+    p.rect_filled(knob, kr, Color32::WHITE.lerp_to_gamma(rgba(0xffffff, 0.28), lens));
+    if lens > 0.0 {
+        p.add(w_shadow(knob, kr, WShadow::inset(0.0, 2.0, 3.0, 0.0, rgba(0xffffff, 0.55)).alpha(lens)));
+        p.rect_stroke(knob, kr, Stroke::new(1.0, rgba(0xffffff, 0.85).gamma_multiply(lens)), StrokeKind::Inside);
+    }
     if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
 }
 
-/// Shows `add` folding open while `open`, and folding away after: its
-/// height (measured on the frame before) grows from nothing, and it fades in.
+/// Shows `add` while `open`, the way the demo's `slide-down` does: at its
+/// full height at once, sliding down 8px and fading in over .3s; gone at
+/// once when closed.
 fn reveal(ui: &mut egui::Ui, id: Id, open: bool, gap: f32, add: impl FnOnce(&mut egui::Ui)) {
-    let t = ui.ctx().animate_bool_with_time_and_easing(id, open, 0.22, easing::cubic_out);
-    if t <= 0.0 {
+    let t = w_anim(ui.ctx(), id, open as u8 as f32, if open { 0.3 } else { 0.0 }, W_EASE_OUT);
+    if !open {
         return;
     }
-    let full: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
     let w = ui.available_width();
     let top = ui.cursor().min;
-    let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(top, vec2(w, f32::INFINITY))));
-    let shown = if full > 0.0 { full * t } else { 0.0 };
-    child.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_size(top, vec2(w, shown))));
-    child.multiply_opacity(t);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(top + vec2(0.0, -8.0 * (1.0 - t)), vec2(w, f32::INFINITY))));
+    if t < 1.0 {
+        child.multiply_opacity(t);
+    }
     add(&mut child);
     let h = child.min_rect().height();
-    ui.data_mut(|d| d.insert_temp(id, h));
-    if full == 0.0 {
-        // First frame: measured only; it shows from the next one.
-        ui.ctx().request_repaint();
-    }
-    ui.allocate_space(vec2(w, (h + gap) * t));
+    ui.allocate_space(vec2(w, h + gap));
 }
 
 #[derive(Clone, Copy)]
@@ -1033,50 +1463,51 @@ enum Lead {
     Spin,
 }
 
-/// A banner: what is going on now, with its buttons.
+/// A banner (`.banner.red/.blue/.amber`): what is going on now, on a soft
+/// tint of its colour, with its buttons on the right.
 fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl FnOnce(&mut egui::Ui)) {
-    let (base, fg) = match tint {
-        Tint::Red => (pal().red, pal().danger),
-        Tint::Blue => (accent(), link()),
-        Tint::Amber => (pal().amber, pal().amber_text),
+    let c = pal();
+    let (fill, fg) = match tint {
+        Tint::Red => (c.red_tint, c.danger),
+        Tint::Blue => (w_accent_tint(), w_accent_text()),
+        Tint::Amber => (c.amber_tint, c.amber_text),
     };
-    // A neutral card: the colour stays on the icon.
-    let (fill, edge) = (veil(13), veil(20));
-    let _ = base;
     Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0, edge))
-        .corner_radius(8)
-        .inner_margin(Margin { left: 14, right: 9, top: 8, bottom: 8 })
+        .stroke(Stroke::new(1.0, fill))
+        .corner_radius(16)
+        .inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 10 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().interact_size.y = 32.0;
+            let row = 34.0;
             let full = ui.available_rect_before_wrap();
             let mut acts = ui.new_child(
                 UiBuilder::new()
-                    .max_rect(Rect::from_min_size(full.min, vec2(full.width(), 32.0)))
+                    .max_rect(Rect::from_min_size(full.min, vec2(full.width(), row)))
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            acts.spacing_mut().item_spacing.x = 6.0;
+            acts.spacing_mut().item_spacing.x = 8.0;
             buttons(&mut acts);
             let btn_left = if acts.min_rect().width() > 0.0 { acts.min_rect().left() - 12.0 } else { full.right() };
-            let icon_r = Rect::from_min_size(full.min, vec2(18.0, 32.0));
+            let icon_r = Rect::from_min_size(full.min, vec2(20.0, row));
             match lead {
-                Lead::Icon(c) => glyph(ui.painter(), icon_r.center(), c, 18.0, fg),
-                Lead::Spin => spin(ui, icon_r.center(), 7.0, 2.0, link()),
-                Lead::Dot(c) => {
-                    ui.painter().circle_filled(icon_r.center(), 4.0, c);
+                Lead::Icon(ch) => {
+                    if !matches!(tint, Tint::Blue) {
+                        // `drop-shadow(0 0 6px …)`: a soft halo of the icon's colour.
+                        ui.painter().circle_filled(icon_r.center(), 9.0, fg.gamma_multiply(0.10));
+                    }
+                    glyph(ui.painter(), icon_r.center(), ch, 18.0, fg);
                 }
+                Lead::Spin => spin(ui, icon_r.center(), 8.0, 2.0, w_accent_text()),
+                Lead::Dot(col) => w_dot(ui.painter(), icon_r.center(), col),
             }
-            let text_x = full.left() + 18.0 + 12.0;
+            let text_x = full.left() + 20.0 + 12.0;
             let label_w = (btn_left - text_x).max(40.0);
-            let g_h = ui.painter().layout(text.to_string(), font(14.0), pal().text, label_w).size().y;
-            let top_pad = ((32.0 - g_h) / 2.0).max(0.0);
-            let mut left = ui.new_child(
-                UiBuilder::new().max_rect(Rect::from_min_size(pos2(text_x, full.top() + top_pad), vec2(label_w, f32::INFINITY))),
-            );
-            left.add(egui::Label::new(RichText::new(text).size(14.0)).wrap());
-            let total_h = (top_pad + left.min_rect().height()).max(acts.min_rect().height()).max(32.0);
+            let g = ui.painter().layout(text.to_string(), font(14.0), c.text, label_w);
+            let gh = g.size().y;
+            let top_pad = ((row - gh) / 2.0).max(0.0);
+            ui.painter().galley(pos2(text_x, full.top() + top_pad), g, c.text);
+            let total_h = (top_pad + gh).max(acts.min_rect().height()).max(row);
             ui.allocate_exact_size(vec2(full.width(), total_h), Sense::hover());
         });
 }
@@ -1099,31 +1530,103 @@ fn section_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right: 
     });
 }
 
-/// The card that holds a section's rows or lines.
+/// The card that holds a section's rows or lines (`.group`).
 fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     group_highlighted(ui, 0.0, add)
 }
 
+/// Where the lines of the card being drawn put their hover (rect, 0..1),
+/// for the card to paint under them, clipped to its corners.
+fn set_rows_id() -> Id {
+    Id::new("set_rows")
+}
+
+/// `hi`: how much the card still shows it was jumped to (1 to 0): a ring
+/// of the accent and a glow, fading back to the card's shadow.
 fn group_highlighted(ui: &mut egui::Ui, hi: f32, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    // A glass card (brighter while highlighted) with the rim on top of its lines.
+    let under = ui.painter().add(egui::Shape::Noop);
+    ui.ctx().data_mut(|d| d.insert_temp::<Option<Vec<(Rect, f32)>>>(set_rows_id(), Some(Vec::new())));
     let r = Frame::new()
-        .fill(pal().card.lerp_to_gamma(veil(30), hi))
-        .corner_radius(GROUP_RADIUS)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             add(ui);
         })
         .response;
-    rim(ui.painter(), r.rect, GROUP_RADIUS as f32);
+    let rows = ui.ctx().data_mut(|d| d.remove_temp::<Option<Vec<(Rect, f32)>>>(set_rows_id())).flatten().unwrap_or_default();
+    let rect = r.rect;
+    let rad = SET_RADIUS;
+    let c = pal();
+    let mut shapes = vec![w_shadow(rect, rad, w_shadow_sm().alpha(1.0 - hi))];
     if hi > 0.0 {
-        ui.painter().rect_stroke(r.rect, GROUP_RADIUS, Stroke::new(1.0 + 0.5 * hi, veil((150.0 * hi) as u8)), StrokeKind::Inside);
+        shapes.push(w_shadow(rect, rad, WShadow::outer(0.0, 0.0, 30.0, 0.0, w_accent_glow()).alpha(hi)));
+    }
+    shapes.push(egui::Shape::rect_filled(rect, rad, c.card));
+    for (row, t) in rows {
+        let row = row.intersect(rect);
+        if !row.is_positive() || t <= 0.0 {
+            continue;
+        }
+        let top = if row.top() - rect.top() < 1.0 { rad as u8 } else { 0 };
+        let bottom = if rect.bottom() - row.bottom() < 1.0 { rad as u8 } else { 0 };
+        let corners = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
+        shapes.push(egui::Shape::rect_filled(row, corners, w_row_hover().gamma_multiply(t)));
+    }
+    // The light under the pointer fades in over .3s and stays where it left.
+    let at_id = r.id.with("sheen_at");
+    let pointer = ui.ctx().pointer_hover_pos().filter(|q| rect.contains(*q) && ui.rect_contains_pointer(rect));
+    if let Some(q) = pointer {
+        ui.ctx().data_mut(|d| d.insert_temp(at_id, q));
+    }
+    let st = w_anim(ui.ctx(), r.id.with("sheen"), pointer.is_some() as u8 as f32, 0.3, W_EASE);
+    if st > 0.0 {
+        let at = ui.ctx().data(|d| d.get_temp::<Pos2>(at_id)).unwrap_or(rect.center());
+        shapes.push(w_sheen(rect, rad, at, 216.0, c.sheen.gamma_multiply(st)));
+    }
+    ui.painter().set(under, egui::Shape::Vec(shapes));
+    set_rim(ui.painter(), rect, rad);
+    if hi > 0.0 {
+        ui.painter().rect_stroke(rect, rad, Stroke::new(2.0, w_accent().gamma_multiply(hi)), StrokeKind::Outside);
     }
     r
 }
 
-/// One line of a settings card: an icon (or a dot), a title, a line under
-/// it, the controls on the right, all centred on the line.
+/// The rim of a settings card: `linear-gradient(165deg, rim-hi, rim-mid
+/// 28%, transparent 55%, rim-lo)`, 1px inside its edge.
+fn set_rim(p: &egui::Painter, rect: Rect, radius: f32) {
+    use egui::epaint::{CornerRadiusF32, PathShape, PathStroke, tessellator::path::rounded_rectangle};
+    let mut points = Vec::new();
+    rounded_rectangle(&mut points, rect.shrink(0.5), CornerRadiusF32::same((radius - 0.5).max(0.0)));
+    let a = 165f32.to_radians();
+    let dir = vec2(a.sin(), -a.cos());
+    let len = (rect.width() * dir.x.abs() + rect.height() * dir.y.abs()).max(1.0);
+    let center = rect.center();
+    let c = pal();
+    let stops = [(0.0, c.rim_hi), (0.28, c.rim_mid), (0.55, Color32::TRANSPARENT), (1.0, c.rim_lo)];
+    let stroke = PathStroke::new_uv(1.0, move |_, pos| {
+        let t = ((pos - center).dot(dir) / len + 0.5).clamp(0.0, 1.0);
+        let i = stops.iter().position(|s| s.0 >= t).unwrap_or(stops.len() - 1).max(1);
+        let (t0, c0) = stops[i - 1];
+        let (t1, c1) = stops[i];
+        let k = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+        c0.lerp_to_gamma(c1, k)
+    });
+    p.add(egui::Shape::Path(PathShape { points, closed: true, fill: Color32::TRANSPARENT, stroke }));
+}
+
+/// Corners of the settings cards.
+const SET_RADIUS: f32 = 16.0;
+
+/// `text` wrapped at `width`, each line `line` high (the demo's line-height).
+fn set_text(ui: &egui::Ui, text: &str, font: FontId, color: Color32, line: f32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width;
+    job.append(text, 0.0, TextFormat { font_id: font, color, line_height: Some(line), ..Default::default() });
+    ui.painter().layout_job(job)
+}
+
+/// One line of a settings card (`.item`): an icon (or a dot), a title, a
+/// line under it, the controls on the right, all centred on the line.
 struct Item<'a> {
     title: &'a str,
     title_font: FontId,
@@ -1139,7 +1642,7 @@ struct Item<'a> {
 
 impl<'a> Item<'a> {
     fn new(lead: Lead, title: &'a str) -> Self {
-        Item { title, title_font: font(14.0), title_badge: None, desc: None, desc_suffix: None, lead, first: false, enabled: true, right_width: 260.0 }
+        Item { title, title_font: bold(14.0), title_badge: None, desc: None, desc_suffix: None, lead, first: false, enabled: true, right_width: 260.0 }
     }
 
     fn title_badge(mut self, text: &'a str, bg: Color32, fg: Color32) -> Self {
@@ -1168,61 +1671,85 @@ impl<'a> Item<'a> {
     }
 
     fn show(self, ui: &mut egui::Ui, right: impl FnOnce(&mut egui::Ui)) {
-        const PAD: Vec2 = Vec2::new(14.0, 10.0);
+        // padding 10 14 10 16, an 18px icon, 14px to the text.
+        const LEFT: f32 = 16.0;
+        const RIGHT: f32 = 14.0;
+        const TEXT_X: f32 = 48.0;
+        let c = pal();
+        // The text gets what the controls leave (as wide as on the frame
+        // before; `right_width` only until then).
+        let id = ui.next_auto_id();
         let right_w = self.right_width;
+        let used: f32 = ui.ctx().data(|d| d.get_temp(id.with("right"))).unwrap_or(right_w);
         let w = ui.available_width();
-        let indent = 34.0;
-        let text_w = (w - 2.0 * PAD.x - right_w - indent).max(160.0);
-        let fade = if self.enabled { 1.0 } else { 0.45 };
-        let title = ui.painter().layout(self.title.to_string(), self.title_font, pal().text.gamma_multiply(fade), text_w);
+        let text_w = (w - TEXT_X - RIGHT - used - 14.0).max(160.0);
+        let title_line = if self.title_font.family == FontFamily::Monospace { 18.9 } else { 20.3 };
+        let title = set_text(ui, self.title, self.title_font, c.text, title_line, text_w);
         let title_w = title.size().x;
         let title_h = title.size().y;
-        let desc = self.desc.map(|(d, c)| {
+        let desc = self.desc.map(|(d, col)| {
             let mut job = LayoutJob::default();
             job.wrap.max_width = text_w;
-            job.append(d, 0.0, TextFormat::simple(font(12.0), c.gamma_multiply(fade)));
+            let fmt = |col| TextFormat { font_id: font(12.0), color: col, line_height: Some(17.4), ..Default::default() };
+            job.append(d, 0.0, fmt(col));
             if let Some((suf, sc)) = self.desc_suffix {
-                job.append(&suf, 0.0, TextFormat::simple(font(12.0), sc.gamma_multiply(fade)));
+                job.append(&suf, 0.0, fmt(sc));
             }
             ui.painter().layout_job(job)
         });
-        let text_h = title_h + desc.as_ref().map_or(0.0, |g| g.size().y + 1.0);
-        let h = (text_h + 2.0 * PAD.y).max(62.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        let p = ui.painter();
+        let text_h = title_h + desc.as_ref().map_or(0.0, |g| g.size().y);
+        let h = (text_h + 20.0).max(60.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         if !self.first {
-            p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, veil(13)));
+            ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
         }
-        let x = rect.left() + PAD.x;
-        let y = rect.center().y - text_h / 2.0;
-        let lead_at = pos2(x + 10.0, rect.center().y);
+        let hot = self.enabled && ui.rect_contains_pointer(rect);
+        let ht = w_anim(ui.ctx(), resp.id.with("hot"), hot as u8 as f32, 0.2, W_EASE);
+        if ht > 0.0 {
+            ui.ctx().data_mut(|d| {
+                if let Some(rows) = d.get_temp_mut_or_default::<Option<Vec<(Rect, f32)>>>(set_rows_id()) {
+                    rows.push((rect, ht));
+                }
+            });
+        }
+        let mut p = ui.painter().clone();
+        if !self.enabled {
+            p.multiply_opacity(0.45);
+        }
+        let lead_at = pos2(rect.left() + LEFT + 9.0, rect.center().y);
         match self.lead {
-            Lead::Icon(c) => glyph(p, lead_at, c, 18.0, pal().text2.gamma_multiply(fade)),
-            Lead::Dot(c) => {
-                p.circle_filled(lead_at, 3.5, c.gamma_multiply(fade));
-            }
-            Lead::Spin => spin(ui, lead_at, 6.0, 1.5, pal().text2),
+            Lead::Icon(ch) => glyph(&p, lead_at, ch, 17.0, w_accent_text()),
+            Lead::Dot(col) => w_dot(&p, lead_at, col),
+            Lead::Spin => spin(ui, lead_at, 8.0, 2.0, w_accent_text()),
         }
-        p.galley(pos2(x + indent, y), title, pal().text);
+        let x = rect.left() + TEXT_X;
+        let y = rect.center().y - text_h / 2.0;
+        p.galley(pos2(x, y), title, c.text);
         if let Some((tag, bg, fg)) = self.title_badge {
-            let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg.gamma_multiply(fade));
-            let bw = g.size().x + 12.0;
-            let bh = 17.0;
-            let bx = x + indent + title_w + 6.0;
+            let g = p.layout_no_wrap(tag.to_string(), bold(10.5), fg);
+            let bw = g.size().x + 14.0;
+            let bh = g.size().y + 2.0;
+            let bx = x + title_w + 6.0;
             let by = y + (title_h - bh) / 2.0;
-            p.rect_filled(Rect::from_min_size(pos2(bx, by), vec2(bw, bh)), 4.0, bg.gamma_multiply(fade));
-            p.galley(pos2(bx + 6.0, by + (bh - g.size().y) / 2.0), g, fg);
+            p.rect_filled(Rect::from_min_size(pos2(bx, by), vec2(bw, bh)), bh / 2.0, bg);
+            p.galley(pos2(bx + 7.0, by + 1.0), g, fg);
         }
         if let Some(g) = desc {
-            p.galley(pos2(x + indent, y + title_h + 1.0), g, pal().text2);
+            p.galley(pos2(x, y + title_h), g, c.text2);
         }
-        let right_rect = Rect::from_min_max(pos2(rect.right() - PAD.x - right_w, rect.top()), pos2(rect.right() - PAD.x, rect.bottom()));
+        let right_rect = Rect::from_min_max(pos2(rect.right() - RIGHT - right_w, rect.top()), pos2(rect.right() - RIGHT, rect.bottom()));
         ui.scope_builder(UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if !self.enabled {
+                ui.visuals_mut().disabled_alpha = 0.45;
                 ui.disable();
             }
             right(ui);
+            let now = ui.min_rect().width();
+            if (now - used).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(id.with("right"), now));
+                ui.ctx().request_repaint();
+            }
         });
         // The scope moves the cursor to below what it holds, which sits in
         // the middle of the line (or is nothing): the next line starts below this one.
