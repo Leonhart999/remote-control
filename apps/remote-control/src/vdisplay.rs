@@ -317,11 +317,7 @@ pub fn validate_spec(width: u16, height: u16, hz: u16) -> Result<(u16, u16, u16)
         || !(MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short)
     {
         bail!(
-            "分辨率范围：{}×{} 到 {}×{}",
-            MIN_LONG_SIDE,
-            MIN_SHORT_SIDE,
-            MAX_LONG_SIDE,
-            MAX_SHORT_SIDE
+            "{width}×{height} 不支持：长边要 {MIN_LONG_SIDE}–{MAX_LONG_SIDE}，短边要 {MIN_SHORT_SIDE}–{MAX_SHORT_SIDE}（横竖都行）"
         );
     }
     if !(MIN_HZ..=MAX_HZ).contains(&hz) {

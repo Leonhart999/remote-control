@@ -238,6 +238,10 @@ fun normalizePhoneDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneD
     return PhoneDisplaySpec(width = w, height = h, hz = hz)
 }
 
+/** The host's rule (`vdisplay::validate_spec`): long side 1280–3840, short side 720–2160, either orientation. */
+fun vdisplaySpecValid(width: Int, height: Int, hz: Int): Boolean =
+    maxOf(width, height) in 1280..3840 && minOf(width, height) in 720..2160 && hz in 60..240
+
 data class PasteFeedback(
     val ok: Boolean,
     val message: String,

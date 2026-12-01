@@ -62,6 +62,7 @@ import com.rc.android.model.VDRIVER_FAILED
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.VDRIVER_INSTALLING
 import com.rc.android.model.VdisplayPref
+import com.rc.android.model.vdisplaySpecValid
 
 private val ResPresets = listOf(
     1920 to 1080,
@@ -215,18 +216,17 @@ fun CreateVirtualDisplayOverlay(
         LaunchedEffect(visible, pref.autoMode, pref.customW, pref.customH, pref.customHz) {
             if (visible) {
                 autoMode = pref.autoMode
-                widthText = pref.customW.coerceIn(640, 3840).toString()
-                heightText = pref.customH.coerceIn(480, 2160).toString()
-                hzText = pref.customHz.coerceIn(60, 240).toString()
+                widthText = pref.customW.toString()
+                heightText = pref.customH.toString()
+                hzText = pref.customHz.toString()
             }
         }
 
         val parsedW = widthText.toIntOrNull()
         val parsedH = heightText.toIntOrNull()
         val parsedHz = hzText.toIntOrNull()
-        val customValid = parsedW != null && parsedW in 640..3840 &&
-            parsedH != null && parsedH in 480..2160 &&
-            parsedHz != null && parsedHz in 60..240
+        val customValid = parsedW != null && parsedH != null && parsedHz != null &&
+            vdisplaySpecValid(parsedW, parsedH, parsedHz)
         val atLimit = virtualCount >= MAX_VIRTUAL_DISPLAYS
 
         Box(
@@ -471,7 +471,7 @@ fun CreateVirtualDisplayOverlay(
 
                             if (!customValid) {
                                 Text(
-                                    text = "范围：宽 640–3840，高 480–2160，刷新率 60–240 Hz",
+                                    text = "长边 1280–3840，短边 720–2160（横竖都行），刷新率 60–240 Hz",
                                     color = c.warn,
                                     fontSize = 11.5.sp,
                                 )
