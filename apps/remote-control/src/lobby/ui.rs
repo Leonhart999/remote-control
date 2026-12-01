@@ -1240,31 +1240,42 @@ impl<'a> Item<'a> {
     }
 }
 
-/// A wide button with an icon in the side pane; `on`: the page shown, with
-/// a bar of the accent at its left. `count`: on the right.
+/// A line of the side pane (`.nav`): an icon, the page's name, `count` in a
+/// pill on the right. `on`: the page shown; the slider under it is drawn
+/// by the pane (`chrome_nav_ind`).
 fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, text));
-    let on_t = ui.ctx().animate_bool_with_time_and_easing(r.id.with("on"), on, 0.20, easing::cubic_out);
-    let hot_t = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.12);
-    let p = ui.painter();
-    // On the glass: a neutral slider (white 10%, hover 4%), no blue bar.
-    let alpha = (26.0 * on_t).max(10.0 * hot_t).round() as u8;
-    if alpha > 0 {
-        p.rect_filled(rect, CONTROL_RADIUS, veil(alpha));
-    }
-    if false {
-        let half = 8.0 * on_t;
-        let cy = rect.center().y;
-        let bar = Rect::from_min_max(pos2(rect.left(), cy - half), pos2(rect.left() + 3.0, cy + half));
-        p.rect_filled(bar, 2.0, accent().gamma_multiply(on_t));
-    }
-    let ic_color = pal().text2.lerp_to_gamma(pal().text, on_t.max(hot_t * 0.7));
-    glyph(p, pos2(rect.left() + 20.0, rect.center().y), c, 16.0, ic_color);
-    p.text(pos2(rect.left() + 40.0, rect.center().y), Align2::LEFT_CENTER, text, font(14.0), pal().text);
-    if let Some(n) = count {
-        p.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, n.to_string(), font(12.0), pal().text2);
-    }
+    let ctx = ui.ctx().clone();
+    let hot = r.hovered();
+    // The slider is under the page shown: no hover light there.
+    let bg = chrome_tween(&ctx, r.id.with("bg"), (hot && !on) as u8 as f32, 0.2, chrome_ease_demo);
+    let icon_k = chrome_tween(&ctx, r.id.with("icon"), if hot { 1.1 } else { 1.0 }, 0.45, chrome_spring);
+    let on_t = chrome_tween(&ctx, r.id.with("on"), on as u8 as f32, 0.2, chrome_ease);
+    let press = chrome_press(&ctx, r.id, r.is_pointer_button_down_on());
+    ui.with_visual_transform(chrome_scale_about(rect.center(), press), |ui| {
+        let p = ui.painter();
+        if bg > 0.0 {
+            p.rect_filled(rect, 10.0, chrome_row_hover().gamma_multiply(bg));
+        }
+        let icon_color = pal().text2.lerp_to_gamma(pal().text, on_t);
+        let icon_at = pos2(rect.left() + 24.0, rect.center().y);
+        if c == ic::DEVICES {
+            chrome_icon_devices(p, icon_at, icon_k, icon_color);
+        } else {
+            glyph(p, icon_at, c, 16.0 * icon_k, icon_color);
+        }
+        let f = if on { bold(14.0) } else { font(14.0) };
+        p.text(pos2(rect.left() + 44.0, rect.center().y), Align2::LEFT_CENTER, text, f, pal().text);
+        if let Some(n) = count {
+            let g = p.layout_no_wrap(n.to_string(), bold(11.5), Color32::PLACEHOLDER);
+            let w = (g.size().x + 14.0).max(22.0);
+            let pill = Rect::from_center_size(pos2(rect.right() - 12.0 - w / 2.0, rect.center().y), vec2(w, 20.0));
+            let (fill, color) = if on { (chrome_count_on(), pal().text) } else { (pal().fill, pal().text2) };
+            p.rect_filled(pill, 10.0, fill);
+            p.galley(pill.center() - g.size() / 2.0, g, color);
+        }
+    });
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1365,6 +1376,207 @@ fn chrome_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 /// CSS `ease`.
 fn chrome_ease(t: f32) -> f32 {
     chrome_bezier(0.25, 0.1, 0.25, 1.0, t)
+}
+/// The demo's `--ease` and `--spring` (`desktop.css` `:root`).
+fn chrome_ease_demo(t: f32) -> f32 {
+    chrome_bezier(0.2, 0.8, 0.2, 1.0, t)
+}
+fn chrome_spring(t: f32) -> f32 {
+    chrome_bezier(0.34, 1.56, 0.64, 1.0, t)
+}
+
+/// A CSS transition: the value heads for `target` over `dur` seconds along
+/// `ease`, from wherever it is when the target changes.
+#[derive(Clone, Copy)]
+struct ChromeTween {
+    from: f32,
+    to: f32,
+    t0: f64,
+    dur: f32,
+    ease: fn(f32) -> f32,
+}
+
+impl ChromeTween {
+    fn at(&self, now: f64) -> f32 {
+        let p = ((now - self.t0) as f32 / self.dur.max(1e-3)).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * (self.ease)(p)
+    }
+}
+
+fn chrome_tween(ctx: &egui::Context, id: Id, target: f32, dur: f32, ease: fn(f32) -> f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let old = ctx.data_mut(|d| d.get_temp::<ChromeTween>(id));
+    let tw = match old {
+        Some(tw) if tw.to == target => tw,
+        Some(tw) => ChromeTween { from: tw.at(now), to: target, t0: now, dur, ease },
+        None => ChromeTween { from: target, to: target, t0: now - dur as f64, dur, ease },
+    };
+    if old.is_none_or(|o| o.to != target) {
+        ctx.data_mut(|d| d.insert_temp(id, tw));
+    }
+    if now < tw.t0 + tw.dur as f64 {
+        ctx.request_repaint();
+    }
+    tw.at(now)
+}
+
+/// `:active { transform: scale(.97) }`: quick in, springing back out.
+fn chrome_press(ctx: &egui::Context, id: Id, down: bool) -> f32 {
+    chrome_tween(ctx, id.with("chrome-press"), if down { 0.97 } else { 1.0 }, if down { 0.1 } else { 0.4 }, chrome_spring)
+}
+
+/// Scales what is painted by `s` about `c`.
+fn chrome_scale_about(c: Pos2, s: f32) -> egui::emath::TSTransform {
+    egui::emath::TSTransform::new(c.to_vec2() * (1.0 - s), s)
+}
+
+/// The side pane's colours that `Pal` does not have.
+fn chrome_row_hover() -> Color32 {
+    if theme::light() { rgba(0xffffff, 0.5) } else { rgba(0xffffff, 0.035) }
+}
+fn chrome_count_on() -> Color32 {
+    if theme::light() { rgba(0x000000, 0.07) } else { rgba(0xffffff, 0.18) }
+}
+fn chrome_accent_text() -> Color32 {
+    if theme::light() { hex(0x0066d6) } else { hex(0x6cb6ff) }
+}
+fn chrome_nav_shadow() -> Color32 {
+    if theme::light() { rgba(0x1e2d5a, 0.2) } else { rgba(0x000000, 0.25) }
+}
+
+/// A blurred rounded rect, `blur` the width of its soft edge (CSS blur
+/// radius × 2 looks alike).
+fn chrome_shadow(rect: Rect, radius: f32, blur: f32, color: Color32) -> egui::Shape {
+    egui::epaint::RectShape::filled(rect, radius, color).with_blur_width(blur).into()
+}
+
+/// `box-shadow: inset 0 1px 0 color`: a light along the top inner edge,
+/// thinning out round the corners.
+fn chrome_top_light(rect: Rect, radius: f32, color: Color32) -> egui::Shape {
+    use egui::epaint::{CornerRadiusF32, PathShape, PathStroke, tessellator::path::rounded_rectangle};
+    let mut points = Vec::new();
+    let r = rect.shrink(0.5);
+    let rad = (radius - 0.5).max(0.0);
+    rounded_rectangle(&mut points, r, CornerRadiusF32::same(rad));
+    let points: Vec<Pos2> = points.into_iter().filter(|q| q.y <= r.top() + rad + 0.01).collect();
+    let stroke = PathStroke::new_uv(1.0, move |_, q| {
+        let k = if rad <= 0.0 { 1.0 } else { ((r.top() + rad - q.y) / rad).clamp(0.0, 1.0) };
+        color.gamma_multiply(k * k)
+    });
+    egui::Shape::Path(PathShape { points, closed: false, fill: Color32::TRANSPARENT, stroke })
+}
+
+/// The demo's `devices` icon (a screen and a phone), 16 points × `k`,
+/// centred on `at`: the icon font has no such glyph.
+fn chrome_icon_devices(p: &egui::Painter, at: Pos2, k: f32, color: Color32) {
+    let q = |x: f32, y: f32| at + vec2((x - 8.0) * k, (y - 8.0) * k);
+    let stroke = Stroke::new(1.6 * k, color);
+    p.rect_stroke(Rect::from_min_max(q(1.5, 3.0), q(10.5, 9.5)), 1.0 * k, stroke, StrokeKind::Middle);
+    p.line_segment([q(4.0, 11.5) - vec2(0.8 * k, 0.0), q(8.0, 11.5) + vec2(0.8 * k, 0.0)], stroke);
+    p.rect_stroke(Rect::from_min_max(q(10.0, 6.5), q(14.5, 13.5)), 0.8 * k, stroke, StrokeKind::Middle);
+}
+
+/// A status dot (`.pdot`), 7 points, with `box-shadow: 0 0 6px` in its
+/// colour: a soft ring fading out over 6 points.
+fn chrome_dot(p: &egui::Painter, at: Pos2, color: Color32, glow: bool) {
+    if glow {
+        let rings = [(3.5, 0.42), (5.0, 0.22), (6.5, 0.09), (8.0, 0.03), (9.5, 0.0)];
+        let n = 32;
+        let mut mesh = egui::Mesh::default();
+        for (k, (r, a)) in rings.iter().enumerate() {
+            for i in 0..n {
+                let ang = i as f32 / n as f32 * std::f32::consts::TAU;
+                mesh.colored_vertex(at + vec2(ang.cos(), ang.sin()) * *r, color.gamma_multiply(*a));
+            }
+            if k > 0 {
+                let (b0, b1) = ((k as u32 - 1) * n, k as u32 * n);
+                for i in 0..n {
+                    let j = (i + 1) % n;
+                    mesh.add_triangle(b0 + i, b0 + j, b1 + i);
+                    mesh.add_triangle(b0 + j, b1 + j, b1 + i);
+                }
+            }
+        }
+        p.add(mesh);
+    }
+    p.circle_filled(at, 3.5, color);
+}
+
+/// The slider under the side pane's page shown (`.nav-ind`): when the page
+/// changes it runs to the new line, stretching on the way (`placeNavInd`).
+fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Rect) {
+    #[derive(Clone, Copy)]
+    struct Ind {
+        at: f32,
+        from: f32,
+        t0: f64,
+    }
+    let ctx = ui.ctx();
+    let id = Id::new("chrome-nav-ind");
+    let now = ctx.input(|i| i.time);
+    let mut st = ctx.data_mut(|d| d.get_temp::<Ind>(id)).unwrap_or(Ind { at: f32::NAN, from: on.top(), t0: f64::NEG_INFINITY });
+    if st.at != on.top() {
+        st = if st.at.is_nan() { Ind { at: on.top(), ..st } } else { Ind { at: on.top(), from: st.at, t0: now } };
+        ctx.data_mut(|d| d.insert_temp(id, st));
+    }
+    let t = ((now - st.t0) / 0.56) as f32;
+    let (y, sx, sy) = if t >= 1.0 {
+        (on.top(), 1.0, 1.0)
+    } else {
+        ctx.request_repaint();
+        // The easing runs over the whole animation; the key frames are
+        // linear between them, and the overshoot runs past the last one.
+        let p = chrome_bezier(0.3, 1.2, 0.45, 1.0, t);
+        let mid = st.from + (on.top() - st.from) * 0.62;
+        let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
+        if p <= 0.45 {
+            let k = p / 0.45;
+            (lerp(st.from, mid, k), lerp(1.0, 0.97, k), lerp(1.0, 1.22, k))
+        } else {
+            let k = (p - 0.45) / 0.55;
+            (lerp(mid, on.top(), k), lerp(0.97, 1.0, k), lerp(1.22, 1.0, k))
+        }
+    };
+    let rect = Rect::from_center_size(pos2(on.center().x, y + on.height() / 2.0), vec2(on.width() * sx, on.height() * sy));
+    let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), 6.0, 28.0, chrome_nav_shadow());
+    let fill = egui::Shape::rect_filled(rect, 10.0, pal().nav_ind);
+    ui.painter().set(slot, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(rect, 10.0, pal().btn_rim)]));
+}
+
+/// A card at the foot of the side pane (`.relays`): its title with 管理
+/// sliding in while the pointer is on it, then a line per item (a dot, its
+/// name, how it is).
+fn chrome_side_card(ui: &mut egui::Ui, title: &str, lines: &[(Color32, bool, String, String)], name: &str) -> egui::Response {
+    let h = 10.0 + 17.4 + 4.0 + 22.0 * lines.len() as f32 + 8.0;
+    let (card, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+    let ctx = ui.ctx().clone();
+    let hot = r.hovered();
+    let bg = chrome_tween(&ctx, r.id.with("bg"), hot as u8 as f32, 0.2, chrome_ease);
+    let go_a = chrome_tween(&ctx, r.id.with("go-a"), hot as u8 as f32, 0.2, chrome_ease);
+    let go_x = chrome_tween(&ctx, r.id.with("go-x"), if hot { 0.0 } else { -4.0 }, 0.3, chrome_spring);
+    let press = chrome_press(&ctx, r.id, r.is_pointer_button_down_on());
+    ui.with_visual_transform(chrome_scale_about(card.center(), press), |ui| {
+        let p = ui.painter();
+        p.rect(card, 14.0, pal().card.lerp_to_gamma(pal().fill_hover, bg), Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
+        p.add(chrome_top_light(card, 14.0, pal().btn_rim));
+        let (x0, x1) = (card.left() + 10.0, card.right() - 10.0);
+        let hy = card.top() + 10.0 + 8.7;
+        p.text(pos2(x0, hy), Align2::LEFT_CENTER, title, bold(12.0), pal().text2);
+        if go_a > 0.0 {
+            p.text(pos2(x1 + go_x, hy), Align2::RIGHT_CENTER, tr("管理", "Manage"), bold(11.0), chrome_accent_text().gamma_multiply(go_a));
+        }
+        for (i, (dot, glow, left, right)) in lines.iter().enumerate() {
+            let cy = card.top() + 10.0 + 17.4 + 4.0 + 22.0 * i as f32 + 11.0;
+            chrome_dot(p, pos2(x0 + 3.5, cy), *dot, *glow);
+            let rg = p.layout_no_wrap(right.clone(), font(12.0), pal().text2);
+            let rw = rg.size().x;
+            p.galley(pos2(x1 - rw, cy - rg.size().y / 2.0), rg, pal().text2);
+            let lg = one_line(ui, left, font(12.0), pal().text, x1 - rw - 8.0 - (x0 + 15.0));
+            p.galley(pos2(x0 + 15.0, cy - lg.size().y / 2.0), lg, pal().text);
+        }
+    });
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A convex polygon filled with a colour that varies with the position
@@ -1927,151 +2139,96 @@ impl App {
     }
 
     fn left(&mut self, ui: &mut egui::Ui, snap: &Snap) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        // This computer (clickable to jump to device name in Settings).
-        let (rect, me_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
-        me_resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("修改本机设备名称", "Change this device's name")));
-        let me_ht = ui.ctx().animate_bool_with_time(me_resp.id.with("hot"), me_resp.hovered(), 0.14);
-        let p = ui.painter();
-        if me_ht > 0.0 {
-            p.rect_filled(rect, 8.0, veil((12.0 * me_ht).round() as u8));
-        }
-        let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
-        p.rect_filled(av, 10.0, accent().gamma_multiply(0.10));
-        glyph(p, av.center(), ic::DESKTOP, 20.0, link());
-        let x = av.right() + 12.0;
-        let name = if snap.name.is_empty() { "…" } else { &snap.name };
-        let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
-        let top = av.center().y - (g.size().y + 17.0) / 2.0;
-        let gh = g.size().y;
-        ui.painter().galley(pos2(x, top), g, pal().text);
-        let (dot, state) = if snap.me.is_empty() {
-            (pal().gone, tr("本机 · 正在启动", "This PC · Starting"))
-        } else if snap.host_only {
-            (pal().green, tr("本机 · 在线 · 只被控", "Online · Host Only"))
-        } else {
-            (pal().green, tr("本机 · 在线", "This PC · Online"))
-        };
-        let y = top + gh + 9.0;
-        ui.painter().circle_filled(pos2(x + 3.5, y), 3.5, dot);
-        ui.painter().text(pos2(x + 13.0, y), Align2::LEFT_CENTER, state, font(12.0), pal().text2);
-        if me_resp
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let ctx = ui.ctx().clone();
+        // This computer (`.me`): a click goes to its name in Settings.
+        let (rect, me) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+        me.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("修改本机设备名称", "Change this device's name")));
+        let bg = chrome_tween(&ctx, me.id.with("bg"), me.hovered() as u8 as f32, 0.2, chrome_ease_demo);
+        let press = chrome_press(&ctx, me.id, me.is_pointer_button_down_on());
+        ui.with_visual_transform(chrome_scale_about(rect.center(), press), |ui| {
+            let p = ui.painter();
+            if bg > 0.0 {
+                p.rect_filled(rect, 14.0, pal().fill.gamma_multiply(bg));
+            }
+            let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
+            p.rect(av, 10.0, pal().av, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
+            glyph(p, av.center(), ic::DESKTOP, 17.0, pal().text);
+            let x = av.right() + 12.0;
+            let name = if snap.name.is_empty() { "…" } else { &snap.name };
+            let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
+            p.galley(pos2(x, rect.top() + 19.3 - g.size().y / 2.0), g, pal().text);
+            let state = if snap.me.is_empty() {
+                tr("本机 · 正在启动", "This PC · Starting")
+            } else if snap.host_only {
+                tr("本机 · 只被控", "This PC · Host Only")
+            } else {
+                tr("本机", "This PC")
+            };
+            p.text(pos2(x, rect.top() + 38.0), Align2::LEFT_CENTER, state, font(12.0), pal().text2);
+        });
+        if me
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tr("点击前往设置修改设备名称", "Click to change device name in Settings"))
             .clicked()
         {
             self.jump_settings(SettingsTarget::SelfName);
         }
-        ui.add_space(10.0);
+        ui.add_space(14.0);
 
-        if nav(ui, ic::DEVICES, tr("设备", "Devices"), self.page == Page::Devices, Some(snap.devs.len())).clicked() {
+        // The slider goes under the lines, where the page shown is.
+        let ind = ui.painter().add(egui::Shape::Noop);
+        let dev = nav(ui, ic::DEVICES, tr("设备", "Devices"), self.page == Page::Devices, Some(snap.devs.len()));
+        ui.add_space(3.0);
+        let set = nav(ui, ic::GEAR, tr("设置", "Settings"), self.page == Page::Settings, None);
+        chrome_nav_ind(ui, ind, if self.page == Page::Devices { dev.rect } else { set.rect });
+        if dev.clicked() {
             self.set_page(Page::Devices);
         }
-        if nav(ui, ic::GEAR, tr("设置", "Settings"), self.page == Page::Settings, None).clicked() {
+        if set.clicked() {
             self.set_page(Page::Settings);
         }
 
+        // At the foot: the virtual displays on, then the relays.
         let relays: Vec<_> = snap.relays.iter().filter(|r| !self.hidden_relay(&r.url)).collect();
         if relays.is_empty() && snap.vdisplays.is_empty() {
             return;
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if !relays.is_empty() {
-                let h = 16.0 + 18.0 + 4.0 + (relays.len() as f32) * 22.0;
-                let (card, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理自建中转", "Manage private relays")));
-                let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.14);
-                let p = ui.painter();
-                {
-                    p.rect_filled(card, 10.0, pal().card.lerp_to_gamma(veil(36), ht));
-                    rim(p, card, 10.0);
-                }
-                if false {
-                    p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
-                }
-                let head_y = card.top() + 8.0 + 9.0;
-                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("自建中转", "Private Relays"), font(12.0), pal().text2);
-                if ht > 0.02 {
-                    p.text(
-                        pos2(card.right() - 8.0, head_y),
-                        Align2::RIGHT_CENTER,
-                        tr("管理", "Manage"),
-                        font(11.0),
-                        link().gamma_multiply(ht),
-                    );
-                }
-                let mut ry = card.top() + 8.0 + 18.0 + 4.0;
-                for relay in &relays {
-                    let row_rect = Rect::from_min_size(pos2(card.left(), ry), vec2(card.width(), 22.0));
-                    let (color, state) = match relay.state.as_str() {
-                        "home" => (pal().green, tr("首选 · 已连接", "Primary · Connected")),
-                        "on" => (pal().green, tr("已连接", "Connected")),
-                        "pdown" => (pal().amber, tr("首选不可用", "Primary down")),
-                        "down" => (pal().amber, tr("未连接", "Not connected")),
-                        "fail" => (pal().amber, tr("连接失败", "Unreachable")),
-                        _ => (pal().gone, "…"),
-                    };
-                    let p = ui.painter();
-                    p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, color);
-                    let right = p.layout_no_wrap(state.to_string(), font(12.0), pal().text2);
-                    let rw = right.size().x;
-                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, pal().text2);
-                    let host = one_line(ui, &short_host(&relay.url), font(12.0), pal().text, row_rect.width() - 23.0 - rw - 16.0);
-                    let hy = row_rect.center().y - host.size().y / 2.0;
-                    ui.painter().galley(pos2(row_rect.left() + 23.0, hy), host, pal().text);
-                    ry += 22.0;
-                }
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tr("前往设置管理自建中转", "Manage private relays in Settings"))
-                    .clicked()
-                {
+                let lines: Vec<_> = relays
+                    .iter()
+                    .map(|relay| {
+                        let (color, glow, state) = match relay.state.as_str() {
+                            "home" => (pal().green, true, tr("首选 · 已连接", "Primary · Connected")),
+                            "on" => (pal().green, true, tr("已连接", "Connected")),
+                            "pdown" => (pal().amber, true, tr("首选不可用", "Primary down")),
+                            "down" => (pal().amber, true, tr("未连接", "Not connected")),
+                            "fail" => (pal().amber, true, tr("连接失败", "Unreachable")),
+                            _ => (pal().gone, false, "…"),
+                        };
+                        (color, glow, short_host(&relay.url), state.to_string())
+                    })
+                    .collect();
+                let r = chrome_side_card(ui, tr("自建中转", "Private Relays"), &lines, tr("管理自建中转", "Manage private relays"));
+                if r.on_hover_text(tr("前往设置管理自建中转", "Manage private relays in Settings")).clicked() {
                     self.jump_settings(SettingsTarget::Relays);
                 }
                 if !snap.vdisplays.is_empty() {
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
             }
             if !snap.vdisplays.is_empty() {
-                let h = 16.0 + 18.0 + 4.0 + (snap.vdisplays.len() as f32) * 22.0;
-                let (card, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理虚拟屏", "Manage virtual displays")));
-                let ht = ui.ctx().animate_bool_with_time(r.id.with("vdhot"), r.hovered(), 0.14);
-                let p = ui.painter();
-                {
-                    p.rect_filled(card, 10.0, pal().card.lerp_to_gamma(veil(36), ht));
-                    rim(p, card, 10.0);
-                }
-                if false {
-                    p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
-                }
-                let head_y = card.top() + 8.0 + 9.0;
-                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("虚拟屏", "Virtual Displays"), font(12.0), pal().text2);
-                if ht > 0.02 {
-                    p.text(
-                        pos2(card.right() - 8.0, head_y),
-                        Align2::RIGHT_CENTER,
-                        tr("管理", "Manage"),
-                        font(11.0),
-                        link().gamma_multiply(ht),
-                    );
-                }
-                let mut ry = card.top() + 8.0 + 18.0 + 4.0;
-                for vd in &snap.vdisplays {
-                    let row_rect = Rect::from_min_size(pos2(card.left(), ry), vec2(card.width(), 22.0));
-                    let name = if is_en() { format!("Virtual {}", vd.slot) } else { format!("虚拟屏 {}", vd.slot) };
-                    let res = format!("{}×{}", vd.width, vd.height);
-                    let p = ui.painter();
-                    p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, accent());
-                    let right = p.layout_no_wrap(res, font(12.0), pal().text2);
-                    let rw = right.size().x;
-                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, pal().text2);
-                    let label = one_line(ui, &name, font(12.0), pal().text, row_rect.width() - 23.0 - rw - 16.0);
-                    let ly = row_rect.center().y - label.size().y / 2.0;
-                    ui.painter().galley(pos2(row_rect.left() + 23.0, ly), label, pal().text);
-                    ry += 22.0;
-                }
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage"))
+                let lines: Vec<_> = snap
+                    .vdisplays
+                    .iter()
+                    .map(|vd| {
+                        let name = if is_en() { format!("Virtual {}", vd.slot) } else { format!("虚拟屏 {}", vd.slot) };
+                        (chrome_accent_text(), true, name, format!("{}×{}", vd.width, vd.height))
+                    })
+                    .collect();
+                let r = chrome_side_card(ui, tr("虚拟屏", "Virtual Displays"), &lines, tr("管理虚拟屏", "Manage virtual displays"));
+                if r.on_hover_text(tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage"))
                     .clicked()
                 {
                     self.jump_settings(SettingsTarget::Vdisplay);
