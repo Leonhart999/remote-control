@@ -70,8 +70,10 @@ const OVER_ESTIMATE: f64 = 1.25;
 const MAX_FLOOR_RTT: Duration = Duration::from_millis(400);
 /// Sliding window for `min_rtt` so a path shift (e.g. direct -> relay or a
 /// cross-border reroute >25% higher) ages out the old baseline instead of
-/// permanently locking `is_congested()` true and shrinking `ceiling()`.
-const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+/// permanently locking `is_congested()` true and shrinking `ceiling()`. Not
+/// shorter: a hotspot can queue for over 10 s, and a queued RTT must not
+/// become the new minimum or queueing stops counting as congestion.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(30);
 /// Bucket granularity for `MinRttWindow` (at most 31 buckets in flight).
 const MIN_RTT_BUCKET: Duration = Duration::from_secs(1);
 /// Queueing delay below `max(min_rtt / 4, 25 ms)` indicates loss is random link
@@ -540,22 +542,22 @@ mod tests {
         assert!(c.random_loss_gain() > 1.1);
 
         // Route shifts to a 210 ms relay/reroute (>25% higher): initially flagged congested
-        // while the 120 ms baseline is still inside the 10 s window.
-        for sec in 1..=8 {
+        // while the 120 ms baseline is still inside the 30 s window.
+        for sec in 1..=25 {
             c.observe_rtt(t0 + Duration::from_secs(sec), Duration::from_millis(210));
         }
-        assert!(c.is_congested(), "within 10 s window old 120 ms baseline still holds");
+        assert!(c.is_congested(), "within 30 s window old 120 ms baseline still holds");
         assert_eq!(c.min_rtt, Some(Duration::from_millis(120)));
 
-        // Once the old 120 ms bucket expires (>10 s), min_rtt adapts to 210 ms,
+        // Once the old 120 ms bucket expires (>30 s), min_rtt adapts to 210 ms,
         // is_congested clears, and random-loss compensation resumes.
-        c.observe_rtt(t0 + Duration::from_secs(11), Duration::from_millis(210));
+        c.observe_rtt(t0 + Duration::from_secs(31), Duration::from_millis(210));
         assert_eq!(c.min_rtt, Some(Duration::from_millis(210)));
-        assert!(!c.is_congested(), "after 10 s old baseline must age out");
+        assert!(!c.is_congested(), "after 30 s old baseline must age out");
         assert!(c.random_loss_gain() > 1.1);
 
         // A lower RTT (e.g. direct path returns at 40 ms) still takes effect immediately.
-        c.observe_rtt(t0 + Duration::from_secs(12), Duration::from_millis(40));
+        c.observe_rtt(t0 + Duration::from_secs(32), Duration::from_millis(40));
         assert_eq!(c.min_rtt, Some(Duration::from_millis(40)));
         assert!(!c.is_congested());
     }

@@ -284,21 +284,17 @@ impl AudioSender {
             let buf = &self.wire_buf;
             let mut stream = self.stream.take();
             let res: Result<SendStream> = self.rt.block_on(async {
-                tokio::time::timeout(Duration::from_millis(200), async {
-                    let mut s = match stream.take() {
-                        Some(s) => s,
-                        None => {
-                            let mut s = conn.open_uni().await?;
-                            let _ = s.set_priority(10);
-                            s.write_all(&[STREAM_AUDIO]).await?;
-                            s
-                        }
-                    };
-                    s.write_all(buf).await?;
-                    Ok::<SendStream, anyhow::Error>(s)
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("audio stream write timeout"))?
+                let mut s = match stream.take() {
+                    Some(s) => s,
+                    None => {
+                        let mut s = conn.open_uni().await?;
+                        let _ = s.set_priority(10);
+                        s.write_all(&[STREAM_AUDIO]).await?;
+                        s
+                    }
+                };
+                s.write_all(buf).await?;
+                Ok(s)
             });
             match res {
                 Ok(s) => self.stream = Some(s),
