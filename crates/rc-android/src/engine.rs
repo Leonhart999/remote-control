@@ -892,7 +892,6 @@ impl Engine {
         }
 
         let auto_spec = normalize_phone_spec(screen_w, screen_h, screen_hz);
-        let controller_id = self.inner.me.to_string();
         let inner_hello = self.inner.clone();
         let target_hello = target_str.clone();
         let inner_active = self.inner.clone();
@@ -916,7 +915,6 @@ impl Engine {
                         hz: pref.custom_hz,
                         dpi_percent: 100,
                     },
-                    controller_id: controller_id.clone(),
                     last_display_id: pref.last_display_id,
                     read_only: false,
                 }

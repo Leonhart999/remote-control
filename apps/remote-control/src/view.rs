@@ -707,9 +707,6 @@ fn run_connected(
         no_sas: Mutex::default(),
     });
     let id = a.id.to_string();
-    let controller_id = crate::ident::identify(route.link.secret.public(), &proof)
-        .map(|e| e.to_string())
-        .unwrap_or_else(|_| route.link.secret.public().to_string());
     crate::quality::start(&id, a.fps, a.mbps);
     crate::quality::line_used(route.relay_only, !a.relay_only);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
@@ -751,7 +748,7 @@ fn run_connected(
                     caps,
                     proof: proof.clone(),
                     quality: choice.quality(init_screen),
-                    vdisplay: crate::quality::build_vdisp_hello(&id, &controller_id, a.view_only),
+                    vdisplay: crate::quality::build_vdisp_hello(&id, a.view_only),
                 };
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
@@ -933,7 +930,6 @@ fn run_connected(
         let sim_burst = a.sim_burst;
         let view_only = a.view_only;
         let dev_id = id.clone();
-        let ctrl_id = controller_id.clone();
         let rt_handle = rt.handle().clone();
         rt.spawn(async move {
             let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone());
@@ -1095,7 +1091,7 @@ fn run_connected(
                         caps,
                         proof: proof.clone(),
                         quality,
-                        vdisplay: crate::quality::build_vdisp_hello(&dev_id, &ctrl_id, view_only),
+                        vdisplay: crate::quality::build_vdisp_hello(&dev_id, view_only),
                     };
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;

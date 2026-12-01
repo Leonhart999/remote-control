@@ -392,7 +392,7 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
     }
 }
 
-pub fn build_vdisp_hello(device: &str, controller_id: &str, read_only: bool) -> VdisplayHello {
+pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
     let pref = vdisp_pref(device);
     let follow = follow_vdisplay_spec();
     let custom = VdisplaySpec {
@@ -412,7 +412,6 @@ pub fn build_vdisp_hello(device: &str, controller_id: &str, read_only: bool) -> 
         auto_spec: follow,
         auto_mode,
         saved_spec: custom,
-        controller_id: controller_id.to_string(),
         last_display_id: pref.last_display_id,
         read_only,
     }

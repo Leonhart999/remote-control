@@ -247,7 +247,6 @@ async fn stream(
     *sh.quality.lock().unwrap() = hello.quality;
     let vdisp_hello = hello.vdisplay;
     let read_only = vdisp_hello.read_only;
-    let controller_id = if vdisp_hello.controller_id.is_empty() { peer_id.clone() } else { vdisp_hello.controller_id.clone() };
 
     crate::monitors::set_vdisplay_manager(&sh.monitors, vdisplay.clone());
     if let Some(vd) = &vdisplay {
@@ -290,7 +289,7 @@ async fn stream(
     {
         // Rule 4: headless host with driver installed and prior auto-display preference.
         let vd = vd.clone();
-        let cid = controller_id.clone();
+        let cid = peer_id.clone();
         let pname = peer_name.clone();
         match tokio::task::spawn_blocking(move || {
             vd.add_remote(&cid, &pname, DisplayKind::Auto, spec.width, spec.height, spec.hz, spec.dpi_percent)
@@ -393,7 +392,7 @@ async fn stream(
         clip.as_deref(),
         &audio_host,
         vdisplay.as_ref(),
-        &controller_id,
+        &peer_id,
         &peer_name,
         read_only,
         want_windows,
@@ -637,7 +636,7 @@ async fn control_loop(
     clip: Option<&ClipSync>,
     audio_host: &AudioHost,
     vdisplay: Option<&VirtualDisplayManager>,
-    controller_id: &str,
+    peer_id: &str,
     peer_name: &str,
     read_only: bool,
     want_windows: bool,
@@ -826,7 +825,7 @@ async fn control_loop(
                     });
                     continue;
                 }
-                let cid = controller_id.to_string();
+                let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 let res = tokio::task::spawn_blocking(move || {
                     vd.add_remote(&cid, &pname, d_kind, width, height, hz, dpi_percent)

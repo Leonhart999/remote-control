@@ -319,7 +319,6 @@ pub struct VdisplayHello {
     /// `0` = first time (prompt if no displays), `1` = use `auto_spec`, `2` = use `saved_spec`.
     pub auto_mode: u8,
     pub saved_spec: VdisplaySpec,
-    pub controller_id: String,
     pub last_display_id: String,
     pub read_only: bool,
 }
@@ -329,7 +328,7 @@ impl VdisplayHello {
         self.auto_spec.write(w);
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
-        w.str(&self.controller_id).str(&self.last_display_id).u8(self.read_only as u8);
+        w.str(&self.last_display_id).u8(self.read_only as u8);
     }
 
     fn read(r: &mut R) -> Result<Self> {
@@ -337,7 +336,6 @@ impl VdisplayHello {
             auto_spec: VdisplaySpec::read(r)?,
             auto_mode: r.u8()?,
             saved_spec: VdisplaySpec::read(r)?,
-            controller_id: r.str()?,
             last_display_id: r.str()?,
             read_only: r.u8()? != 0,
         })
@@ -1018,7 +1016,6 @@ mod tests {
                     auto_spec: VdisplaySpec { width: 2560, height: 1440, hz: 144, dpi_percent: 150 },
                     auto_mode: 2,
                     saved_spec: VdisplaySpec { width: 3440, height: 1440, hz: 100, dpi_percent: 100 },
-                    controller_id: "peer-abc".into(),
                     last_display_id: r"\\.\DISPLAY1".into(),
                     read_only: true,
                 },
