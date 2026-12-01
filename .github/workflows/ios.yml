@@ -47,11 +47,25 @@ jobs:
           cd apps/rc-ios && xcodegen generate
 
       - name: Logic tests (simulator)
+        id: simulator_tests
+        timeout-minutes: 20
         run: |
           cd apps/rc-ios
           SIM=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPad")))')
+          xcrun simctl bootstatus "$SIM" -b
           xcodebuild test -project RemoteControl.xcodeproj -scheme RemoteControl \
-            -destination "id=$SIM" -only-testing:RemoteControlTests -quiet
+            -destination "id=$SIM" -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/LogicTests.xcresult" \
+            -only-testing:RemoteControlTests -quiet
+
+      - name: Save failed simulator test report
+        if: ${{ failure() && steps.simulator_tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-logic-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/LogicTests.xcresult
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Build unsigned IPA
         env:
