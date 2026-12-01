@@ -889,7 +889,7 @@ fun AudioSettingsSection(
     val hostActive = if (hostDragging) {
         shownHostVolume > 0
     } else {
-        !audio.muteHost && audio.displayHostVolume > 0
+        audio.displayHostVolume > 0
     }
 
     Column(

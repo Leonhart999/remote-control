@@ -484,7 +484,6 @@ pub struct CaptureState {
     pub stop: AtomicBool,
     pub enabled: AtomicBool,
     pub channels: AtomicU8,
-    pub mute_host: AtomicBool,
     pub lossless: AtomicBool,
     pub max_rate_hz: AtomicU32,
     pub host_volume: AtomicU8,
@@ -493,38 +492,20 @@ pub struct CaptureState {
 }
 
 impl CaptureState {
-    pub fn new(enabled: bool, channels: u8, mute_host: bool, lossless: bool) -> Self {
-        Self::new_with_red_level(enabled, channels, mute_host, lossless, Arc::new(AtomicU8::new(0)))
+    pub fn new(enabled: bool, channels: u8, lossless: bool) -> Self {
+        Self::new_with_red_level(enabled, channels, lossless, Arc::new(AtomicU8::new(0)))
     }
 
-    pub fn new_with_red_level(
-        enabled: bool,
-        channels: u8,
-        mute_host: bool,
-        lossless: bool,
-        red_level: Arc<AtomicU8>,
-    ) -> Self {
+    pub fn new_with_red_level(enabled: bool, channels: u8, lossless: bool, red_level: Arc<AtomicU8>) -> Self {
         Self {
             stop: AtomicBool::new(false),
             enabled: AtomicBool::new(enabled),
             channels: AtomicU8::new(channels.clamp(1, 2)),
-            mute_host: AtomicBool::new(mute_host),
             lossless: AtomicBool::new(lossless),
             max_rate_hz: AtomicU32::new(0),
-            host_volume: AtomicU8::new(if mute_host { 0 } else { HOST_VOL_UNCHANGED }),
+            host_volume: AtomicU8::new(HOST_VOL_UNCHANGED),
             host_volume_gen: AtomicU32::new(0),
             red_level,
-        }
-    }
-
-    fn effective_host_volume(&self) -> u8 {
-        let v = self.host_volume.load(Ordering::Relaxed);
-        if v <= 100 {
-            v
-        } else if self.mute_host.load(Ordering::Relaxed) {
-            0
-        } else {
-            HOST_VOL_UNCHANGED
         }
     }
 }
@@ -544,7 +525,7 @@ impl CaptureLoop {
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.context("MMDeviceEnumerator")?;
         let mut vol_guard = HostVolumeGuard::new(enumerator.clone());
         let mut last_vol_gen = shared.host_volume_gen.load(Ordering::Relaxed);
-        let init_state = match vol_guard.set_target(shared.effective_host_volume()) {
+        let init_state = match vol_guard.set_target(shared.host_volume.load(Ordering::Relaxed)) {
             Some(s) => Some(s),
             None => vol_guard.poll(),
         };
@@ -568,7 +549,7 @@ impl CaptureLoop {
                 last_vol_gen = cur_gen;
                 vol_guard.invalidate_applied();
             }
-            if let Some((volume, muted)) = vol_guard.set_target(shared.effective_host_volume())
+            if let Some((volume, muted)) = vol_guard.set_target(shared.host_volume.load(Ordering::Relaxed))
                 && !emit(CaptureEvent::HostState { volume, muted })
             {
                 return Ok(());
@@ -645,7 +626,7 @@ impl CaptureLoop {
                     last_vol_gen = cur_gen;
                     vol_guard.invalidate_applied();
                 }
-                if let Some((volume, muted)) = vol_guard.set_target(shared.effective_host_volume())
+                if let Some((volume, muted)) = vol_guard.set_target(shared.host_volume.load(Ordering::Relaxed))
                     && !emit(CaptureEvent::HostState { volume, muted })
                 {
                     let _ = unsafe { audio_client.Stop() };
@@ -1474,19 +1455,8 @@ mod tests {
         assert_eq!(pct_to_scalar(100), 1.0);
         assert_eq!(pct_to_scalar(200), 1.0);
 
-        let st_unmuted = CaptureState::new(false, 2, false, false);
-        assert_eq!(st_unmuted.host_volume.load(Ordering::Relaxed), HOST_VOL_UNCHANGED);
-        assert_eq!(st_unmuted.effective_host_volume(), HOST_VOL_UNCHANGED);
-
-        let st_muted = CaptureState::new(false, 2, true, false);
-        assert_eq!(st_muted.host_volume.load(Ordering::Relaxed), 0);
-        assert_eq!(st_muted.effective_host_volume(), 0);
-
-        st_unmuted.host_volume.store(65, Ordering::Relaxed);
-        assert_eq!(st_unmuted.effective_host_volume(), 65);
-        st_unmuted.host_volume.store(HOST_VOL_UNCHANGED, Ordering::Relaxed);
-        st_unmuted.mute_host.store(true, Ordering::Relaxed);
-        assert_eq!(st_unmuted.effective_host_volume(), 0);
+        let st = CaptureState::new(false, 2, false);
+        assert_eq!(st.host_volume.load(Ordering::Relaxed), HOST_VOL_UNCHANGED);
     }
 
     #[test]

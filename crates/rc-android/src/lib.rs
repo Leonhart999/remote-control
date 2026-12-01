@@ -685,12 +685,11 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAudioV
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAudioOptions(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    mute_host: jboolean,
     lossless: jboolean,
     channels: jint,
 ) {
     if let Some(eng) = get_engine() {
-        eng.set_audio_options(mute_host != 0, lossless != 0, channels);
+        eng.set_audio_options(lossless != 0, channels);
     }
 }
 

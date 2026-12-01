@@ -206,12 +206,11 @@ pub struct AudioCfg {
     pub enabled: bool,
     /// 1 = mono, 2 = stereo.
     pub channels: u8,
-    pub mute_host: bool,
     /// false = Opus 48 kHz, true = Lossless 24-bit PCM at min(host, viewer) sample rate.
     pub lossless: bool,
     /// Viewer's output device native sample rate in Hz (0 = unspecified / no cap).
     pub max_rate_hz: u32,
-    /// Target host speaker volume (`0..=100`), or `HOST_VOL_UNCHANGED` (`255`).
+    /// Target host speaker volume (`0..=100`, 0 mutes the speakers), or `HOST_VOL_UNCHANGED` (`255`).
     pub host_volume: u8,
 }
 
@@ -220,7 +219,6 @@ impl Default for AudioCfg {
         Self {
             enabled: true,
             channels: 2,
-            mute_host: false,
             lossless: false,
             max_rate_hz: 0,
             host_volume: HOST_VOL_UNCHANGED,
@@ -815,7 +813,6 @@ impl Msg {
                 let host_vol = if c.host_volume <= 100 { c.host_volume } else { HOST_VOL_UNCHANGED };
                 w.u8(c.enabled as u8)
                     .u8(c.channels.clamp(1, 2))
-                    .u8(c.mute_host as u8)
                     .u8(c.lossless as u8)
                     .u32(c.max_rate_hz)
                     .u8(host_vol);
@@ -969,14 +966,13 @@ impl Msg {
             80 => {
                 let enabled = r.u8()? != 0;
                 let channels = r.u8()?.clamp(1, 2);
-                let mute_host = r.u8()? != 0;
                 let lossless = r.u8()? != 0;
                 let max_rate_hz = r.u32()?;
                 let host_volume = match r.u8()? {
                     v if v <= 100 => v,
                     _ => HOST_VOL_UNCHANGED,
                 };
-                Msg::Audio(AudioCfg { enabled, channels, mute_host, lossless, max_rate_hz, host_volume })
+                Msg::Audio(AudioCfg { enabled, channels, lossless, max_rate_hz, host_volume })
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
             82 => Msg::WatchWindows { mode: r.u8()? },
@@ -1096,7 +1092,6 @@ mod tests {
             Msg::Audio(AudioCfg {
                 enabled: false,
                 channels: 1,
-                mute_host: true,
                 lossless: true,
                 max_rate_hz: 96_000,
                 host_volume: 0,
@@ -1104,7 +1099,6 @@ mod tests {
             Msg::Audio(AudioCfg {
                 enabled: true,
                 channels: 2,
-                mute_host: false,
                 lossless: false,
                 max_rate_hz: 48_000,
                 host_volume: 35,

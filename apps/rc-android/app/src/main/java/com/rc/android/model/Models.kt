@@ -178,7 +178,6 @@ data class AudioState(
     val volume: Int = 100,
     val lastNonzeroVol: Int = 100,
     val channels: Int = 2,
-    val muteHost: Boolean = false,
     val lossless: Boolean = false,
     val activeRateHz: Int = 48_000,
     val hostVolume: Int = 100,
@@ -188,11 +187,11 @@ data class AudioState(
         get() = if (enabled) volume.coerceIn(0, 100) else 0
 
     val displayHostVolume: Int
-        get() = if (muteHost) 0 else hostVolume.coerceIn(0, 100)
+        get() = hostVolume.coerceIn(0, 100)
 
     val statusSummary: String
         get() {
-            val hostMuted = muteHost || displayHostVolume == 0
+            val hostMuted = displayHostVolume == 0
             if (!enabled || volume <= 0) {
                 return if (hostMuted) "未传回本机 · 对方已静音" else "未传回本机"
             }

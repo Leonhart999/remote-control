@@ -303,7 +303,6 @@ struct AudioStateJson {
     volume: u8,
     last_nonzero_vol: u8,
     channels: u8,
-    mute_host: bool,
     lossless: bool,
     active_rate_hz: u32,
     host_volume: u8,
@@ -316,7 +315,6 @@ struct AudioEngineState {
     volume: u8,
     last_nonzero_vol: u8,
     channels: u8,
-    mute_host: bool,
     lossless: bool,
     active_rate_hz: u32,
     device_max_rate_hz: u32,
@@ -338,7 +336,6 @@ impl Default for AudioEngineState {
             volume: 100,
             last_nonzero_vol: 100,
             channels: 2,
-            mute_host: false,
             lossless: false,
             active_rate_hz: SAMPLE_RATE,
             device_max_rate_hz: 0,
@@ -374,13 +371,9 @@ impl AudioEngineState {
             enabled: self.enabled,
             volume: self.volume,
             channels: self.channels.clamp(1, 2),
-            mute_host: if self.host_volume <= 100 {
-                self.host_volume == 0
-            } else {
-                self.mute_host
-            },
             lossless: self.lossless,
             host_volume: self.host_volume,
+            ..Default::default()
         }
     }
 
@@ -394,7 +387,6 @@ impl AudioEngineState {
             volume: self.volume,
             last_nonzero_vol: self.last_nonzero_vol,
             channels: self.channels.clamp(1, 2),
-            mute_host: self.is_host_muted(),
             lossless: self.lossless,
             active_rate_hz: self.active_rate_hz,
             host_volume: self.display_host_volume(),
@@ -852,7 +844,6 @@ impl Engine {
             a.volume = initial_audio.volume;
             a.last_nonzero_vol = initial_audio.volume;
             a.channels = initial_audio.channels;
-            a.mute_host = initial_audio.mute_host;
             a.lossless = initial_audio.lossless;
             a.active_rate_hz = SAMPLE_RATE;
             a.host_volume = initial_audio.host_volume;
@@ -983,7 +974,6 @@ impl Engine {
                                 a.last_host_vol_sent_val = None;
                             }
                             a.host_volume = effective;
-                            a.mute_host = muted || vol == 0;
                         }
                         if a.display_host_volume() != prev_display
                             || a.is_host_muted() != prev_muted
@@ -1182,7 +1172,6 @@ impl Engine {
             let prev_last_nz = a.last_nonzero_host_vol;
 
             a.host_volume = vol;
-            a.mute_host = vol == 0;
             if vol > 0 {
                 a.last_nonzero_host_vol = vol;
             }
@@ -1240,10 +1229,8 @@ impl Engine {
             if cur > 0 {
                 a.last_nonzero_host_vol = cur;
                 a.host_volume = 0;
-                a.mute_host = true;
             } else {
                 a.host_volume = a.last_nonzero_host_vol.clamp(1, 100);
-                a.mute_host = false;
             }
             a.host_vol_dragging = false;
             a.last_host_vol_cmd_at = Some(now);
@@ -1269,31 +1256,12 @@ impl Engine {
         }
     }
 
-    pub fn set_audio_options(&self, mute_host: bool, lossless: bool, channels: i32) {
+    pub fn set_audio_options(&self, lossless: bool, channels: i32) {
         let ch = channels.clamp(1, 2) as u8;
         let (device_id, pref, cfg, json) = {
             let mut a = self.inner.audio.lock().unwrap();
-            let was_host_muted = a.is_host_muted();
-            if was_host_muted == mute_host && a.lossless == lossless && a.channels == ch {
+            if a.lossless == lossless && a.channels == ch {
                 return;
-            }
-            if was_host_muted != mute_host {
-                let now = Instant::now();
-                if mute_host {
-                    let cur = a.display_host_volume();
-                    if cur > 0 {
-                        a.last_nonzero_host_vol = cur;
-                    }
-                    a.host_volume = 0;
-                    a.mute_host = true;
-                } else {
-                    a.host_volume = a.last_nonzero_host_vol.clamp(1, 100);
-                    a.mute_host = false;
-                }
-                a.host_vol_dragging = false;
-                a.last_host_vol_cmd_at = Some(now);
-                a.last_host_vol_sent = Some(now);
-                a.last_host_vol_sent_val = Some(a.host_volume);
             }
             a.lossless = lossless;
             a.channels = ch;
@@ -3189,7 +3157,6 @@ mod keep_tests {
             volume: 75,
             last_nonzero_vol: 75,
             channels: 2,
-            mute_host: true,
             lossless: true,
             active_rate_hz: 96_000,
             device_max_rate_hz: 192_000,
@@ -3205,7 +3172,7 @@ mod keep_tests {
         let json = serde_json::to_string(&st.to_json()).unwrap();
         assert_eq!(
             json,
-            r#"{"enabled":true,"volume":75,"lastNonzeroVol":75,"channels":2,"muteHost":true,"lossless":true,"activeRateHz":96000,"hostVolume":0,"hostLastNonzeroVol":65}"#
+            r#"{"enabled":true,"volume":75,"lastNonzeroVol":75,"channels":2,"lossless":true,"activeRateHz":96000,"hostVolume":0,"hostLastNonzeroVol":65}"#
         );
     }
 
@@ -3228,12 +3195,10 @@ mod keep_tests {
         assert_eq!(st.display_host_volume(), 40);
         assert!(!st.is_host_muted());
         assert_eq!(st.to_cfg().host_volume, 40);
-        assert!(!st.to_cfg().mute_host);
 
         st.host_volume = 0;
         assert_eq!(st.display_host_volume(), 0);
         assert!(st.is_host_muted());
         assert_eq!(st.to_cfg().host_volume, 0);
-        assert!(st.to_cfg().mute_host);
     }
 }

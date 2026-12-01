@@ -32,20 +32,19 @@ const CMD_STOP: u8 = 2;
 const CMD_RED_LEVEL: u8 = 3;
 const EVT_HOST_AUDIO_STATE: u8 = 0xFE;
 
-fn encode_cmd(cmd: u8, cfg: AudioCfg) -> [u8; 10] {
-    let mut pkt = [0u8; 10];
+fn encode_cmd(cmd: u8, cfg: AudioCfg) -> [u8; 9] {
+    let mut pkt = [0u8; 9];
     pkt[0] = cmd;
     pkt[1] = cfg.enabled as u8;
     pkt[2] = cfg.channels.clamp(1, 2);
-    pkt[3] = cfg.mute_host as u8;
-    pkt[4] = cfg.lossless as u8;
-    pkt[5..9].copy_from_slice(&cfg.max_rate_hz.to_be_bytes());
-    pkt[9] = if cfg.host_volume <= 100 { cfg.host_volume } else { HOST_VOL_UNCHANGED };
+    pkt[3] = cfg.lossless as u8;
+    pkt[4..8].copy_from_slice(&cfg.max_rate_hz.to_be_bytes());
+    pkt[8] = if cfg.host_volume <= 100 { cfg.host_volume } else { HOST_VOL_UNCHANGED };
     pkt
 }
 
-fn encode_red_cmd(level: u8) -> [u8; 10] {
-    let mut pkt = [0u8; 10];
+fn encode_red_cmd(level: u8) -> [u8; 9] {
+    let mut pkt = [0u8; 9];
     pkt[0] = CMD_RED_LEVEL;
     pkt[1] = level.min(2);
     pkt
@@ -55,28 +54,21 @@ fn encode_red_cmd(level: u8) -> [u8; 10] {
 /// session and writes framed audio packets to stdout.
 pub fn serve() -> Result<()> {
     crate::stats::QUIET.store(true, Ordering::Relaxed);
-    let shared = Arc::new(CaptureState::new(false, 2, false, false));
+    let shared = Arc::new(CaptureState::new(false, 2, false));
     {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("audio-agent-in".into())
             .spawn(move || {
                 let mut stdin = std::io::stdin().lock();
-                let mut cmd = [0u8; 10];
+                let mut cmd = [0u8; 9];
                 while stdin.read_exact(&mut cmd).is_ok() {
                     match cmd[0] {
                         CMD_CONFIG => {
-                            let host_volume = if cmd[9] <= 100 {
-                                cmd[9]
-                            } else if cmd[3] != 0 {
-                                0
-                            } else {
-                                HOST_VOL_UNCHANGED
-                            };
+                            let host_volume = if cmd[8] <= 100 { cmd[8] } else { HOST_VOL_UNCHANGED };
                             shared.channels.store(cmd[2].clamp(1, 2), Ordering::Relaxed);
-                            shared.mute_host.store(host_volume == 0, Ordering::Relaxed);
-                            shared.lossless.store(cmd[4] != 0, Ordering::Relaxed);
-                            let max_rate = u32::from_be_bytes([cmd[5], cmd[6], cmd[7], cmd[8]]);
+                            shared.lossless.store(cmd[3] != 0, Ordering::Relaxed);
+                            let max_rate = u32::from_be_bytes([cmd[4], cmd[5], cmd[6], cmd[7]]);
                             shared.max_rate_hz.store(max_rate, Ordering::Relaxed);
                             shared.host_volume.store(host_volume, Ordering::Relaxed);
                             if host_volume <= 100 {
@@ -138,11 +130,10 @@ impl AudioHost {
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(CaptureState::new_with_red_level(false, 2, false, false, red_level.clone()));
+        let state = Arc::new(CaptureState::new_with_red_level(false, 2, false, red_level.clone()));
         let cfg = Arc::new(Mutex::new(AudioCfg {
             enabled: false,
             channels: 2,
-            mute_host: false,
             lossless: false,
             max_rate_hz: 0,
             host_volume: HOST_VOL_UNCHANGED,
@@ -167,22 +158,10 @@ impl AudioHost {
     }
 
     pub fn configure(&self, new_cfg: AudioCfg) {
-        let host_volume = if new_cfg.host_volume <= 100 {
-            new_cfg.host_volume
-        } else if new_cfg.mute_host {
-            0
-        } else {
-            HOST_VOL_UNCHANGED
-        };
-        let new_cfg = AudioCfg {
-            channels: new_cfg.channels.clamp(1, 2),
-            mute_host: host_volume == 0,
-            host_volume,
-            ..new_cfg
-        };
+        let host_volume = if new_cfg.host_volume <= 100 { new_cfg.host_volume } else { HOST_VOL_UNCHANGED };
+        let new_cfg = AudioCfg { channels: new_cfg.channels.clamp(1, 2), host_volume, ..new_cfg };
         *self.cfg.lock().unwrap() = new_cfg;
         self.state.channels.store(new_cfg.channels, Ordering::Relaxed);
-        self.state.mute_host.store(new_cfg.mute_host, Ordering::Relaxed);
         self.state.lossless.store(new_cfg.lossless, Ordering::Relaxed);
         self.state.max_rate_hz.store(new_cfg.max_rate_hz, Ordering::Relaxed);
         self.state.host_volume.store(new_cfg.host_volume, Ordering::Relaxed);
@@ -464,7 +443,7 @@ fn run_service_agent(
         };
         let cur = *cfg.lock().unwrap();
         if needs_unmute
-            && (cur.mute_host || cur.host_volume == 0)
+            && cur.host_volume == 0
             && term_proc::as_user(true, super::wasapi::force_unmute_default_render).is_err()
         {
             super::wasapi::force_unmute_default_render();
@@ -491,33 +470,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_cmd_carries_host_volume_in_10th_byte() {
+    fn encode_cmd_carries_host_volume_in_last_byte() {
         let cfg = AudioCfg {
             enabled: true,
             channels: 1,
-            mute_host: false,
             lossless: true,
             max_rate_hz: 96_000,
             host_volume: 42,
         };
         let pkt = encode_cmd(CMD_CONFIG, cfg);
-        assert_eq!(pkt.len(), 10);
+        assert_eq!(pkt.len(), 9);
         assert_eq!(pkt[0], CMD_CONFIG);
         assert_eq!(pkt[1], 1);
         assert_eq!(pkt[2], 1);
-        assert_eq!(pkt[3], 0);
-        assert_eq!(pkt[4], 1);
-        assert_eq!(u32::from_be_bytes([pkt[5], pkt[6], pkt[7], pkt[8]]), 96_000);
-        assert_eq!(pkt[9], 42);
+        assert_eq!(pkt[3], 1);
+        assert_eq!(u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]), 96_000);
+        assert_eq!(pkt[8], 42);
 
         let unchanged = encode_cmd(CMD_CONFIG, AudioCfg::default());
-        assert_eq!(unchanged[9], HOST_VOL_UNCHANGED);
+        assert_eq!(unchanged[8], HOST_VOL_UNCHANGED);
 
         let out_of_range = encode_cmd(CMD_CONFIG, AudioCfg { host_volume: 150, ..AudioCfg::default() });
-        assert_eq!(out_of_range[9], HOST_VOL_UNCHANGED);
+        assert_eq!(out_of_range[8], HOST_VOL_UNCHANGED);
 
         let red = encode_red_cmd(5);
-        assert_eq!(red.len(), 10);
+        assert_eq!(red.len(), 9);
         assert_eq!(red[0], CMD_RED_LEVEL);
         assert_eq!(red[1], 2);
     }

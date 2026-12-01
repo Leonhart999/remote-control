@@ -11,48 +11,44 @@ class AudioStateTest {
         assertEquals("Opus · 立体声 · 48 kHz", state.statusSummary)
     }
 
-    @Test fun displayHostVolumeHandlesNormalMutedZeroAndClamped() {
-        val normal = AudioState(hostVolume = 42, muteHost = false)
+    @Test fun displayHostVolumeHandlesNormalZeroAndClamped() {
+        val normal = AudioState(hostVolume = 42)
         assertEquals(42, normal.displayHostVolume)
         assertEquals("Opus · 立体声 · 48 kHz", normal.statusSummary)
 
-        val muted = AudioState(hostVolume = 65, muteHost = true)
-        assertEquals(0, muted.displayHostVolume)
-        assertEquals("Opus · 立体声 · 48 kHz · 对方已静音", muted.statusSummary)
-
-        val zeroHostVol = AudioState(hostVolume = 0, muteHost = false)
+        val zeroHostVol = AudioState(hostVolume = 0)
         assertEquals(0, zeroHostVol.displayHostVolume)
         assertEquals("Opus · 立体声 · 48 kHz · 对方已静音", zeroHostVol.statusSummary)
 
-        val disabledWithZeroHost = AudioState(enabled = false, volume = 80, hostVolume = 0, muteHost = false)
+        val disabledWithZeroHost = AudioState(enabled = false, volume = 80, hostVolume = 0)
         assertEquals(0, disabledWithZeroHost.displayHostVolume)
         assertEquals("未传回本机 · 对方已静音", disabledWithZeroHost.statusSummary)
 
-        val clampedHigh = AudioState(hostVolume = 150, muteHost = false)
+        val clampedHigh = AudioState(hostVolume = 150)
         assertEquals(100, clampedHigh.displayHostVolume)
         assertEquals("Opus · 立体声 · 48 kHz", clampedHigh.statusSummary)
 
-        val clampedLow = AudioState(hostVolume = -10, muteHost = false)
+        val clampedLow = AudioState(hostVolume = -10)
         assertEquals(0, clampedLow.displayHostVolume)
         assertEquals("Opus · 立体声 · 48 kHz · 对方已静音", clampedLow.statusSummary)
     }
 
     @Test fun disabledAudioShowsMutedSummaryAndZeroDisplayVolume() {
-        val muted = AudioState(enabled = false, volume = 80, muteHost = false)
+        val muted = AudioState(enabled = false, volume = 80)
         assertEquals(0, muted.displayVolume)
         assertEquals("未传回本机", muted.statusSummary)
 
-        val mutedWithHost = AudioState(enabled = false, volume = 80, muteHost = true)
+        val mutedWithHost = AudioState(enabled = false, volume = 80, hostVolume = 0)
         assertEquals(0, mutedWithHost.displayVolume)
         assertEquals("未传回本机 · 对方已静音", mutedWithHost.statusSummary)
     }
 
     @Test fun zeroVolumeTreatsAudioAsMuted() {
-        val zero = AudioState(enabled = true, volume = 0, muteHost = false)
+        val zero = AudioState(enabled = true, volume = 0)
         assertEquals(0, zero.displayVolume)
         assertEquals("未传回本机", zero.statusSummary)
 
-        val zeroWithHost = AudioState(enabled = true, volume = 0, muteHost = true)
+        val zeroWithHost = AudioState(enabled = true, volume = 0, hostVolume = 0)
         assertEquals(0, zeroWithHost.displayVolume)
         assertEquals("未传回本机 · 对方已静音", zeroWithHost.statusSummary)
     }
@@ -62,7 +58,7 @@ class AudioStateTest {
             enabled = true,
             volume = 65,
             channels = 1,
-            muteHost = true,
+            hostVolume = 0,
             lossless = true,
             activeRateHz = 44_100,
         )

@@ -792,7 +792,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             val nextLastNz = if (v > 0) v else cur.hostLastNonzeroVol
             st.copy(
                 audio = cur.copy(
-                    muteHost = v == 0,
                     hostVolume = v,
                     hostLastNonzeroVol = nextLastNz,
                 ),
@@ -840,7 +839,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             if (curDisp > 0) {
                 st.copy(
                     audio = cur.copy(
-                        muteHost = true,
                         hostVolume = 0,
                         hostLastNonzeroVol = curDisp,
                     ),
@@ -849,7 +847,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 val restore = cur.hostLastNonzeroVol.coerceIn(1, 100)
                 st.copy(
                     audio = cur.copy(
-                        muteHost = false,
                         hostVolume = restore,
                         hostLastNonzeroVol = restore,
                     ),
@@ -864,7 +861,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (cur.lossless == lossless) return
         val next = cur.copy(lossless = lossless)
         _ui.update { it.copy(audio = next) }
-        audioExecutor.execute { RcNative.nativeSetAudioOptions(next.muteHost, next.lossless, next.channels) }
+        audioExecutor.execute { RcNative.nativeSetAudioOptions(next.lossless, next.channels) }
     }
 
     fun setAudioChannels(channels: Int) {
@@ -873,7 +870,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (cur.channels == ch) return
         val next = cur.copy(channels = ch)
         _ui.update { it.copy(audio = next) }
-        audioExecutor.execute { RcNative.nativeSetAudioOptions(next.muteHost, next.lossless, next.channels) }
+        audioExecutor.execute { RcNative.nativeSetAudioOptions(next.lossless, next.channels) }
     }
 
     private val hostQualityLock = Any()
@@ -1364,17 +1361,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         val volume = o.optInt("volume", 100).coerceIn(0, 100)
         val lastNonzeroVol = o.optInt("lastNonzeroVol", 100).coerceIn(1, 100)
         val channels = if (o.optInt("channels", 2) == 1) 1 else 2
-        val muteHost = o.optBoolean("muteHost", false)
         val lossless = o.optBoolean("lossless", false)
         val activeRateHz = o.optInt("activeRateHz", 48_000).coerceAtLeast(0)
-        val hostVolume = o.optInt("hostVolume", if (muteHost) 0 else 100).coerceIn(0, 100)
+        val hostVolume = o.optInt("hostVolume", 100).coerceIn(0, 100)
         val hostLastNonzeroVol = o.optInt("hostLastNonzeroVol", 100).coerceIn(1, 100)
         val next = AudioState(
             enabled = enabled,
             volume = volume,
             lastNonzeroVol = lastNonzeroVol,
             channels = channels,
-            muteHost = muteHost || hostVolume == 0,
             lossless = lossless,
             activeRateHz = activeRateHz,
             hostVolume = hostVolume,

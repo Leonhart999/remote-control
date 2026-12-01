@@ -1,5 +1,5 @@
 //! Per-device audio settings kept in `%APPDATA%\remote-control\audio.txt`:
-//! `<device_id>\t<enabled 0|1>\t<mono|stereo>\t<mute_host 0|1>[\t<opus|lossless>[\t<vol 0..=100>[\t<host_vol 0..=100>]]]`.
+//! `<device_id>\t<enabled 0|1>\t<mono|stereo>\t<host_muted 0|1>[\t<opus|lossless>[\t<vol 0..=100>[\t<host_vol 0..=100>]]]`.
 //! Non-default entries only.
 
 use std::{
@@ -48,13 +48,14 @@ fn format_line(device: &str, cfg: &AudioCfg, volume: u8) -> String {
     let mode = if cfg.lossless { "lossless" } else { "opus" };
     let vol = volume.min(100);
     let host_vol = if cfg.host_volume <= 100 { cfg.host_volume } else { HOST_VOL_UNCHANGED };
-    let mute_host = if host_vol <= 100 { host_vol == 0 } else { cfg.mute_host };
+    // The 4th column is the old host mute flag, still written so the layout stays the same.
+    let mute = (host_vol == 0) as u8;
     if host_vol <= 100 {
-        format!("{device}\t{}\t{ch}\t{}\t{mode}\t{vol}\t{host_vol}", cfg.enabled as u8, mute_host as u8)
+        format!("{device}\t{}\t{ch}\t{mute}\t{mode}\t{vol}\t{host_vol}", cfg.enabled as u8)
     } else if vol == 100 {
-        format!("{device}\t{}\t{ch}\t{}\t{mode}", cfg.enabled as u8, mute_host as u8)
+        format!("{device}\t{}\t{ch}\t{mute}\t{mode}", cfg.enabled as u8)
     } else {
-        format!("{device}\t{}\t{ch}\t{}\t{mode}\t{vol}", cfg.enabled as u8, mute_host as u8)
+        format!("{device}\t{}\t{ch}\t{mute}\t{mode}\t{vol}", cfg.enabled as u8)
     }
 }
 
@@ -94,18 +95,18 @@ fn parse_line(line: &str) -> Option<(&str, AudioCfg, u8)> {
     if vol > 100 {
         return None;
     }
-    let (host_volume, mute_host) = match host_vol_s {
-        None => (if legacy_mute { 0 } else { HOST_VOL_UNCHANGED }, legacy_mute),
-        Some("-") => (HOST_VOL_UNCHANGED, false),
+    let host_volume = match host_vol_s {
+        None => if legacy_mute { 0 } else { HOST_VOL_UNCHANGED },
+        Some("-") => HOST_VOL_UNCHANGED,
         Some(s) => {
             let hv: u8 = s.parse().ok()?;
             if hv > 100 {
                 return None;
             }
-            (hv, hv == 0)
+            hv
         }
     };
-    Some((device, AudioCfg { enabled, channels, mute_host, lossless, max_rate_hz: 0, host_volume }, vol))
+    Some((device, AudioCfg { enabled, channels, lossless, max_rate_hz: 0, host_volume }, vol))
 }
 
 fn path() -> PathBuf {
@@ -125,14 +126,8 @@ fn store(device: &str, choice: &AudioCfg, volume: u8) -> std::io::Result<()> {
         .filter(|l| parse_line(l).is_some_and(|(d, _, _)| d != device))
         .map(|l| format!("{l}\n"))
         .collect();
-    let host_volume = if choice.host_volume <= 100 {
-        choice.host_volume
-    } else if choice.mute_host {
-        0
-    } else {
-        HOST_VOL_UNCHANGED
-    };
-    let persisted = AudioCfg { max_rate_hz: 0, mute_host: host_volume == 0, host_volume, ..*choice };
+    let host_volume = if choice.host_volume <= 100 { choice.host_volume } else { HOST_VOL_UNCHANGED };
+    let persisted = AudioCfg { max_rate_hz: 0, host_volume, ..*choice };
     let vol = volume.min(100);
     if persisted != AudioCfg::default() || vol != 100 {
         out += &format!("{}\n", format_line(device, &persisted, vol));
@@ -151,7 +146,6 @@ pub fn start(device: &str) -> AudioCfg {
     choice.max_rate_hz = super::wasapi::local_render_rate();
     let host_display = if choice.host_volume <= 100 { choice.host_volume } else { 100 };
     let host_muted = choice.host_volume == 0;
-    choice.mute_host = host_muted;
     let last_nonzero_host_vol = if choice.host_volume > 0 && choice.host_volume <= 100 {
         choice.host_volume
     } else {
@@ -345,7 +339,6 @@ pub fn on_host_audio_state(volume: u8, muted: bool) {
             let prev_muted = HOST_MUTED.swap(shown == 0, Ordering::Relaxed);
             if s.choice.host_volume <= 100 {
                 s.choice.host_volume = shown;
-                s.choice.mute_host = shown == 0;
             }
             let changed = prev_disp != shown || prev_muted != (shown == 0);
             if changed {
@@ -372,7 +365,6 @@ pub fn set_host_volume_live(vol: u8) {
         let prev_hv = s.choice.host_volume;
         s.host_vol_dragging = true;
         s.choice.host_volume = vol;
-        s.choice.mute_host = vol == 0;
         if vol > 0 {
             s.last_nonzero_host_vol = vol;
         }
@@ -421,40 +413,6 @@ pub fn commit_host_volume() {
     }
 }
 
-/// Toggles remote host speaker mute between `0%` and the last non-zero level.
-#[allow(dead_code)]
-pub fn toggle_host_mute() {
-    let changed = {
-        let mut g = STATE.lock().unwrap();
-        let Some(s) = g.as_mut() else { return };
-        let currently_muted = HOST_MUTED.load(Ordering::Relaxed);
-        let next = if currently_muted { s.last_nonzero_host_vol.max(1) } else { 0 };
-        let now = Instant::now();
-        s.host_vol_dragging = false;
-        s.choice.host_volume = next;
-        s.choice.mute_host = next == 0;
-        if next > 0 {
-            s.last_nonzero_host_vol = next;
-        }
-        HOST_DISPLAY_VOLUME.store(next, Ordering::Relaxed);
-        HOST_MUTED.store(next == 0, Ordering::Relaxed);
-        s.last_host_vol_cmd_at = Some(now);
-        s.last_host_vol_sent = Some(now);
-        s.last_host_vol_sent_val = Some(next);
-        log!("audio: {:?} vol={}%", s.choice, s.volume);
-        if let Err(e) = store(&s.device, &s.choice, s.volume) {
-            log!("audio choice not saved: {e}");
-        }
-        if let Some(c) = &s.ctrl {
-            let _ = c.send(Msg::Audio(s.choice));
-        }
-        true
-    };
-    if changed {
-        crate::toolbar::refresh();
-    }
-}
-
 pub fn active_rate_hz() -> u32 {
     ACTIVE_RATE_HZ.load(Ordering::Relaxed)
 }
@@ -495,7 +453,6 @@ mod tests {
                 AudioCfg {
                     enabled: false,
                     channels: 1,
-                    mute_host: true,
                     lossless: false,
                     max_rate_hz: 0,
                     host_volume: 0,
@@ -506,7 +463,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 1,
-                    mute_host: false,
                     lossless: true,
                     max_rate_hz: 0,
                     host_volume: HOST_VOL_UNCHANGED,
@@ -517,7 +473,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 2,
-                    mute_host: true,
                     lossless: true,
                     max_rate_hz: 0,
                     host_volume: 0,
@@ -528,7 +483,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 2,
-                    mute_host: false,
                     lossless: false,
                     max_rate_hz: 0,
                     host_volume: 45,
@@ -539,7 +493,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 2,
-                    mute_host: false,
                     lossless: true,
                     max_rate_hz: 0,
                     host_volume: 100,
@@ -555,12 +508,12 @@ mod tests {
             }
             assert_eq!(parse_line(&line), Some(("dev-123", c, vol)), "{line}");
         }
-        // Legacy 4/5/6-column formats migrate mute_host -> host_volume (0 or HOST_VOL_UNCHANGED).
+        // Old 4/5/6-column lines turn the mute column into host_volume (0 or HOST_VOL_UNCHANGED).
         assert_eq!(
             parse_line("dev-old\t1\tstereo\t1"),
             Some((
                 "dev-old",
-                AudioCfg { enabled: true, channels: 2, mute_host: true, lossless: false, max_rate_hz: 0, host_volume: 0 },
+                AudioCfg { enabled: true, channels: 2, lossless: false, max_rate_hz: 0, host_volume: 0 },
                 100,
             ))
         );
@@ -571,7 +524,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 2,
-                    mute_host: false,
                     lossless: false,
                     max_rate_hz: 0,
                     host_volume: HOST_VOL_UNCHANGED,
@@ -586,7 +538,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 2,
-                    mute_host: false,
                     lossless: true,
                     max_rate_hz: 0,
                     host_volume: HOST_VOL_UNCHANGED,
@@ -598,7 +549,7 @@ mod tests {
             parse_line("dev-6col-muted\t1\tmono\t1\tlossless\t40"),
             Some((
                 "dev-6col-muted",
-                AudioCfg { enabled: true, channels: 1, mute_host: true, lossless: true, max_rate_hz: 0, host_volume: 0 },
+                AudioCfg { enabled: true, channels: 1, lossless: true, max_rate_hz: 0, host_volume: 0 },
                 40,
             ))
         );
@@ -609,7 +560,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 1,
-                    mute_host: false,
                     lossless: true,
                     max_rate_hz: 0,
                     host_volume: HOST_VOL_UNCHANGED,
@@ -624,7 +574,6 @@ mod tests {
                 AudioCfg {
                     enabled: true,
                     channels: 2,
-                    mute_host: false,
                     lossless: false,
                     max_rate_hz: 0,
                     host_volume: HOST_VOL_UNCHANGED,
