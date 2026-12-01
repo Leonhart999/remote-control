@@ -95,6 +95,9 @@ enum PeerStatus {
 struct PeerState {
     name: String,
     lan: Option<(SocketAddr, Instant)>,
+    /// Found by a LAN scan while unlisted and without a code: it is only
+    /// wanted while on the LAN (Windows `Met::Lan`).
+    met_lan: bool,
     saved_addrs: Vec<SocketAddr>,
     code_addrs: Vec<SocketAddr>,
     token: Option<[u8; 8]>,
@@ -148,6 +151,7 @@ impl PeerState {
         Self {
             name: String::new(),
             lan: None,
+            met_lan: false,
             saved_addrs: Vec::new(),
             code_addrs: Vec::new(),
             token: None,
@@ -224,38 +228,27 @@ impl PeerState {
     /// Whether this peer is an unlisted LAN-only temporary computer: stay on LAN,
     /// never dial it via relays (matching Windows `node::dial_plan`).
     fn is_lan_only_temp(&self) -> bool {
-        !self.remembered
-            && self.token.is_none()
-            && self.invite_relays.is_empty()
-            && self.lan_addr().is_some()
+        self.met_lan && !self.remembered && self.token.is_none() && self.invite_relays.is_empty()
     }
 
     /// The relays for a lobby dial, aligned with Windows `node::dial_plan`:
     /// peer's home/invite relays + this phone's own self-hosted relays (`own`),
-    /// preferring self-hosted relays and only appending public relays on
-    /// `net_util::public_round`.
+    /// with every public relay on `net_util::public_round`.
     fn dial_relays(&self, own: &[RelayUrl]) -> Vec<RelayUrl> {
         if self.is_lan_only_temp() {
             return Vec::new();
         }
         let home = self.candidate_relays();
-        let has_self_hosted = net_util::has_self_hosted_relay(own, &home);
-        let include_public = net_util::public_round(&home, own, self.fails);
         let mut out = Vec::new();
         let mut push = |u: &RelayUrl| {
             if !out.iter().any(|x| net_util::same_relay(x, u)) {
                 out.push(u.clone());
             }
         };
-        for u in &home {
-            if !has_self_hosted || include_public || net_util::public_index(u).is_none() {
-                push(u);
-            }
-        }
-        for u in own {
+        for u in home.iter().chain(own) {
             push(u);
         }
-        if include_public {
+        if net_util::public_round(&home, self.fails) {
             for u in net_util::public_relays() {
                 push(&u);
             }
@@ -761,6 +754,7 @@ impl Engine {
                     let p = peers.entry(target).or_insert_with(PeerState::new);
                     p.code_addrs = cc.addrs.clone();
                     p.token = Some(cc.token);
+                    p.met_lan = false;
                     if !invite_relays.is_empty() {
                         p.invite_relays = invite_relays.clone();
                     }
@@ -1687,6 +1681,7 @@ impl Engine {
                         if let Some(c) = p.conn.take() {
                             c.close(0u32.into(), b"removed");
                         }
+                        p.wake.notify_one();
                         peers.remove(&target);
                     }
                 }
@@ -2136,7 +2131,7 @@ async fn scan_once(inner: &Arc<Inner>) {
             }
             let p = peers.entry(f.id).or_insert_with(|| {
                 changed = true;
-                PeerState::new()
+                PeerState { met_lan: true, ..PeerState::new() }
             });
             if p.name.is_empty() && !f.name.is_empty() {
                 p.name = f.name.clone();
@@ -2166,6 +2161,19 @@ async fn scan_once(inner: &Arc<Inner>) {
                 changed = true;
             }
         }
+        // A computer only met on the LAN goes with it (as on Windows), unless
+        // it is connected or asking.
+        peers.retain(|_, p| {
+            let gone = p.is_lan_only_temp()
+                && p.lan.is_none()
+                && matches!(p.ask, Ask::None)
+                && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some());
+            if gone {
+                p.wake.notify_one();
+                changed = true;
+            }
+            !gone
+        });
     }
     for id in new_ids {
         let inner_clone = inner.clone();
@@ -2348,6 +2356,7 @@ fn forget_peer_local(inner: &Arc<Inner>, id: &EndpointId, notice: Option<String>
                     c.close(0u32.into(), b"forgotten");
                 }
                 p.conn_since = None;
+                p.wake.notify_one();
                 peers.remove(id);
             }
         }
@@ -2573,7 +2582,8 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
         let own_relays = own_map_urls(&inner);
         let (addrs, relays, token, existing_conn) = {
             let peers = inner.peers.lock().unwrap();
-            let Some(p) = peers.get(&id) else { return };
+            // Gone, or deleted and added again (that entry has its own loop).
+            let Some(p) = peers.get(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake)) else { return };
             (
                 p.candidate_addrs(),
                 p.dial_relays(&own_relays),
@@ -3139,36 +3149,38 @@ mod keep_tests {
     }
 
     #[test]
-    fn dial_relays_includes_own_and_public_fallback_like_windows() {
+    fn dial_relays_follow_windows_dial_plan() {
         let own = vec![url("https://sg-relay.example.com:7843/")];
         let pub_u = url("https://use1-1.relay.n0.iroh.link./");
         let mut p = PeerState::new();
         p.remembered = true;
         p.home_relays = vec![pub_u.clone()];
 
-        // Rounds 0..2: own self-hosted relay only, no public relay.
+        // Its home and the phone's own relays every round; a public-only home
+        // adds every public relay every 2nd round.
+        p.fails = 0;
+        assert_eq!(p.dial_relays(&own), vec![pub_u.clone(), own[0].clone()]);
+        p.fails = 1;
+        let r1 = p.dial_relays(&own);
+        assert!(r1.starts_with(&[pub_u.clone(), own[0].clone()]));
+        assert_eq!(r1.len(), net_util::PUBLIC_RELAYS.len() + 1);
+
+        // A self-hosted home: the public relays every 4th round only.
+        p.home_relays = vec![own[0].clone()];
         for fails in 0..3 {
             p.fails = fails;
-            assert_eq!(p.dial_relays(&own), own);
+            assert_eq!(p.dial_relays(&[]), own);
         }
-        // Round 3: self-hosted + public fallback.
         p.fails = 3;
-        let r3 = p.dial_relays(&own);
-        assert!(r3.iter().any(|u| net_util::same_relay(u, &own[0])));
-        assert!(r3.iter().any(|u| net_util::same_relay(u, &pub_u)));
-        assert!(r3.len() >= 5);
+        assert_eq!(p.dial_relays(&[]).len(), net_util::PUBLIC_RELAYS.len() + 1);
 
-        // No self-hosted on either side: round 0 uses peer home, round 1 adds all public relays.
-        p.fails = 0;
-        assert_eq!(p.dial_relays(&[]), vec![pub_u.clone()]);
-        p.fails = 1;
-        assert_eq!(p.dial_relays(&[]).len(), net_util::PUBLIC_RELAYS.len());
-
-        // LAN-only temporary peer: never dialed over relays.
-        let mut lan_temp = PeerState::new();
-        lan_temp.lan = Some(("192.168.1.50:1234".parse().unwrap(), Instant::now()));
+        // Met only on the LAN: never dialed over relays, also once off the LAN.
+        let mut lan_temp = PeerState { met_lan: true, ..PeerState::new() };
         lan_temp.home_relays = vec![pub_u];
         assert!(lan_temp.dial_relays(&own).is_empty());
+        // A code makes it an ordinary computer.
+        lan_temp.token = Some([0; 8]);
+        assert!(!lan_temp.dial_relays(&own).is_empty());
     }
 
     #[test]

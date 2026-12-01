@@ -205,14 +205,13 @@ pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool) -> 
     }
 }
 
-/// Whether `round` (0-based) should also include the public relays as fallback,
-/// matching Windows `node::public_round`.
-pub fn public_round(home: &[RelayUrl], own: &[RelayUrl], round: u32) -> bool {
-    if home.is_empty() && own.is_empty() {
-        return true;
-    }
-    let has_self_hosted = !own.is_empty() || home.iter().any(|u| public_index(u).is_none());
-    if has_self_hosted {
+/// Whether dial `round` (0-based) also tries every public relay, by the
+/// computer's home relays as Windows `node::public_round`: always when it
+/// named none, every 4th round when one is self-hosted, else every 2nd.
+pub fn public_round(home: &[RelayUrl], round: u32) -> bool {
+    if home.is_empty() {
+        true
+    } else if home.iter().any(|u| public_index(u).is_none()) {
         round % 4 == 3
     } else {
         round % 2 == 1
