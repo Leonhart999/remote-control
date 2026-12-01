@@ -1384,6 +1384,9 @@ fn chrome_ease_demo(t: f32) -> f32 {
 fn chrome_spring(t: f32) -> f32 {
     chrome_bezier(0.34, 1.56, 0.64, 1.0, t)
 }
+fn chrome_ease_out(t: f32) -> f32 {
+    chrome_bezier(0.16, 1.0, 0.3, 1.0, t)
+}
 
 /// A CSS transition: the value heads for `target` over `dur` seconds along
 /// `ease`, from wherever it is when the target changes.
@@ -1541,6 +1544,93 @@ fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Rect) {
     let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), 6.0, 28.0, chrome_nav_shadow());
     let fill = egui::Shape::rect_filled(rect, 10.0, pal().nav_ind);
     ui.painter().set(slot, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(rect, 10.0, pal().btn_rim)]));
+}
+
+/// The page's scroll bar (`.sbar-track`): a thin thumb at the right edge,
+/// shown while the page scrolls and gone 1.5 s after, wider and lit under
+/// the pointer. Drag the thumb, or press the track to glide there. `kick`:
+/// show it now (a new page).
+fn chrome_scrollbar(ui: &mut egui::Ui, out: &egui::scroll_area::ScrollAreaOutput<()>, kick: bool) {
+    #[derive(Clone, Copy)]
+    struct Bar {
+        kicked: Option<f64>,
+        offset: f32,
+        drag: Option<(f32, f32)>,
+        glide: Option<(f32, f32, f64)>,
+    }
+    let ctx = ui.ctx().clone();
+    let id = out.id.with("chrome-bar");
+    let now = ctx.input(|i| i.time);
+    let offset = out.state.offset.y;
+    let mut bar = ctx.data_mut(|d| d.get_temp::<Bar>(id)).unwrap_or(Bar { kicked: None, offset, drag: None, glide: None });
+    let view = out.inner_rect;
+    let max = (out.content_size.y - view.height()).max(0.0);
+    let visible = out.content_size.y > view.height() + 1.0;
+    let wheel = ui.rect_contains_pointer(view) && ctx.input(|i| i.smooth_scroll_delta.y != 0.0);
+    if kick || wheel || (offset - bar.offset).abs() > 0.5 {
+        bar.kicked = Some(now);
+    }
+    bar.offset = offset;
+    let track = Rect::from_min_max(pos2(view.right() - 15.0, view.top() + 8.0), pos2(view.right() - 3.0, view.bottom() - 8.0));
+    let h = (view.height() / out.content_size.y.max(1.0) * track.height()).max(28.0);
+    let y = if max > 0.0 { offset / max * (track.height() - h) } else { 0.0 };
+    let mut lit = false;
+    if visible {
+        let r = ui.interact(track, id, Sense::click_and_drag());
+        let r = if bar.drag.is_some() { r.on_hover_cursor(egui::CursorIcon::Grabbing) } else { r };
+        lit = r.hovered() || bar.drag.is_some();
+        let thumb = Rect::from_min_max(pos2(track.left(), track.top() + y), pos2(track.right(), track.top() + y + h));
+        if let Some(at) = ctx.input(|i| i.pointer.press_origin()).filter(|_| r.hovered() && ctx.input(|i| i.pointer.primary_pressed())) {
+            if thumb.contains(at) {
+                bar.drag = Some((at.y, offset));
+                bar.glide = None;
+            } else {
+                let to = ((at.y - track.top()) / track.height()).clamp(0.0, 1.0) * max;
+                bar.glide = Some((offset, to, now));
+            }
+            bar.kicked = Some(now);
+        }
+    }
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        bar.drag = None;
+    }
+    let mut set = None;
+    if let (Some((y0, o0)), Some(at)) = (bar.drag, ctx.input(|i| i.pointer.interact_pos())) {
+        set = Some(o0 + (at.y - y0) * max / (track.height() - h).max(1.0));
+    }
+    if let Some((from, to, t0)) = bar.glide {
+        let k = ((now - t0) / 0.4) as f32;
+        if k >= 1.0 {
+            set = Some(to);
+            bar.glide = None;
+        } else {
+            set = Some(from + (to - from) * chrome_ease(k));
+        }
+    }
+    if let Some(y) = set
+        && let Some(mut st) = egui::scroll_area::State::load(&ctx, out.id)
+    {
+        st.offset.y = y.clamp(0.0, max);
+        st.store(&ctx, out.id);
+        ctx.request_repaint();
+    }
+    let idle = bar.kicked.is_some_and(|k| now - k > 1.5) && bar.drag.is_none();
+    if let Some(k) = bar.kicked.filter(|_| !idle) {
+        ctx.request_repaint_after(Duration::from_secs_f64((1.5 - (now - k)).max(0.0) + 0.01));
+    }
+    ctx.data_mut(|d| d.insert_temp(id, bar));
+    let op = chrome_tween(&ctx, id.with("op"), (visible && (!idle || lit)) as u8 as f32, 0.3, chrome_ease);
+    let bg = chrome_tween(&ctx, id.with("bg"), lit as u8 as f32, 0.2, chrome_ease);
+    let w = chrome_tween(&ctx, id.with("w"), if lit { 6.0 } else { 4.0 }, 0.2, chrome_spring);
+    let tone = chrome_tween(&ctx, id.with("tone"), lit as u8 as f32, 0.2, chrome_ease);
+    if op > 0.0 && visible {
+        let p = ui.painter();
+        if bg > 0.0 {
+            p.rect_filled(track, 6.0, pal().fill.gamma_multiply(bg * op));
+        }
+        let thumb = Rect::from_min_max(pos2(track.right() - 3.0 - w, track.top() + y), pos2(track.right() - 3.0, track.top() + y + h));
+        p.rect_filled(thumb, w / 2.0, pal().text3.lerp_to_gamma(pal().text2, tone).gamma_multiply(op));
+    }
 }
 
 /// A card at the foot of the side pane (`.relays`): its title with 管理
@@ -1887,36 +1977,59 @@ impl host::LobbyApp for App {
         // The cards lie on the window's tint, no sheet under them
         // (`lobby7.css`); `.scroll` pads them 18 / 26 / 26 / 14.
         let layer = Frame::new().inner_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 });
-        let page_t = match self.page_anim {
-            Some(t0) => {
-                let p = (t0.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
-                if p >= 1.0 {
-                    self.page_anim = None;
-                    1.0
-                } else {
-                    ctx.request_repaint();
-                    easing::cubic_out(p)
-                }
+        // A new page fades in and rises 12 points (`.scroll.page-enter`:
+        // `page-in` .42 s and `rise` .5 s, both `--ease-out`), from the top.
+        let (fade, rise) = match self.page_anim.map(|t0| t0.elapsed().as_secs_f32()) {
+            Some(s) if s < 0.5 => {
+                ctx.request_repaint();
+                let b = chrome_ease_out(s / 0.5);
+                (chrome_ease_out((s / 0.42).min(1.0)) * b, 12.0 * (1.0 - b))
             }
-            None => 1.0,
+            Some(_) => {
+                self.page_anim = None;
+                (1.0, 0.0)
+            }
+            None => (1.0, 0.0),
         };
+        let on_devices = self.page == Page::Devices;
+        let page_changed = ctx.data_mut(|d| {
+            let was = d.get_temp::<bool>(Id::new("chrome-page"));
+            d.insert_temp(Id::new("chrome-page"), on_devices);
+            was.is_some_and(|was| was != on_devices)
+        });
         let content = egui::CentralPanel::default()
             .frame(layer)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt("chrome-scroll")
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        scroll_bar: false,
+                        drag: egui::scroll_area::DragScroll::Never,
+                        mouse_wheel: true,
+                    });
+                if page_changed {
+                    area = area.vertical_scroll_offset(0.0);
+                }
+                let out = area.show(ui, |ui| {
                     // The padding is inside the scrolled part, so rows scroll
                     // up to the edges.
                     ui.set_width(ui.available_width() - 26.0);
-                    if page_t < 1.0 {
-                        ui.multiply_opacity(0.45 + 0.55 * page_t);
-                    }
-                    ui.add_space(18.0 + 6.0 * (1.0 - page_t));
-                    match self.page {
-                        Page::Devices => self.devices(ui, &snap),
-                        Page::Settings => self.settings(ui, &snap),
-                    }
-                    ui.add_space(26.0);
+                    let lift = egui::emath::TSTransform::from_translation(vec2(0.0, rise));
+                    ui.with_visual_transform(lift, |ui| {
+                        if fade < 1.0 {
+                            ui.multiply_opacity(fade);
+                        }
+                        ui.add_space(18.0);
+                        match self.page {
+                            Page::Devices => self.devices(ui, &snap),
+                            Page::Settings => self.settings(ui, &snap),
+                        }
+                        ui.add_space(26.0);
+                    });
                 });
+                chrome_scrollbar(ui, &out, page_changed);
             })
             .response
             .rect;
