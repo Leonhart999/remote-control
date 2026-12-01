@@ -17,6 +17,8 @@ class AudioPlayer {
     private var track: AudioTrack? = null
     private var currentSampleRate: Int = 0
     private var currentChannels: Int = 0
+    /** Frames written into [track]; wraps like its playback head. */
+    private var framesWritten: Int = 0
 
     fun writePcm(sampleRate: Int, channels: Int, pcm16: ByteArray) {
         if (sampleRate <= 0 || channels !in 1..2 || pcm16.isEmpty()) return
@@ -30,12 +32,18 @@ class AudioPlayer {
                 if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     activeTrack.play()
                 }
+                // The native side keeps at most 80 ms queued, but it counts from the first write:
+                // an output that starts late (a speaker wakes up in 70-160 ms) leaves what came
+                // meanwhile in the track as lasting delay. Drop packets until it is back.
+                val head = activeTrack.playbackHeadPosition
+                if (head != 0 && framesWritten - head > sampleRate / 1000 * MAX_QUEUED_MS) return
                 val written = activeTrack.write(
                     pcm16,
                     0,
                     validBytes,
                     AudioTrack.WRITE_NON_BLOCKING,
                 )
+                if (written > 0) framesWritten += written / frameBytes
                 if (written < 0) {
                     Log.w(TAG, "AudioTrack.write failed with code $written; resetting track")
                     releaseLocked()
@@ -109,6 +117,7 @@ class AudioPlayer {
         }
 
         track = built
+        framesWritten = 0
         currentSampleRate = sampleRate
         currentChannels = channels
         return built
@@ -177,5 +186,6 @@ class AudioPlayer {
 
     companion object {
         private const val TAG = "AudioPlayer"
+        private const val MAX_QUEUED_MS = 100
     }
 }
