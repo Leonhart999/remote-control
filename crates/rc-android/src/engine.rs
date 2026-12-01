@@ -519,14 +519,15 @@ impl Engine {
         Ok(Self { rt, inner })
     }
 
-    /// A recreated ViewModel took over the callback: tell it what it missed.
+    /// A recreated ViewModel took over the callback. It starts on the device
+    /// list and cannot show a session the old one left running in the
+    /// background (the app was swiped away and reopened), so that session ends.
     pub fn callback_replaced(&self) {
-        emit_devices(&self.inner);
-        if self.inner.session.lock().unwrap().is_some()
-            && let Ok(json) = serde_json::to_string(&self.inner.audio.lock().unwrap().to_json())
-        {
-            self.inner.cb.on_audio_state(&json);
+        if self.inner.session.lock().unwrap().is_some() {
+            tracing::info!("the app was reopened: ending the session its old screen left running");
         }
+        self.disconnect();
+        emit_devices(&self.inner);
         self.trigger_scan();
     }
 

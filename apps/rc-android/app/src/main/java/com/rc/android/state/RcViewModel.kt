@@ -173,17 +173,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** Set by the activity: asks for the notification permission (Android 13+) once a session starts. */
     var askNotificationPermission: (() -> Unit)? = null
 
+    /** What 断开 in the notification does while this view model lives. */
+    private val serviceDisconnect: () -> Unit = { mainHandler.post { disconnectAndReturnToDevices() } }
+
+    /** Set once the activity is gone for good (e.g. swiped away); a session may still go on. */
+    @Volatile
+    private var cleared = false
+
     /** The foreground service runs exactly while a control session exists (see [SessionService]). */
     private fun watchSessionService(appCtx: Context) {
-        SessionService.onDisconnect = { mainHandler.post { disconnectAndReturnToDevices() } }
+        SessionService.onDisconnect = serviceDisconnect
         viewModelScope.launch {
-            ui.map { st ->
-                val live = st.sessionPhase == SessionPhase.Connecting ||
-                    st.sessionPhase == SessionPhase.WaitingConsent ||
-                    st.sessionPhase == SessionPhase.Connected ||
-                    st.sessionPhase == SessionPhase.Paused
-                st.activeDevice?.name?.takeIf { live }
-            }.distinctUntilChanged().collectLatest { name ->
+            ui.map { serviceDeviceName(it) }.distinctUntilChanged().collectLatest { name ->
                 if (name != null) {
                     askNotificationPermission?.invoke()
                     SessionService.start(appCtx, name)
@@ -191,11 +192,20 @@ class RcViewModel : ViewModel(), NativeCallback {
                     // Keep the network a moment longer: in the background Android blocks it
                     // as soon as the service stops, and the session's close would be lost
                     // (the computer then waits for a timeout and keeps the permission).
-                    delay(SERVICE_STOP_DELAY_MS)
+                    delay(SessionService.STOP_DELAY_MS)
                     SessionService.stop(appCtx)
                 }
             }
         }
+    }
+
+    /** The computer the foreground service is for, or null when no session is live. */
+    private fun serviceDeviceName(st: RcUiState): String? {
+        val live = st.sessionPhase == SessionPhase.Connecting ||
+            st.sessionPhase == SessionPhase.WaitingConsent ||
+            st.sessionPhase == SessionPhase.Connected ||
+            st.sessionPhase == SessionPhase.Paused
+        return st.activeDevice?.name?.takeIf { live }
     }
 
     /** The phone tells the native engine itself when the network changes (netwatch on Android can't). */
@@ -958,6 +968,13 @@ class RcViewModel : ViewModel(), NativeCallback {
                 ),
             )
         }
+        if (cleared) {
+            // Nothing shows this session any more: once it ends, only its service is left.
+            if (serviceDeviceName(_ui.value) == null) {
+                appContext?.let { SessionService.stopOrphaned(it) }
+            }
+            return
+        }
         if (phase == SessionPhase.Connected) {
             syncHostQuality()
         } else {
@@ -1258,6 +1275,15 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onCleared() {
         super.onCleared()
+        // The activity is gone for good, but a session in the background goes on until the
+        // engine ends it (3 minutes) or 断开 in the notification does: both then stop the
+        // service without this view model. With no session left the service stops now
+        // (its watcher ended with viewModelScope).
+        cleared = true
+        if (SessionService.onDisconnect === serviceDisconnect) SessionService.onDisconnect = null
+        if (serviceDeviceName(_ui.value) == null) {
+            appContext?.let { SessionService.stopOrphaned(it) }
+        }
         mainHandler.removeCallbacks(networkSettled)
         networkCallback?.let { cb ->
             val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -1460,7 +1486,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         private const val SETTINGS_PREFS = "rc_settings"
         const val MAX_NAME_LEN = 32
         private const val NETWORK_SETTLE_MS = 1000L
-        private const val SERVICE_STOP_DELAY_MS = 1000L
 
         // Hub live preview: about the size the TV frame shows it at, kept cheap on the
         // phone's WiFi and battery. Fullscreen switches back to the user's choice.
