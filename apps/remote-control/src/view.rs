@@ -1338,9 +1338,8 @@ fn decode_batch(
     dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
     last_size: Option<(u32, u32)>,
     last_key_req: &mut Option<Instant>,
-) -> (Option<DecodedFrame>, bool) {
+) -> Option<DecodedFrame> {
     let mut newest = None;
-    let mut switched = false;
     for f in batch {
         let size = (f.header.width as u32, f.header.height as u32);
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
@@ -1354,7 +1353,6 @@ fn decode_batch(
             match Decoder::new(&gpu.device, size.0, size.1, codec) {
                 Ok(d) => {
                     *dec = Some((d, size, codec, f.header.yuv444));
-                    switched = true;
                     if last_size.is_some_and(|l| l != size) {
                         log!("stream now {}x{}", size.0, size.1);
                     }
@@ -1389,7 +1387,20 @@ fn decode_batch(
             }
         }
     }
-    (newest, switched)
+    newest
+}
+
+/// After a failed present: a new device and swap chain (the old ones may be
+/// lost); the caller drops its decoder and asks for a key frame.
+fn rebuild(gpu: &mut Gpu, pres: &mut Presenter, hwnd: HWND) {
+    if let Ok(g) = Gpu::default_adapter()
+        && let Ok(np) = Presenter::new(&g, hwnd)
+    {
+        *gpu = g;
+        *pres = np;
+    } else {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Decodes every frame (delta frames depend on each other) and presents the newest.
@@ -1403,7 +1414,6 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     let mut last: Option<(Picture, (u32, u32))> = None;
     let mut last_shown: Option<Instant> = None;
     let mut last_key_req: Option<Instant> = None;
-    let mut dec_switched = false;
     let mut pending_present = false;
     const MINIMIZE_THROTTLE_AFTER: Duration = Duration::from_secs(2);
     const MINIMIZE_THROTTLE_FPS: u8 = 5;
@@ -1448,44 +1458,26 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
 
         let mut newest = None;
         if !batch.is_empty() {
-            let (d, switched) = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
-            if switched {
-                dec_switched = true;
-            }
-            newest = d;
+            newest = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
         }
 
         if let Some(mut f) = newest {
             if minimized {
                 last = Some((f.pic, f.size));
                 pending_present = true;
-                if dec_switched {
-                    pres.clear_cache();
-                    dec_switched = false;
-                }
                 continue;
             }
             if !pres.wait_ready(100) {
                 last = Some((f.pic, f.size));
                 pending_present = true;
-                if dec_switched {
-                    pres.clear_cache();
-                    dec_switched = false;
-                }
                 continue;
             }
             // Swapchain is ready now; drain any newer frames that arrived during the wait.
             if let Some(more) = frames.take_wait(Duration::ZERO)
                 && !more.is_empty()
+                && let Some(n) = decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req)
             {
-                let (newer, switched) =
-                    decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
-                if switched {
-                    dec_switched = true;
-                }
-                if let Some(n) = newer {
-                    f = n;
-                }
+                f = n;
             }
             match show(&mut pres, &gpu, &f.pic, f.size, hwnd) {
                 Ok(Show::Shown) => {
@@ -1518,26 +1510,12 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     dec = None;
                     last = None;
                     pending_present = false;
-                    dec_switched = false;
-                    pres.clear_cache();
-                    if let Ok(g) = Gpu::default_adapter()
-                        && let Ok(np) = Presenter::new(&g, hwnd)
-                    {
-                        gpu = g;
-                        pres = np;
-                    } else {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    rebuild(&mut gpu, &mut pres, hwnd);
                     maybe_request_key(sh, &mut last_key_req, Instant::now());
                     continue;
                 }
             }
             last = Some((f.pic, f.size));
-            if dec_switched {
-                // Drop SRVs cached for the previous decoder's `last` picture.
-                pres.clear_cache();
-                dec_switched = false;
-            }
         } else if !minimized
             && let Some((p, s)) = &last
             && (pending_present || pres.resized() || window::take_host_cursor_dirty())
@@ -1558,17 +1536,8 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     dec = None;
                     last = None;
                     pending_present = false;
-                    dec_switched = false;
-                    pres.clear_cache();
-                    if let Ok(g) = Gpu::default_adapter()
-                        && let Ok(np) = Presenter::new(&g, hwnd)
-                    {
-                        gpu = g;
-                        pres = np;
-                        maybe_request_key(sh, &mut last_key_req, Instant::now());
-                    } else {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    rebuild(&mut gpu, &mut pres, hwnd);
+                    maybe_request_key(sh, &mut last_key_req, Instant::now());
                 }
             }
         }
