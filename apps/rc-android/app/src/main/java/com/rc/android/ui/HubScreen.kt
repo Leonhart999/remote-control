@@ -121,6 +121,7 @@ import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
+import com.rc.android.model.keepCardOrder
 
 private data class DockAppGroup(
     val appKey: String,
@@ -150,9 +151,18 @@ fun HubScreen(
     var dockPinnedApp by remember { mutableStateOf<String?>(null) }
     var dockPulseToken by remember { mutableIntStateOf(0) }
 
-    val appGroups = remember(state.windows) {
+    // The windows in the order their cards stand on this visit to the hub.
+    val cardOrder = remember { ArrayList<Long>() }
+    val windows = remember(state.windows) {
+        keepCardOrder(cardOrder, state.windows).also { list ->
+            cardOrder.clear()
+            list.mapTo(cardOrder) { it.hwnd }
+        }
+    }
+
+    val appGroups = remember(windows) {
         val order = LinkedHashMap<String, DockAppGroup>()
-        for (w in state.windows) {
+        for (w in windows) {
             val prev = order[w.appKey]
             order[w.appKey] = if (prev == null) {
                 DockAppGroup(w.appKey, w.appName, 1)
@@ -167,13 +177,13 @@ fun HubScreen(
         appGroups.associate { it.appKey to it.count }
     }
 
-    val orderedWindows = remember(state.windows, dockPinnedApp) {
+    val orderedWindows = remember(windows, dockPinnedApp) {
         val pinned = dockPinnedApp
         if (pinned == null) {
-            state.windows
+            windows
         } else {
-            val (top, rest) = state.windows.partition { it.appKey == pinned }
-            if (top.isEmpty()) state.windows else top + rest
+            val (top, rest) = windows.partition { it.appKey == pinned }
+            if (top.isEmpty()) windows else top + rest
         }
     }
 

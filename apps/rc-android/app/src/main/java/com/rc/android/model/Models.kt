@@ -136,6 +136,19 @@ data class RunningWindowItem(
         get() = rw > 0.02f && rh > 0.02f
 }
 
+/**
+ * Window cards keep their places while the hub is open: a tap brings the window
+ * to the front on the PC, whose list then puts it first, and the card would move
+ * away from under a slow second tap. New windows go first, closed ones drop out;
+ * the PC's order comes back the next time the hub opens.
+ */
+fun keepCardOrder(shown: List<Long>, windows: List<RunningWindowItem>): List<RunningWindowItem> {
+    val place = HashMap<Long, Int>(shown.size)
+    shown.forEachIndexed { i, hwnd -> place[hwnd] = i }
+    val (known, fresh) = windows.partition { it.hwnd in place }
+    return fresh + known.sortedBy { place.getValue(it.hwnd) }
+}
+
 data class StreamMeta(
     val width: Int = 1920,
     val height: Int = 1080,
