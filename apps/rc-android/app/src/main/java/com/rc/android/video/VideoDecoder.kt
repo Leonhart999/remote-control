@@ -119,7 +119,6 @@ class VideoDecoder(
     private var ptsUs: Long = 0L
     private var minInputSizeBytes: Int = 1_572_864
     private var lastErrorReportedMs: Long = 0L
-    private var lastDropRekeyMs: Long = 0L
     private var minDecoderTier: Int = 0 // 0=full HW, 1=bare HW, 2=fallback/SW
     private var activeDecoderTier: Int = 0
     @Volatile private var inputStartedMs: Long = 0L
@@ -137,9 +136,13 @@ class VideoDecoder(
     }
 
     private fun waitForKeyframe() {
-        val wasAwaitingOutput = recoveryPtsUs.getAndSet(Long.MAX_VALUE) != Long.MAX_VALUE
+        // The recovery key frame went in but its chain broke before it showed: it is used
+        // up, so ask for a new one now instead of on the next retry tick.
+        if (recoveryPtsUs.getAndSet(Long.MAX_VALUE) != Long.MAX_VALUE) {
+            stopRecovery()
+        }
         waitingForKeyframe = true
-        if (wasAwaitingOutput || retry == null) {
+        if (retry == null) {
             recoveryGen.incrementAndGet()
         }
         if (retry != null || activeSurface?.isValid != true || executor.isShutdown) return
@@ -258,12 +261,10 @@ class VideoDecoder(
 
     fun submitFrame(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
         if (!key && queuedFrames.get() >= MAX_QUEUED_FRAMES) {
-            val now = SystemClock.uptimeMillis()
-            if (now - lastDropRekeyMs >= 300L) {
-                lastDropRekeyMs = now
-                runCatching {
-                    executor.execute { waitForKeyframe() }
-                }
+            // Every dropped P frame breaks the chain, also one right after a recovery key
+            // frame; a repeat call while already waiting does nothing.
+            runCatching {
+                executor.execute { waitForKeyframe() }
             }
             return
         }
