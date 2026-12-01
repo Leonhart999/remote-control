@@ -9,6 +9,8 @@
 //!   watchdog auto-cleans displays on crash/stop.
 //! - Clone-mode detection: automatically switches to Extend topology when Windows
 //!   places a newly attached virtual display in Clone mode on a laptop.
+//! - Screens that were off stay off: a new monitor combination gets Windows'
+//!   default "extend all", which would also switch them on.
 
 use std::{
     ffi::c_void,
@@ -31,13 +33,15 @@ use windows::{
             DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE,
             DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
             GetDisplayConfigBufferSizes, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS,
-            QDC_VIRTUAL_MODE_AWARE, QueryDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
+            QDC_VIRTUAL_MODE_AWARE, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
+            SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
             SetDisplayConfig,
         },
         Foundation::{ERROR_SUCCESS, LUID, POINTL, RECT},
         Graphics::Gdi::{
             CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
-            DEVMODEW_0, DEVMODEW_0_1, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+            DEVMODEW_0, DEVMODEW_0_1, DISP_CHANGE_SUCCESSFUL, DISPLAYCONFIG_PATH_ACTIVE,
+            DISPLAYCONFIG_PATH_MODE_IDX_INVALID, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
             DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
         },
         System::IO::DeviceIoControl,
@@ -966,6 +970,7 @@ fn attach_sudo_display(
     dpi_percent: u16,
     guid: GUID,
 ) -> Result<AttachedDisplay> {
+    let before = list_active_paths();
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
 
     let Some(mut path) = wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) else {
@@ -1003,6 +1008,10 @@ fn attach_sudo_display(
             path = extended;
         }
         let _ = sudo_ping();
+    }
+    if turn_off_woken(&before, out.adapter_luid, out.target_id) {
+        let _ = sudo_ping();
+        path = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);
     }
 
     // Apply requested resolution/refresh rate if Windows picked a different mode,
@@ -1192,6 +1201,75 @@ fn list_active_paths() -> Vec<ActivePath> {
             });
         }
         out
+    }
+}
+
+/// Turns off the screens that came on with the new display (`keep_*`) but were
+/// off `before`: Windows gives a new monitor combination its default "extend
+/// all", which also lights up screens the user turned off (ROG's own panel).
+/// Saved to the database, so the same combination comes up this way next time.
+fn turn_off_woken(before: &[ActivePath], keep_luid: LUID, keep_target: u32) -> bool {
+    let was_on = |luid: LUID, id: u32| {
+        before.iter().any(|b| same_luid(b.adapter_luid, luid) && b.target_id == id)
+    };
+    let woken = |luid: LUID, id: u32| {
+        !(same_luid(luid, keep_luid) && id == keep_target) && !was_on(luid, id)
+    };
+    unsafe {
+        let flags = QDC_ONLY_ACTIVE_PATHS;
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            flags,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        // None of the screens from before is on (or there was none): the
+        // screens changed some other way, leave them.
+        if !paths.iter().any(|p| was_on(p.targetInfo.adapterId, p.targetInfo.id)) {
+            return false;
+        }
+        let names: Vec<String> = list_active_paths()
+            .into_iter()
+            .filter(|a| woken(a.adapter_luid, a.target_id))
+            .map(|a| a.device_name)
+            .collect();
+        let mut count = 0;
+        for p in &mut paths {
+            if woken(p.targetInfo.adapterId, p.targetInfo.id) {
+                p.flags &= !DISPLAYCONFIG_PATH_ACTIVE;
+                p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        let rc = SetDisplayConfig(
+            Some(&paths),
+            Some(&modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+        );
+        if rc == ERROR_SUCCESS.0 as i32 {
+            log!("vdisplay: turned {} back off ({count} screen(s) Windows switched on with the new display)", names.join(", "));
+        } else {
+            log!("vdisplay: turning {} back off failed: SetDisplayConfig returned {rc}", names.join(", "));
+        }
+        true
     }
 }
 
