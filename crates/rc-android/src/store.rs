@@ -123,7 +123,7 @@ impl Default for VdisplayPref {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedDevice {
     pub id: String,
     pub name: String,
@@ -321,8 +321,12 @@ impl Store {
         remembered: Option<bool>,
     ) {
         let id_str = id.to_string();
-        let entry = match self.data.devices.iter_mut().find(|d| d.id == id_str) {
-            Some(d) => d,
+        // A new entry counts as changed.
+        let (entry, before) = match self.data.devices.iter_mut().find(|d| d.id == id_str) {
+            Some(d) => {
+                let before = Some(d.clone());
+                (d, before)
+            }
             None => {
                 self.data.devices.push(SavedDevice {
                     id: id_str,
@@ -332,7 +336,7 @@ impl Store {
                     remembered: false,
                     tell_remember: false,
                 });
-                self.data.devices.last_mut().unwrap()
+                (self.data.devices.last_mut().unwrap(), None)
             }
         };
         if let Some(n) = name
@@ -355,9 +359,15 @@ impl Store {
                 entry.tell_remember = false;
             }
         }
+        let changed = before.as_ref() != Some(&*entry);
         let id_check = id.to_string();
+        let forgotten_before = self.data.forgotten.len();
         self.data.forgotten.retain(|x| x != &id_check);
-        self.save();
+        // An online computer reports the same details again and again: only a real
+        // change rewrites (and syncs) the file.
+        if changed || self.data.forgotten.len() != forgotten_before {
+            self.save();
+        }
     }
 
     pub fn is_remembered(&self, id: &EndpointId) -> bool {
@@ -500,6 +510,34 @@ mod tests {
         }
         let (_, reloaded) = Store::load(&dir).unwrap();
         assert_eq!(reloaded.own_relay_urls().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_device_saves_only_changes() {
+        let dir = std::env::temp_dir().join(format!("rc_android_upsert_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_, mut store) = Store::load(&dir).unwrap();
+        let id = SecretKey::generate().public();
+        let a: SocketAddr = "192.168.1.5:7000".parse().unwrap();
+        let file = dir.join("store.json");
+
+        store.upsert_device(&id, Some("PC"), Some(a), &[], Some(true));
+        assert!(file.exists(), "a new entry is saved");
+
+        std::fs::remove_file(&file).unwrap();
+        store.upsert_device(&id, Some("PC"), Some(a), &[], None);
+        assert!(!file.exists(), "the same details again are not saved");
+
+        store.upsert_device(&id, None, Some("192.168.1.6:7000".parse().unwrap()), &[], None);
+        assert!(file.exists(), "a new address is saved");
+
+        std::fs::remove_file(&file).unwrap();
+        store.mark_forgotten(&id);
+        std::fs::remove_file(&file).unwrap();
+        store.data.devices.push(SavedDevice { id: id.to_string(), ..Default::default() });
+        store.upsert_device(&id, None, None, &[], None);
+        assert!(file.exists(), "leaving the forgotten list is saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
