@@ -3930,7 +3930,6 @@ dependencies = [
  "rc-relay",
  "rc-stream",
  "reqwest",
- "rusty-opus",
  "serde",
  "serde_json",
  "tokio",
@@ -3956,6 +3955,7 @@ dependencies = [
  "iroh-base",
  "noq-proto",
  "rc-stream",
+ "rusty-opus",
  "tokio",
 ]
 

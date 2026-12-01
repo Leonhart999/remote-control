@@ -11,13 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
 use rc_proto::audio::{
-    CODEC_OPUS, CODEC_PCM24, FRAME_SAMPLES, JitterCtrl, SAMPLE_RATE, decode_pcm24, normalize_lossless_rate, volume_gain,
+    CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, JitterCtrl, SAMPLE_RATE, decode_pcm24, normalize_lossless_rate, volume_gain,
 };
-use rusty_opus::OpusDecoder;
 
 use crate::session::Callback;
 
@@ -108,43 +106,6 @@ impl AudioRuntime {
 
     pub fn take_reset(&self) -> bool {
         self.reset.swap(false, Ordering::AcqRel)
-    }
-}
-
-pub struct Decoder {
-    dec: OpusDecoder,
-    channels: u8,
-}
-
-impl Decoder {
-    pub fn new(channels: u8) -> Result<Self> {
-        let channels = channels.clamp(1, 2);
-        let dec = OpusDecoder::new(SAMPLE_RATE as i32, channels as usize)?;
-        Ok(Self { dec, channels })
-    }
-
-    pub fn channels(&self) -> u8 {
-        self.channels
-    }
-
-    pub fn decode(&mut self, channels: u8, packet: &[u8], out: &mut [f32]) -> Result<usize> {
-        let channels = channels.clamp(1, 2);
-        if self.channels != channels {
-            *self = Self::new(channels)?;
-        }
-        let need = FRAME_SAMPLES * channels as usize;
-        if out.len() < need {
-            bail!("pcm output buffer too small");
-        }
-        Ok(self.dec.decode(packet, FRAME_SAMPLES, &mut out[..need])?)
-    }
-
-    pub fn decode_plc(&mut self, out: &mut [f32]) -> Result<usize> {
-        let need = FRAME_SAMPLES * self.channels as usize;
-        if out.len() < need {
-            bail!("pcm output buffer too small");
-        }
-        Ok(self.dec.decode(&[], FRAME_SAMPLES, &mut out[..need])?)
     }
 }
 
@@ -639,7 +600,6 @@ fn run_audio_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusty_opus::{Application, Bandwidth, OpusEncoder, SignalType};
 
     #[test]
     fn pcm_f32_to_i16_le_clamps_and_packs_le() {
@@ -656,44 +616,6 @@ mod tests {
         assert!((vals[3] - 16384).abs() <= 1);
         assert_eq!(vals[4], 32767);
         assert_eq!(vals[5], 32767);
-    }
-
-    #[test]
-    fn opus_decoder_round_trip_and_plc() {
-        for ch in [1u8, 2u8] {
-            let mut enc = OpusEncoder::new(SAMPLE_RATE as i32, ch as usize, Application::Audio).unwrap();
-            enc.bitrate_bps = if ch == 1 { 128_000 } else { 256_000 };
-            enc.max_bandwidth = Bandwidth::Fullband;
-            enc.signal_type = Some(SignalType::Music);
-
-            let mut dec = Decoder::new(ch).unwrap();
-            let mut pkt = [0u8; 1500];
-            let mut out = vec![0.0f32; FRAME_SAMPLES * ch as usize];
-
-            let mut pcm = Vec::with_capacity(FRAME_SAMPLES * ch as usize);
-            for i in 0..FRAME_SAMPLES {
-                let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / SAMPLE_RATE as f32).sin();
-                for c in 0..ch {
-                    pcm.push(if c == 0 { s } else { -s });
-                }
-            }
-
-            for _ in 0..3 {
-                let n = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
-                assert!(n > 2);
-                let decoded = dec.decode(ch, &pkt[..n], &mut out).unwrap();
-                assert_eq!(decoded, FRAME_SAMPLES);
-            }
-            let rms = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
-            assert!(rms > 0.1, "ch={ch} decoded rms too low: {rms}");
-
-            let plc = dec.decode_plc(&mut out).unwrap();
-            assert_eq!(plc, FRAME_SAMPLES);
-
-            let mut pcm16 = Vec::new();
-            pcm_f32_to_i16_le(&out, &mut pcm16);
-            assert_eq!(pcm16.len(), FRAME_SAMPLES * ch as usize * 2);
-        }
     }
 
     #[test]

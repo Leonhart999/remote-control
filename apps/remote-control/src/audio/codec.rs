@@ -1,9 +1,9 @@
 //! Opus codec wrapper, downmix/resampling, and silence gate.
 
 use anyhow::{Result, bail};
-use rusty_opus::{Application, Bandwidth, OpusDecoder, OpusEncoder, SignalType};
+use rusty_opus::{Application, Bandwidth, OpusEncoder, SignalType};
 
-pub use rc_proto::audio::{CODEC_OPUS, CODEC_PCM24, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
+pub use rc_proto::audio::{CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
 
 /// Largest Opus packet expected for a 20 ms frame.
 pub const MAX_PACKET_BYTES: usize = 1500;
@@ -69,43 +69,6 @@ impl Encoder {
             bail!("pcm frame too short ({} < {need})", pcm.len());
         }
         Ok(self.enc.encode(&pcm[..need], FRAME_SAMPLES, out)?)
-    }
-}
-
-pub struct Decoder {
-    dec: OpusDecoder,
-    channels: u8,
-}
-
-impl Decoder {
-    pub fn new(channels: u8) -> Result<Self> {
-        let channels = channels.clamp(1, 2);
-        let dec = OpusDecoder::new(SAMPLE_RATE as i32, channels as usize)?;
-        Ok(Self { dec, channels })
-    }
-
-    pub fn channels(&self) -> u8 {
-        self.channels
-    }
-
-    pub fn decode(&mut self, channels: u8, packet: &[u8], out: &mut [f32]) -> Result<usize> {
-        let channels = channels.clamp(1, 2);
-        if self.channels != channels {
-            *self = Self::new(channels)?;
-        }
-        let need = FRAME_SAMPLES * channels as usize;
-        if out.len() < need {
-            bail!("pcm output buffer too small");
-        }
-        Ok(self.dec.decode(packet, FRAME_SAMPLES, &mut out[..need])?)
-    }
-
-    pub fn decode_plc(&mut self, out: &mut [f32]) -> Result<usize> {
-        let need = FRAME_SAMPLES * self.channels as usize;
-        if out.len() < need {
-            bail!("pcm output buffer too small");
-        }
-        Ok(self.dec.decode(&[], FRAME_SAMPLES, &mut out[..need])?)
     }
 }
 
