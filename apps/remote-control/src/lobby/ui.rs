@@ -289,6 +289,7 @@ const ROW_TEXT: f32 = 62.0;
 /// The font families besides egui's own.
 const BOLD: &str = "bold";
 const ICONS: &str = "icons";
+const CHROME_LATIN: &str = "latin";
 
 /// Segoe Fluent Icons (Windows 11), or Segoe MDL2 Assets (Windows 10) at the same code points.
 mod ic {
@@ -629,8 +630,9 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
         host::Config {
             // The preview's own title: nothing that looks for the real lobby's window finds it.
             title: if super::backend::PREVIEW { "Remote Control 预览" } else { "Remote Control" },
-            inner_size: [920.0, 600.0],
-            min_inner_size: [720.0, 460.0],
+            // The demo's window, title bar included (it is drawn here).
+            inner_size: [940.0, 624.0],
+            min_inner_size: [720.0, 496.0],
             hidden,
         },
         move |ctx, _hwnd| {
@@ -713,8 +715,16 @@ fn setup(ctx: &egui::Context) {
         fonts.font_data.insert("icons".into(), Arc::new(FontData::from_owned(bytes)));
         icons.push("icons".to_string());
     }
-    icons.extend(regular);
+    icons.extend(regular.iter().cloned());
     fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
+    // Segoe UI for the title bar's Latin title, as the demo has it.
+    let mut latin = Vec::new();
+    if let Some(bytes) = read(&[r"C:\Windows\Fonts\segoeui.ttf"]) {
+        fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
+        latin.push("segoe".to_string());
+    }
+    latin.extend(regular);
+    fonts.families.insert(FontFamily::Name(CHROME_LATIN.into()), latin);
     ctx.set_fonts(fonts);
     apply_theme(ctx);
     // winit emits 1.0 LineDelta per wheel notch regardless of Windows' scroll-lines
@@ -1310,6 +1320,171 @@ fn menu_head(ui: &mut egui::Ui, text: &str) {
     ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, text, font(12.0), pal().text2);
 }
 
+// ---- The window's shell: title bar, motion curves, small painting helpers ----
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` at progress `t` (0..1); the result
+/// may pass 1 for the springy curves.
+fn chrome_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let bez = |a: f32, b: f32, s: f32| 3.0 * a * s * (1.0 - s) * (1.0 - s) + 3.0 * b * s * s * (1.0 - s) + s * s * s;
+    // Solve x(s) = t by Newton, then bisection where the slope is flat.
+    let mut s = t;
+    for _ in 0..8 {
+        let x = bez(x1, x2, s) - t;
+        let dx = 3.0 * x1 * (1.0 - s) * (1.0 - s) + 6.0 * (x2 - x1) * s * (1.0 - s) + 3.0 * (1.0 - x2) * s * s;
+        if x.abs() < 1e-5 {
+            return bez(y1, y2, s);
+        }
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        s = (s - x / dx).clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    s = t;
+    for _ in 0..24 {
+        let x = bez(x1, x2, s);
+        if (x - t).abs() < 1e-5 {
+            break;
+        }
+        if x < t {
+            lo = s;
+        } else {
+            hi = s;
+        }
+        s = 0.5 * (lo + hi);
+    }
+    bez(y1, y2, s)
+}
+
+/// CSS `ease`.
+fn chrome_ease(t: f32) -> f32 {
+    chrome_bezier(0.25, 0.1, 0.25, 1.0, t)
+}
+
+/// A convex polygon filled with a colour that varies with the position
+/// (a gradient), its edge anti-aliased like egui's own fills.
+fn chrome_fill_convex(p: &egui::Painter, points: &[Pos2], color_at: impl Fn(Pos2) -> Color32) {
+    let n = points.len();
+    if n < 3 {
+        return;
+    }
+    let area: f32 = (0..n).map(|i| points[i].x * points[(i + 1) % n].y - points[(i + 1) % n].x * points[i].y).sum();
+    let out = if area > 0.0 { -1.0 } else { 1.0 };
+    let feather = 1.0 / p.ctx().pixels_per_point();
+    let mut mesh = egui::Mesh::default();
+    for i in 0..n {
+        let prev = points[(i + n - 1) % n];
+        let cur = points[i];
+        let next = points[(i + 1) % n];
+        let edge_n = |a: Pos2, b: Pos2| {
+            let d = (b - a).normalized();
+            vec2(d.y, -d.x) * out
+        };
+        let n0 = edge_n(prev, cur);
+        let n1 = edge_n(cur, next);
+        let mut nm = (n0 + n1).normalized();
+        let cos = nm.dot(n1).max(0.3);
+        nm /= cos;
+        let c = color_at(cur);
+        mesh.colored_vertex(cur - nm * 0.5 * feather, c);
+        mesh.colored_vertex(cur + nm * 0.5 * feather, Color32::TRANSPARENT);
+    }
+    for i in 1..n as u32 - 1 {
+        mesh.add_triangle(0, 2 * i, 2 * (i + 1));
+    }
+    for i in 0..n as u32 {
+        let j = (i + 1) % n as u32;
+        mesh.add_triangle(2 * i, 2 * i + 1, 2 * j);
+        mesh.add_triangle(2 * j, 2 * i + 1, 2 * j + 1);
+    }
+    p.add(mesh);
+}
+
+/// The app's icon (`appIconSvg` in the demo), 16 points square at `at`.
+fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
+    use egui::epaint::{CornerRadiusF32, tessellator::path::rounded_rectangle};
+    let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(at + vec2(x, y), vec2(w, h));
+    p.rect_filled(r(6.0, 1.0, 10.0, 8.0), 1.5, hex(0x7db8ff));
+    let body = r(0.0, 5.0, 12.0, 10.0);
+    let mut pts = Vec::new();
+    rounded_rectangle(&mut pts, body, CornerRadiusF32::same(1.5));
+    let (a, b) = (hex(0x2563c9), hex(0x153b80));
+    chrome_fill_convex(p, &pts, |q| {
+        let t = (((q.x - body.left()) / body.width() + (q.y - body.top()) / body.height()) / 2.0).clamp(0.0, 1.0);
+        a.lerp_to_gamma(b, t)
+    });
+    p.rect_filled(r(1.0, 7.0, 10.0, 7.0), 0.5, hex(0x0b1a36));
+    p.rect_filled(r(2.0, 6.0, 2.0, 1.0), 0.0, hex(0x7db8ff));
+    // The pointer, pixel by pixel: its outline, then its white inside.
+    for (x, y, w) in [
+        (10, 4, 1), (9, 5, 1), (11, 5, 1), (9, 6, 1), (12, 6, 1), (9, 7, 1), (13, 7, 1), (9, 8, 1), (14, 8, 1),
+        (9, 9, 1), (12, 9, 2), (9, 10, 1), (11, 10, 1), (10, 11, 1),
+    ] {
+        p.rect_filled(r(x as f32, y as f32, w as f32, 1.0), 0.0, hex(0x0b1a36));
+    }
+    for (x, y, w) in [(10, 5, 1), (10, 6, 2), (10, 7, 3), (10, 8, 4), (10, 9, 2), (10, 10, 1)] {
+        p.rect_filled(r(x as f32, y as f32, w as f32, 1.0), 0.0, Color32::WHITE);
+    }
+}
+
+/// The title bar (`#win .titlebar`): the app's icon and name on the left,
+/// the caption buttons on the right. It is the window's own surface; the
+/// host makes it drag the window and hands it the buttons' pointer state.
+fn chrome_titlebar(ui: &mut egui::Ui) {
+    let bar = ui.max_rect();
+    let p = ui.painter();
+    chrome_app_icon(p, pos2(bar.left() + 14.0, bar.center().y - 8.0));
+    p.text(
+        pos2(bar.left() + 39.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        "Remote Control",
+        FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
+        pal().text2,
+    );
+    let hot = host::caption_hot();
+    let maxed = host::maximized();
+    for (i, b) in [host::CaptionBtn::Close, host::CaptionBtn::Max, host::CaptionBtn::Min].into_iter().enumerate() {
+        let rect = Rect::from_min_max(
+            pos2(bar.right() - host::CAPTION_BTN_W * (i + 1) as f32, bar.top()),
+            pos2(bar.right() - host::CAPTION_BTN_W * i as f32, bar.bottom()),
+        );
+        let t = ui.ctx().animate_bool_with_time_and_easing(Id::new(("chrome-cap", i)), hot == Some(b), 0.12, chrome_ease);
+        let close = b == host::CaptionBtn::Close;
+        let (fill, on) = if close { (hex(0xc42b1c), Color32::WHITE) } else { (pal().fill, pal().text) };
+        if t > 0.0 {
+            p.rect_filled(rect, 0.0, fill.gamma_multiply(t));
+        }
+        let color = pal().text2.lerp_to_gamma(on, t);
+        // The demo's 16-unit glyphs drawn 11 points wide.
+        let k = if b == host::CaptionBtn::Max && maxed { 11.0 / 16.0 * 0.85 } else { 11.0 / 16.0 };
+        let c = rect.center();
+        let at = |x: f32, y: f32| c + vec2((x - 8.0) * k, (y - 8.0) * k);
+        let stroke = Stroke::new(1.3 * k, color);
+        // Round caps, as the SVG has them.
+        let cap = 0.65 * k;
+        match b {
+            host::CaptionBtn::Min => {
+                p.line_segment([at(3.0, 8.0) - vec2(cap, 0.0), at(13.0, 8.0) + vec2(cap, 0.0)], stroke);
+            }
+            host::CaptionBtn::Max => {
+                let sq = Rect::from_min_max(at(3.0, 3.0), at(13.0, 13.0));
+                p.rect_stroke(sq, 0.8 * k, stroke, StrokeKind::Middle);
+            }
+            host::CaptionBtn::Close => {
+                let d = vec2(cap, cap) * std::f32::consts::FRAC_1_SQRT_2;
+                p.line_segment([at(3.5, 3.5) - d, at(12.5, 12.5) + d], stroke);
+                p.line_segment([at(12.5, 3.5) + vec2(d.x, -d.y), at(3.5, 12.5) - vec2(d.x, -d.y)], stroke);
+            }
+        }
+    }
+}
+
 fn ago(s: u64) -> String {
     if is_en() {
         match s {
@@ -1485,6 +1660,12 @@ impl host::LobbyApp for App {
             self.renaming = None;
         }
 
+        egui::Panel::top("chrome-title")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(host::CAPTION_H)
+            .frame(Frame::NONE)
+            .show(ui, chrome_titlebar);
         egui::Panel::left("me")
             .resizable(false)
             .show_separator_line(false)
