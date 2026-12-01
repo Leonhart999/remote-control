@@ -1263,8 +1263,12 @@ impl Shared {
         }
         let open = self.lobby_open(&st);
         let known = |st: &St| self.knows(st, &from);
+        // A device met on the LAN takes its code too: then it stays when the
+        // LAN no longer shows it.
+        let lan_met = st.peers.get(&from).is_some_and(|p| p.met == Some(Met::Lan));
         if let Some(t) = token
-            && !known(&st)
+            && st.store.get(&from).is_none()
+            && (lan_met || !known(&st))
         {
             let refuse = match st.codes.iter().find(|c| c.token == t) {
                 _ if !open => Some(meet::REFUSE_CODE_UNKNOWN),
@@ -1274,18 +1278,22 @@ impl Shared {
                 Some(_) => None,
             };
             if let Some(r) = refuse {
-                log!("{} ({name}) brought a code: refused ({})", from.fmt_short(), meet::refusal_text(r));
-                return Msg::MeetRefuse { reason: r };
+                // Welcome without it all the same when known on the LAN.
+                if !known(&st) {
+                    log!("{} ({name}) brought a code: refused ({})", from.fmt_short(), meet::refusal_text(r));
+                    return Msg::MeetRefuse { reason: r };
+                }
+            } else {
+                if let Some(c) = st.codes.iter_mut().find(|c| c.token == t) {
+                    c.by = Some(from);
+                }
+                log!("{} ({name}) used a connection code", from.fmt_short());
+                if st.store.is_forgotten(&from) {
+                    st.store.remove(&from);
+                    self.save(&mut st);
+                }
+                st.peers.entry(from).or_insert_with(Peer::new).met = Some(Met::Code);
             }
-            if let Some(c) = st.codes.iter_mut().find(|c| c.token == t) {
-                c.by = Some(from);
-            }
-            log!("{} ({name}) used a connection code", from.fmt_short());
-            if st.store.is_forgotten(&from) {
-                st.store.remove(&from);
-                self.save(&mut st);
-            }
-            st.peers.entry(from).or_insert_with(Peer::new).met = Some(Met::Code);
         }
         if st.store.is_forgotten(&from) {
             return Msg::MeetRefuse { reason: meet::REFUSE_FORGOTTEN };
@@ -1300,6 +1308,8 @@ impl Shared {
             p.met = Some(Met::Lan);
             if let Some(a) = lan_direct {
                 p.reached_at = Some(a);
+                // Or its peer task, started below, finds it off the LAN and drops it.
+                p.lan = Some((a, Instant::now()));
             }
         }
         {
@@ -2187,6 +2197,8 @@ impl Node {
     fn remove_relay(&self, urls: &str) -> Result<String> {
         let relay = self.own_relay(urls)?;
         self.settings(|s| {
+            // The next one does not become the primary by moving up.
+            s.primary &= s.relays.first() != Some(&relay);
             s.relays.retain(|g| *g != relay);
         });
         Ok(String::new())
