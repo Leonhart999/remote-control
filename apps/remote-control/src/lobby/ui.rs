@@ -70,7 +70,9 @@ fn glass() -> bool {
 /// app theme Windows uses ([`theme::light`]).
 #[allow(dead_code)] // Some tokens wait for the areas not restyled yet.
 struct Pal {
-    /// The window's tint over the backdrop (`--win-bg`).
+    /// The window's tint over the backdrop: the colour of `--win-bg`, at 30%
+    /// instead of the demo's 62% / 58%, because the system's acrylic already
+    /// lays a grey of its own under it (the demo has a plain blur there).
     tint: Color32,
     /// The window where there is no backdrop.
     solid: Color32,
@@ -130,7 +132,7 @@ struct Pal {
 }
 
 static DARK: Pal = Pal {
-    tint: rgba(0x0a0c14, 0.62),
+    tint: rgba(0x0a0c14, 0.30),
     solid: hex(0x15171f),
     text: hex(0xf5f5f7),
     text2: rgba(0xebebf5, 0.64),
@@ -175,7 +177,7 @@ static DARK: Pal = Pal {
 };
 
 static LIGHT: Pal = Pal {
-    tint: rgba(0xf8f9fc, 0.58),
+    tint: rgba(0xf8f9fc, 0.30),
     solid: hex(0xeef0f4),
     text: hex(0x1d1d1f),
     text2: rgba(0x3c3c43, 0.72),
