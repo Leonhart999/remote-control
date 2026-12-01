@@ -165,8 +165,6 @@ data class QualityPrefs(
     val fpsPreset: Int = 0,
     /** 0 = 自动, 10 / 20 / 40 / 80 Mbps */
     val mbpsPreset: Int = 0,
-    /** YUV 4:4:4 文字清晰模式 */
-    val sharpText: Boolean = false,
     /** false = 自动(优先直连), true = 只走自建中转 */
     val relayOnly: Boolean = false,
     /** 全屏界面常驻显示实时帧率与延迟角标 */

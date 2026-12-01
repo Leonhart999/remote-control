@@ -292,15 +292,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         lifecycleExecutor.execute { RcNative.nativeOnBackground() }
     }
 
-    fun refreshBroadcasts(context: Context) {
-        val broadcasts = collectBroadcastAddresses(context)
-        if (broadcasts.isNotEmpty()) {
-            ioExecutor.execute {
-                RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
-            }
-        }
-    }
-
     fun triggerScan(context: Context) {
         val broadcasts = collectBroadcastAddresses(context)
         ioExecutor.execute {
@@ -668,10 +659,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         syncHostQuality()
     }
 
-    fun requestKeyframe() {
-        ioExecutor.execute { RcNative.nativeRequestKeyframe() }
-    }
-
     fun setQuality(transform: (QualityPrefs) -> QualityPrefs) {
         val prev = _ui.value.quality
         val next = transform(prev)
@@ -683,8 +670,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
-            next.mbpsPreset != prev.mbpsPreset ||
-            next.sharpText != prev.sharpText
+            next.mbpsPreset != prev.mbpsPreset
         ) {
             syncHostQuality()
         }
@@ -889,7 +875,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
             fpsPreset = if (rawFps in setOf(0, 30, 60, 120, 144)) rawFps else 0,
             mbpsPreset = if (rawMbps in setOf(0, 10, 20, 40, 80)) rawMbps else 0,
-            sharpText = false,
             relayOnly = rawRelayOnly,
             showStatsHud = rawShowStatsHud,
         )

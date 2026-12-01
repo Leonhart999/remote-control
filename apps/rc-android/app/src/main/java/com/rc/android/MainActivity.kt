@@ -295,7 +295,6 @@ class MainActivity : ComponentActivity() {
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
-                                    onRequestKeyframe = { vm.requestKeyframe() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
@@ -594,11 +593,6 @@ class MainActivity : ComponentActivity() {
         KeyEvent.KEYCODE_INSERT -> 0xE052
         KeyEvent.KEYCODE_FORWARD_DEL -> 0xE053
         else -> 0
-    }
-
-    private fun isNightModeActive(): Boolean {
-        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        return uiMode == Configuration.UI_MODE_NIGHT_YES
     }
 
     private fun currentScreenPixels(): Pair<Int, Int> {

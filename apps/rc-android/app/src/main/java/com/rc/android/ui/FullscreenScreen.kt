@@ -110,7 +110,6 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -183,7 +182,6 @@ fun FullscreenScreen(
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
-    onRequestKeyframe: () -> Unit,
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
@@ -318,7 +316,6 @@ fun FullscreenScreen(
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
-    var trackpadTouchActive by remember { mutableStateOf(false) }
 
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
@@ -937,7 +934,6 @@ fun FullscreenScreen(
                 //    no cursor fling, long-press / 2-finger tap = right-click, 2-finger pinch/pan canvas)
                 trackpadCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
                 try {
-                    trackpadTouchActive = true
                     while (true) {
                         val remaining = trackpadCtrl.longPressRemainingMs(SystemClock.uptimeMillis())
                         val event = if (remaining != null) {
@@ -956,7 +952,6 @@ fun FullscreenScreen(
                         }
                     }
                 } finally {
-                    trackpadTouchActive = false
                     trackpadCtrl.onGestureFinally()
                 }
             }
@@ -2009,37 +2004,6 @@ private fun MenuHairline() {
             .height(0.5.dp)
             .background(RcInk.hairline),
     )
-}
-
-@Composable
-private fun FloatingMenuRow(
-    icon: ImageVector,
-    label: String,
-    danger: Boolean = false,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .liquidPress(pressedScale = 0.97f, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (danger) Color(0xFFFF453A) else Color.White,
-            modifier = Modifier.size(17.dp),
-        )
-        Text(
-            text = label,
-            color = if (danger) Color(0xFFFF453A) else Color.White,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.Normal,
-        )
-    }
 }
 
 internal data class AutoFocusViewport(
