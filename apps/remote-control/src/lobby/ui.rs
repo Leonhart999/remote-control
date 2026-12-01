@@ -753,14 +753,15 @@ fn apply_theme(ctx: &egui::Context) {
     v.window_fill = c.pop;
     v.window_stroke = Stroke::new(1.0, c.stroke);
     v.window_corner_radius = CornerRadius::same(8);
-    // Menus and tooltips (`.menu`): 14-point corners, the demo's `--sh-md`
-    // as one shadow.
+    // Menus and tooltips (`.menu`): 14-point corners, the near part of the
+    // demo's `--sh-md` (a menu adds the wide part itself), kept narrow
+    // enough for a tooltip's height.
     v.menu_corner_radius = CornerRadius::same(14);
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
     v.popup_shadow = if light {
-        Shadow { offset: [0, 14], blur: 70, spread: 0, color: rgba(0x282c36, 0.22) }
+        Shadow { offset: [0, 3], blur: 12, spread: 0, color: rgba(0x282c36, 0.07) }
     } else {
-        Shadow { offset: [0, 16], blur: 80, spread: 0, color: rgba(0x000000, 0.5) }
+        Shadow { offset: [0, 4], blur: 14, spread: 0, color: rgba(0x000000, 0.25) }
     };
     v.extreme_bg_color = c.field;
     v.text_edit_bg_color = Some(c.field);
@@ -1348,9 +1349,11 @@ fn menu_head(ui: &mut egui::Ui, text: &str) {
 }
 
 /// What every popup menu does once a frame, from its first line: the light
-/// along its top edge, and the demo's `pop` as it opens (from 90 % and 6
-/// points up, out of its top right corner; out of the bottom when it opened
-/// upwards), on the spring-soft curve.
+/// along its top edge, the wide part of the demo's `--sh-md` (the popup
+/// shadow is the near part only: a wide blur breaks on a small tooltip),
+/// and the demo's `pop` as it opens (from 90 % and 6 points up, out of its
+/// top right corner; out of the bottom when it opened upwards), on the
+/// spring-soft curve.
 fn chrome_menu_motion(ui: &egui::Ui) {
     let ctx = ui.ctx();
     let layer = ui.layer_id();
@@ -1364,17 +1367,28 @@ fn chrome_menu_motion(ui: &egui::Ui) {
     let frame = if st.size.is_some() { st.rect() } else { ui.max_rect().expand(6.0) };
     ctx.layer_painter(layer).add(chrome_top_light(frame, 14.0, pal().btn_rim));
     let t = st.last_became_visible_at.map_or(1.0, |t0| ((ctx.input(|i| i.time) - t0) / 0.38) as f32);
+    let p = chrome_spring_soft(t.clamp(0.0, 1.0));
+    // Under every foreground layer, so under the menu.
+    let shade = egui::LayerId::new(Order::Middle, Id::new(("chrome-menu-shade", layer.id)));
+    let (rect, color) = if theme::light() {
+        (frame.shrink(10.0).translate(vec2(0.0, 18.0)), rgba(0x282c36, 0.26))
+    } else {
+        (frame.shrink(8.0).translate(vec2(0.0, 18.0)), rgba(0x000000, 0.6))
+    };
+    ctx.layer_painter(shade).add(chrome_shadow(rect, 14.0, 92.0, color.gamma_multiply(p.clamp(0.0, 1.0))));
     if t >= 1.0 {
         ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
+        ctx.set_transform_layer(shade, egui::emath::TSTransform::IDENTITY);
         return;
     }
     ctx.request_repaint();
-    let p = chrome_spring_soft(t.max(0.0));
     let up = ctx.input(|i| i.pointer.press_origin()).is_some_and(|o| frame.bottom() <= o.y + 1.0);
     let origin = if up { frame.right_bottom() } else { frame.right_top() };
     let s = 0.9 + 0.1 * p;
     let dy = if up { 6.0 } else { -6.0 } * (1.0 - p);
-    ctx.set_transform_layer(layer, egui::emath::TSTransform::new(origin.to_vec2() * (1.0 - s) + vec2(0.0, dy), s));
+    let lift = egui::emath::TSTransform::new(origin.to_vec2() * (1.0 - s) + vec2(0.0, dy), s);
+    ctx.set_transform_layer(layer, lift);
+    ctx.set_transform_layer(shade, lift);
 }
 
 // ---- The window's shell: title bar, motion curves, small painting helpers ----
@@ -1497,9 +1511,13 @@ fn chrome_nav_shadow() -> Color32 {
 }
 
 /// A blurred rounded rect, `blur` the width of its soft edge (CSS blur
-/// radius × 2 looks alike).
+/// radius × 2 looks alike). epaint's soft edge breaks into streaks at the
+/// corners once it nears the rect's short side: past 60 % of it, the rect
+/// grows and the edge narrows by as much, so the shadow reaches as far.
 fn chrome_shadow(rect: Rect, radius: f32, blur: f32, color: Color32) -> egui::Shape {
-    egui::epaint::RectShape::filled(rect, radius, color).with_blur_width(blur).into()
+    let side = rect.width().min(rect.height()).max(0.0);
+    let grow = ((blur - 0.6 * side) / 3.2).max(0.0);
+    egui::epaint::RectShape::filled(rect.expand(grow), radius + grow, color).with_blur_width(blur - 2.0 * grow).into()
 }
 
 /// `box-shadow: inset 0 1px 0 color`: a light along the top inner edge,
