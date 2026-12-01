@@ -32,6 +32,18 @@ import kotlin.concurrent.thread
 class SessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        if (!startedHere) {
+            // Android brought the service back in a new process after killing the app (ColorOS
+            // does this when a locked card is swiped away): no session lives here. The system
+            // re-posts the old notification itself and may never call onStartCommand.
+            Log.i(TAG, "started in a process without a session: stopping")
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
             val cb = onDisconnect
@@ -60,9 +72,8 @@ class SessionService : Service() {
             stopSelf()
         }
         if (!startedHere) {
-            // Android brought the service back in a new process after killing the app (ColorOS
-            // does this when a locked card is swiped away): no session lives here. Stopping only
-            // after startForeground, as a start that asked for one must get it first.
+            // The same restart with its start delivered (see onCreate). Stopping only after
+            // startForeground, as a start that asked for one must get it first.
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
