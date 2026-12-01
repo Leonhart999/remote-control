@@ -1669,20 +1669,12 @@ impl host::LobbyApp for App {
         egui::Panel::left("me")
             .resizable(false)
             .show_separator_line(false)
-            .exact_size(236.0)
-            .frame(Frame::new().inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 14 }))
+            .exact_size(240.0)
+            .frame(Frame::new().inner_margin(Margin { left: 12, right: 12, top: 4, bottom: 14 }))
             .show(ui, |ui| self.left(ui, &snap));
-        // The content area lies on the pane like a sheet: round where it
-        // meets the pane and the title bar, with a faint edge there. It runs
-        // past the window's right and bottom edges, so the edge shows only
-        // on the left and at the top. On the glass there is no sheet: the
-        // cards lie on the window's tint (the demo, `lobby7.css`).
-        let layer = Frame::new()
-            .fill(Color32::TRANSPARENT)
-            .corner_radius(CornerRadius { nw: 8, ne: 0, sw: 0, se: 0 })
-            .stroke(Stroke::NONE)
-            .outer_margin(Margin { left: 0, right: -2, top: 0, bottom: -2 })
-            .inner_margin(Margin { left: 27, right: 9, top: 1, bottom: 0 });
+        // The cards lie on the window's tint, no sheet under them
+        // (`lobby7.css`); `.scroll` pads them 18 / 26 / 26 / 14.
+        let layer = Frame::new().inner_margin(Margin { left: 14, right: 0, top: 0, bottom: 0 });
         let page_t = match self.page_anim {
             Some(t0) => {
                 let p = (t0.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
@@ -1700,18 +1692,18 @@ impl host::LobbyApp for App {
             .frame(layer)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    // Room for the scroll bar on the right, and above and below the rows
-                    // (inside the scrolled part, so rows scroll up to the edge).
-                    ui.set_width(ui.available_width() - 18.0);
+                    // The padding is inside the scrolled part, so rows scroll
+                    // up to the edges.
+                    ui.set_width(ui.available_width() - 26.0);
                     if page_t < 1.0 {
                         ui.multiply_opacity(0.45 + 0.55 * page_t);
                     }
-                    ui.add_space(21.0 + 6.0 * (1.0 - page_t));
+                    ui.add_space(18.0 + 6.0 * (1.0 - page_t));
                     match self.page {
                         Page::Devices => self.devices(ui, &snap),
                         Page::Settings => self.settings(ui, &snap),
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(26.0);
                 });
             })
             .response
@@ -2193,9 +2185,12 @@ impl App {
     }
 
     fn devices(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        // The title, the code field and the copy button share one row
+        // (`.head.devhead`, `lobby7.css`).
         ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 32.0;
-            ui.label(RichText::new(tr("设备", "Devices")).font(bold(22.0)));
+            ui.spacing_mut().interact_size.y = 38.0;
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.label(RichText::new(tr("设备", "Devices")).font(bold(28.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let done = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                 let tip = tr(
@@ -2224,12 +2219,13 @@ impl App {
                         Err(e) => self.toast(Tone::Err, format!("{e:#}")),
                     }
                 }
+                if !snap.host_only {
+                    // What is left of the row, laid out left to right again.
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.connect_field(ui));
+                }
             });
         });
-        ui.add_space(6.0);
-        if !snap.host_only {
-            self.connect_field(ui);
-        }
+        ui.add_space(20.0);
         let codes = &snap.codes;
         if !codes.is_empty() {
             ui.horizontal_wrapped(|ui| {
@@ -2265,8 +2261,8 @@ impl App {
                     });
                 }
             });
+            ui.add_space(14.0);
         }
-        ui.add_space(14.0);
         self.banners(ui, snap);
 
         let sessions = self.b.sessions();
@@ -2329,11 +2325,12 @@ impl App {
         let frame = Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0, border))
-            .corner_radius(8)
-            .inner_margin(Margin { left: 14, right: 6, top: 0, bottom: 0 })
+            .corner_radius(19)
+            .inner_margin(Margin { left: 14, right: 3, top: 0, bottom: 0 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().interact_size.y = 40.0;
+                ui.spacing_mut().interact_size.y = 38.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                     glyph(ui.painter(), r.center(), ic::LINK, 16.0, pal().text2.lerp_to_gamma(link(), focus_t));
@@ -2342,7 +2339,7 @@ impl App {
                     let mut edit = TextEdit::singleline(&mut self.paste)
                         .id(id)
                         .frame(Frame::NONE)
-                        .font(font(14.0))
+                        .font(font(13.5))
                         .margin(Margin::symmetric(0, 4))
                         .desired_width((ui.available_width() - btn_w).max(60.0));
                     if !focused {
@@ -2365,7 +2362,7 @@ impl App {
         if focus_t > 0.01 {
             ui.painter().rect_stroke(
                 frame.response.rect.expand(1.5),
-                9.5,
+                20.5,
                 Stroke::new(2.5, accent().gamma_multiply(0.10 * focus_t)),
                 StrokeKind::Outside,
             );
