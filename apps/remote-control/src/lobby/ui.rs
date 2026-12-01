@@ -45,6 +45,67 @@ const fn veil(a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(a, a, a, a)
 }
 
+// ---- Glass: the window shows the system's acrylic backdrop ----
+
+fn glass() -> bool {
+    theme::glass()
+}
+
+/// `c` at opacity `a`, premultiplied.
+fn tinted(c: u32, a: f32) -> Color32 {
+    let c = hex(c);
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// How much of the window's tint, rgba(10,12,20,a), lies over the backdrop.
+const TINT_ALPHA: f32 = 0.62;
+
+/// Selection, hover, focus: neutral white on the glass, the blue accent otherwise.
+fn accent() -> Color32 {
+    if glass() { Color32::WHITE } else { ACCENT_BLUE }
+}
+
+/// Link-like text and icons: plain text colour on the glass (no blue).
+fn link() -> Color32 {
+    if glass() { TEXT } else { LINK_BLUE }
+}
+
+/// A fill that says how something is (red, amber, green): neutral on the
+/// glass, where status colours go only on dots and short text.
+fn status_fill(c: Color32, a: f32) -> Color32 {
+    if glass() { veil(13) } else { c.gamma_multiply(a) }
+}
+
+/// Cards on the glass: white at 5%.
+const GLASS_CARD: Color32 = veil(13);
+
+/// Menus, dialogs and toasts: nearly opaque on the glass (no blur inside the window).
+fn raised() -> Color32 {
+    if glass() { tinted(0x262832, 0.97) } else { RAISED }
+}
+
+/// The glass card's 1px rim: about 20% white at the top left, fading to
+/// about 7% (the demo's `linear-gradient(165deg, …)`, toned down).
+fn rim(p: &egui::Painter, rect: Rect, radius: f32) {
+    use egui::epaint::{CornerRadiusF32, PathShape, PathStroke, tessellator::path::rounded_rectangle};
+    let mut points = Vec::new();
+    rounded_rectangle(&mut points, rect.shrink(0.5), CornerRadiusF32::same((radius - 0.5).max(0.0)));
+    let a = 165f32.to_radians();
+    let dir = vec2(a.sin(), -a.cos());
+    let len = (rect.width() * dir.x.abs() + rect.height() * dir.y.abs()).max(1.0);
+    let center = rect.center();
+    const STOPS: [(f32, f32); 3] = [(0.0, 0.20), (0.35, 0.07), (1.0, 0.07)];
+    let stroke = PathStroke::new_uv(1.0, move |_, pos| {
+        let t = ((pos - center).dot(dir) / len + 0.5).clamp(0.0, 1.0);
+        let i = STOPS.iter().position(|s| s.0 >= t).unwrap_or(STOPS.len() - 1).max(1);
+        let (t0, a0) = STOPS[i - 1];
+        let (t1, a1) = STOPS[i];
+        let k = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+        veil(((a0 + (a1 - a0) * k) * 255.0).round() as u8)
+    });
+    p.add(egui::Shape::Path(PathShape { points, closed: true, fill: Color32::TRANSPARENT, stroke }));
+}
+
 /// The content area on the right.
 const BG: Color32 = hex(theme::LAYER);
 /// The side pane on the left; the title bar has the same colour.
@@ -63,9 +124,9 @@ const AMBER_TEXT: Color32 = hex(0xe3b34a);
 const RED: Color32 = hex(0xe5534b);
 /// Text of buttons that end or delete something.
 const DANGER: Color32 = hex(0xff8a83);
-const ACCENT: Color32 = hex(theme::ACCENT);
+const ACCENT_BLUE: Color32 = hex(theme::ACCENT);
 /// Text in the accent's colour, readable on the dark surfaces.
-const LINK: Color32 = hex(0x8db6f0);
+const LINK_BLUE: Color32 = hex(0x8db6f0);
 /// The dot of a device or relay that is not there.
 const GONE: Color32 = hex(0x5a5e66);
 /// Corners of buttons and text fields.
@@ -510,23 +571,24 @@ fn setup(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
     let mut v = egui::Visuals::dark();
-    v.panel_fill = PANE;
-    v.window_fill = RAISED;
-    v.window_stroke = Stroke::new(1.0, BORDER);
+    let g = glass();
+    v.panel_fill = if g { Color32::TRANSPARENT } else { PANE };
+    v.window_fill = raised();
+    v.window_stroke = Stroke::new(1.0, if g { veil(24) } else { BORDER });
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(8);
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(115) };
     v.popup_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(115) };
-    v.extreme_bg_color = hex(theme::CHROME);
-    v.text_edit_bg_color = Some(veil(10));
+    v.extreme_bg_color = if g { Color32::from_black_alpha(56) } else { hex(theme::CHROME) };
+    v.text_edit_bg_color = Some(if g { Color32::from_black_alpha(56) } else { veil(10) });
     v.faint_bg_color = veil(6);
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.5);
+    v.selection.bg_fill = if g { veil(60) } else { accent().gamma_multiply(0.5) };
     // Also the outline of the text field that has the focus.
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.selection.stroke = Stroke::new(1.0, if g { veil(150) } else { accent() });
     v.override_text_color = Some(TEXT);
     let w = &mut v.widgets;
-    w.noninteractive.bg_fill = PANE;
-    w.noninteractive.weak_bg_fill = PANE;
+    w.noninteractive.bg_fill = v.panel_fill;
+    w.noninteractive.weak_bg_fill = v.panel_fill;
     w.noninteractive.bg_stroke = Stroke::new(1.0, veil(18));
     w.noninteractive.corner_radius = CornerRadius::same(CONTROL_RADIUS);
     for (state, fill, stroke) in
@@ -693,31 +755,46 @@ impl<'a> Btn<'a> {
         let down = on && r.is_pointer_button_down_on();
         let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), hot, 0.12);
         let none = Color32::TRANSPARENT;
+        let gl = glass();
         let (fill, edge, text) = match self.look {
+            Look::Normal if self.color == Some(GREEN) && gl => (veil(22), veil(18), GREEN),
             Look::Normal if self.color == Some(GREEN) => (GREEN.gamma_multiply(0.11), GREEN.gamma_multiply(0.28), GREEN),
+            Look::Normal if gl => (
+                if down { veil(16) } else { veil(22).lerp_to_gamma(veil(36), ht) },
+                veil(18).lerp_to_gamma(veil(30), ht),
+                TEXT,
+            ),
             Look::Normal => (
                 if down { veil(10) } else { veil(16).lerp_to_gamma(veil(26), ht) },
                 veil(13).lerp_to_gamma(veil(24), ht),
                 TEXT,
             ),
+            // Flat light button with dark text: no gradient, no glow.
+            Look::Primary if gl => (
+                if down { hex(0xe2e2e6) } else { hex(0xf2f2f4).lerp_to_gamma(Color32::WHITE, ht) },
+                none,
+                hex(0x16171b),
+            ),
             Look::Primary => (
                 if down {
                     hex(theme::ACCENT_PRESSED)
                 } else {
-                    ACCENT.lerp_to_gamma(hex(theme::ACCENT_HOVER), ht)
+                    accent().lerp_to_gamma(hex(theme::ACCENT_HOVER), ht)
                 },
                 none,
                 Color32::WHITE,
             ),
             Look::Soft if !on => (veil(10), none, DIM),
+            Look::Soft if gl => (if down { veil(20) } else { veil(26).lerp_to_gamma(veil(41), ht) }, veil(18), TEXT),
             Look::Soft => (
-                ACCENT.gamma_multiply(if down { 0.14 } else { 0.16 + 0.10 * ht }),
+                accent().gamma_multiply(if down { 0.14 } else { 0.16 + 0.10 * ht }),
                 none,
-                LINK.lerp_to_gamma(hex(0xb5d0f7), ht),
+                link().lerp_to_gamma(hex(0xb5d0f7), ht),
             ),
             Look::Ghost => (veil(if down { 10 } else { 16 }).gamma_multiply(ht), none, DIM.lerp_to_gamma(TEXT, ht)),
+            Look::Danger if gl => (if down { veil(14) } else { veil(18).lerp_to_gamma(veil(30), ht) }, veil(16), DANGER),
             Look::Danger => (RED.gamma_multiply(if down { 0.14 } else { 0.16 + 0.10 * ht }), none, DANGER),
-            Look::Link => (ACCENT.gamma_multiply(0.14 * ht), none, LINK),
+            Look::Link => (accent().gamma_multiply(if gl { 0.10 } else { 0.14 } * ht), none, link()),
         };
         let text = self.color.unwrap_or(text);
         let fade = if on || self.look == Look::Soft { 1.0 } else { 0.4 };
@@ -741,7 +818,7 @@ fn icon_button(ui: &mut egui::Ui, c: char, size: f32, icon: f32, name: &str, red
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
     let hot = r.hovered() || r.has_focus();
     if hot {
-        let fill = if red { RED.gamma_multiply(0.16) } else { veil(16) };
+        let fill = if red { status_fill(RED, 0.16) } else { veil(16) };
         ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
     }
     let color = match (hot, red) {
@@ -767,13 +844,25 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, name: &str) -> egui::
     let hot = enabled && r.hovered();
     let down = enabled && r.is_pointer_button_down_on();
     let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), hot, 0.12);
-    let ring = veil(115).lerp_to_gamma(veil(179), ht).lerp_to_gamma(ACCENT, t);
-    let fill = Color32::TRANSPARENT.lerp_to_gamma(ACCENT, t);
+    let (ring, fill, knob) = if glass() {
+        // 演示：打开 = 透亮的玻璃轨道，关闭 = 压暗的轨道，滑块一直是白色。
+        (
+            veil(26).lerp_to_gamma(veil(40), ht).lerp_to_gamma(veil(56), t),
+            Color32::from_black_alpha(66).lerp_to_gamma(veil(92), t),
+            hex(0xe6e7ea).lerp_to_gamma(Color32::WHITE, t),
+        )
+    } else {
+        (
+            veil(115).lerp_to_gamma(veil(179), ht).lerp_to_gamma(accent(), t),
+            Color32::TRANSPARENT.lerp_to_gamma(accent(), t),
+            hex(0xc9cbd0).lerp_to_gamma(Color32::WHITE, t),
+        )
+    };
     ui.painter().rect(rect, 10.0, fill.gamma_multiply(fade), Stroke::new(1.0, ring.gamma_multiply(fade)), StrokeKind::Inside);
     let radius = 6.0 + 0.8 * ht;
     let stretch = if down { 3.0 } else { 0.0 };
     let x = egui::lerp(rect.left() + 10.0 + stretch * 0.5..=rect.right() - 11.0 - stretch * 0.5, t);
-    let knob = hex(0xc9cbd0).lerp_to_gamma(Color32::WHITE, t).gamma_multiply(fade);
+    let knob = knob.gamma_multiply(fade);
     let knob_rect = Rect::from_center_size(pos2(x, rect.center().y), vec2(radius * 2.0 + stretch, radius * 2.0));
     ui.painter().rect_filled(knob_rect, radius, knob);
     if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
@@ -822,12 +911,18 @@ enum Lead {
 fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl FnOnce(&mut egui::Ui)) {
     let (base, fg) = match tint {
         Tint::Red => (RED, DANGER),
-        Tint::Blue => (ACCENT, LINK),
+        Tint::Blue => (accent(), link()),
         Tint::Amber => (AMBER, AMBER_TEXT),
     };
+    // On the glass the banner is a neutral card: the colour stays on the icon.
+    let (fill, edge) = if glass() {
+        (veil(13), veil(20))
+    } else {
+        (base.gamma_multiply(if matches!(tint, Tint::Red) { 0.12 } else { 0.10 }), base.gamma_multiply(0.24))
+    };
     Frame::new()
-        .fill(base.gamma_multiply(if matches!(tint, Tint::Red) { 0.12 } else { 0.10 }))
-        .stroke(Stroke::new(1.0, base.gamma_multiply(0.24)))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, edge))
         .corner_radius(8)
         .inner_margin(Margin { left: 14, right: 9, top: 8, bottom: 8 })
         .show(ui, |ui| {
@@ -845,7 +940,7 @@ fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl F
             let icon_r = Rect::from_min_size(full.min, vec2(18.0, 32.0));
             match lead {
                 Lead::Icon(c) => glyph(ui.painter(), icon_r.center(), c, 18.0, fg),
-                Lead::Spin => spin(ui, icon_r.center(), 7.0, 2.0, LINK),
+                Lead::Spin => spin(ui, icon_r.center(), 7.0, 2.0, link()),
                 Lead::Dot(c) => {
                     ui.painter().circle_filled(icon_r.center(), 4.0, c);
                 }
@@ -887,8 +982,25 @@ fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
 }
 
 fn group_highlighted(ui: &mut egui::Ui, hi: f32, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    let fill = if hi > 0.0 { CARD.lerp_to_gamma(ACCENT, 0.10 * hi) } else { CARD };
-    let stroke = if hi > 0.0 { Stroke::new(1.0 + 0.5 * hi, veil(8).lerp_to_gamma(ACCENT, hi)) } else { Stroke::new(1.0, veil(8)) };
+    if glass() {
+        // Glass card: white 6% (brighter while highlighted) and the rim on top of the rows.
+        let r = Frame::new()
+            .fill(GLASS_CARD.lerp_to_gamma(veil(30), hi))
+            .corner_radius(GROUP_RADIUS)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                add(ui);
+            })
+            .response;
+        rim(ui.painter(), r.rect, GROUP_RADIUS as f32);
+        if hi > 0.0 {
+            ui.painter().rect_stroke(r.rect, GROUP_RADIUS, Stroke::new(1.0 + 0.5 * hi, veil((150.0 * hi) as u8)), StrokeKind::Inside);
+        }
+        return r;
+    }
+    let fill = if hi > 0.0 { CARD.lerp_to_gamma(accent(), 0.10 * hi) } else { CARD };
+    let stroke = if hi > 0.0 { Stroke::new(1.0 + 0.5 * hi, veil(8).lerp_to_gamma(accent(), hi)) } else { Stroke::new(1.0, veil(8)) };
     Frame::new()
         .fill(fill)
         .corner_radius(GROUP_RADIUS)
@@ -1017,15 +1129,16 @@ fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -
     let on_t = ui.ctx().animate_bool_with_time_and_easing(r.id.with("on"), on, 0.20, easing::cubic_out);
     let hot_t = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.12);
     let p = ui.painter();
-    let alpha = (16.0 * on_t).max(10.0 * hot_t).round() as u8;
+    // On the glass: a neutral slider (white 10%, hover 4%), no blue bar.
+    let alpha = if glass() { (26.0 * on_t).max(10.0 * hot_t) } else { (16.0 * on_t).max(10.0 * hot_t) }.round() as u8;
     if alpha > 0 {
         p.rect_filled(rect, CONTROL_RADIUS, veil(alpha));
     }
-    if on_t > 0.02 {
+    if on_t > 0.02 && !glass() {
         let half = 8.0 * on_t;
         let cy = rect.center().y;
         let bar = Rect::from_min_max(pos2(rect.left(), cy - half), pos2(rect.left() + 3.0, cy + half));
-        p.rect_filled(bar, 2.0, ACCENT.gamma_multiply(on_t));
+        p.rect_filled(bar, 2.0, accent().gamma_multiply(on_t));
     }
     let ic_color = DIM.lerp_to_gamma(TEXT, on_t.max(hot_t * 0.7));
     glyph(p, pos2(rect.left() + 20.0, rect.center().y), c, 16.0, ic_color);
@@ -1053,7 +1166,7 @@ fn menu_item_enabled(
     let t = if enabled { ui.ctx().animate_bool_with_time(r.id, ui.rect_contains_pointer(rect), 0.1) } else { 0.0 };
     let p = ui.painter();
     if t > 0.0 {
-        let fill = if danger { RED.gamma_multiply(0.16 * t) } else { veil(16).gamma_multiply(t) };
+        let fill = if danger && !glass() { RED.gamma_multiply(0.16 * t) } else { veil(16).gamma_multiply(t) };
         p.rect_filled(rect, CONTROL_RADIUS, fill);
     }
     let color = if !enabled { FAINT } else if danger { DANGER } else { TEXT };
@@ -1069,7 +1182,7 @@ fn menu_item_enabled(
         p.text(pos2(x + w + 8.0, rect.center().y), Align2::LEFT_CENTER, s, font(12.0), if enabled { DIM } else { FAINT });
     }
     if tick {
-        glyph(p, pos2(rect.right() - 16.0, rect.center().y), ic::CHECK, 12.0, if enabled { LINK } else { FAINT });
+        glyph(p, pos2(rect.right() - 16.0, rect.center().y), ic::CHECK, 12.0, if enabled { link() } else { FAINT });
     }
     if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
 }
@@ -1135,7 +1248,7 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
             };
             return (s, DIM, true);
         }
-        Some(SessionInfo { state: SessionState::Connected, .. }) => return (tr("控制中", "Controlling").into(), LINK, false),
+        Some(SessionInfo { state: SessionState::Connected, .. }) => return (tr("控制中", "Controlling").into(), link(), false),
         Some(SessionInfo { state: SessionState::Paused, .. }) => {
             return (tr("控制中 · 画面暂停", "Controlling · Video paused").into(), AMBER_TEXT, false);
         }
@@ -1176,7 +1289,7 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
 fn tone_look(t: Tone) -> (char, Color32) {
     match t {
         Tone::Ok => (ic::OK, GREEN),
-        Tone::Info => (ic::INFO, LINK),
+        Tone::Info => (ic::INFO, link()),
         Tone::Warn => (ic::WARN, AMBER),
         Tone::Err => (ic::ERR, DANGER),
     }
@@ -1195,8 +1308,13 @@ fn short_host(urls: &str) -> String {
 }
 
 impl host::LobbyApp for App {
-    /// What shows around the content area's round corner.
+    /// What shows around the content area's round corner; on the glass, the
+    /// window's tint over the backdrop, premultiplied.
     fn clear_color(&self) -> [f32; 4] {
+        if glass() {
+            let a = TINT_ALPHA;
+            return [10.0 / 255.0 * a, 12.0 / 255.0 * a, 20.0 / 255.0 * a, a];
+        }
         PANE.to_normalized_gamma_f32()
     }
 
@@ -1252,20 +1370,22 @@ impl host::LobbyApp for App {
         if self.page != Page::Devices {
             self.renaming = None;
         }
+        let gl = glass();
         egui::Panel::left("me")
             .resizable(false)
             .show_separator_line(false)
             .exact_size(236.0)
-            .frame(Frame::new().fill(PANE).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 14 }))
+            .frame(Frame::new().fill(if gl { Color32::TRANSPARENT } else { PANE }).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 14 }))
             .show(ui, |ui| self.left(ui, &snap));
         // The content area lies on the pane like a sheet: round where it
         // meets the pane and the title bar, with a faint edge there. It runs
         // past the window's right and bottom edges, so the edge shows only
-        // on the left and at the top.
+        // on the left and at the top. On the glass there is no sheet: the
+        // cards lie on the window's tint (the demo, `lobby7.css`).
         let layer = Frame::new()
-            .fill(BG)
+            .fill(if gl { Color32::TRANSPARENT } else { BG })
             .corner_radius(CornerRadius { nw: 8, ne: 0, sw: 0, se: 0 })
-            .stroke(Stroke::new(1.0, veil(12)))
+            .stroke(if gl { Stroke::NONE } else { Stroke::new(1.0, veil(12)) })
             .outer_margin(Margin { left: 0, right: -2, top: 0, bottom: -2 })
             .inner_margin(Margin { left: 27, right: 9, top: 1, bottom: 0 });
         let page_t = match self.page_anim {
@@ -1530,8 +1650,8 @@ impl App {
             p.rect_filled(rect, 8.0, veil((12.0 * me_ht).round() as u8));
         }
         let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
-        p.rect_filled(av, 10.0, ACCENT.gamma_multiply(0.16));
-        glyph(p, av.center(), ic::DESKTOP, 20.0, LINK);
+        p.rect_filled(av, 10.0, accent().gamma_multiply(if glass() { 0.10 } else { 0.16 }));
+        glyph(p, av.center(), ic::DESKTOP, 20.0, link());
         let x = av.right() + 12.0;
         let name = if snap.name.is_empty() { "…" } else { &snap.name };
         let g = one_line(ui, name, bold(16.0), TEXT, rect.right() - x - 8.0);
@@ -1575,7 +1695,10 @@ impl App {
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理自建中转", "Manage private relays")));
                 let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.14);
                 let p = ui.painter();
-                if ht > 0.0 {
+                if glass() {
+                    p.rect_filled(card, 10.0, GLASS_CARD.lerp_to_gamma(veil(36), ht));
+                    rim(p, card, 10.0);
+                } else if ht > 0.0 {
                     p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
                 }
                 let head_y = card.top() + 8.0 + 9.0;
@@ -1586,7 +1709,7 @@ impl App {
                         Align2::RIGHT_CENTER,
                         tr("管理", "Manage"),
                         font(11.0),
-                        LINK.gamma_multiply(ht),
+                        link().gamma_multiply(ht),
                     );
                 }
                 let mut ry = card.top() + 8.0 + 18.0 + 4.0;
@@ -1626,7 +1749,10 @@ impl App {
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理虚拟屏", "Manage virtual displays")));
                 let ht = ui.ctx().animate_bool_with_time(r.id.with("vdhot"), r.hovered(), 0.14);
                 let p = ui.painter();
-                if ht > 0.0 {
+                if glass() {
+                    p.rect_filled(card, 10.0, GLASS_CARD.lerp_to_gamma(veil(36), ht));
+                    rim(p, card, 10.0);
+                } else if ht > 0.0 {
                     p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
                 }
                 let head_y = card.top() + 8.0 + 9.0;
@@ -1637,7 +1763,7 @@ impl App {
                         Align2::RIGHT_CENTER,
                         tr("管理", "Manage"),
                         font(11.0),
-                        LINK.gamma_multiply(ht),
+                        link().gamma_multiply(ht),
                     );
                 }
                 let mut ry = card.top() + 8.0 + 18.0 + 4.0;
@@ -1646,7 +1772,7 @@ impl App {
                     let name = if is_en() { format!("Virtual {}", vd.slot) } else { format!("虚拟屏 {}", vd.slot) };
                     let res = format!("{}×{}", vd.width, vd.height);
                     let p = ui.painter();
-                    p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, ACCENT);
+                    p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, accent());
                     let right = p.layout_no_wrap(res, font(12.0), DIM);
                     let rw = right.size().x;
                     p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, DIM);
@@ -1899,8 +2025,12 @@ impl App {
         let focused = ui.memory(|m| m.has_focus(id));
         let focus_t = ui.ctx().animate_bool_with_time(id.with("focus"), focused, 0.14);
         let mut submit = None;
-        let border = veil(16).lerp_to_gamma(ACCENT, focus_t);
-        let bg = veil(10).lerp_to_gamma(veil(14), focus_t);
+        let (border, bg) = if glass() {
+            // The demo's field: darkened glass, a white edge with the focus.
+            (veil(23).lerp_to_gamma(veil(200), focus_t), Color32::from_black_alpha(56).lerp_to_gamma(Color32::from_black_alpha(77), focus_t))
+        } else {
+            (veil(16).lerp_to_gamma(accent(), focus_t), veil(10).lerp_to_gamma(veil(14), focus_t))
+        };
         let frame = Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0, border))
@@ -1911,7 +2041,7 @@ impl App {
                 ui.spacing_mut().interact_size.y = 40.0;
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    glyph(ui.painter(), r.center(), ic::LINK, 16.0, DIM.lerp_to_gamma(LINK, focus_t));
+                    glyph(ui.painter(), r.center(), ic::LINK, 16.0, DIM.lerp_to_gamma(link(), focus_t));
                     let empty = self.paste.trim().is_empty();
                     let btn_w = if empty { 0.0 } else { 58.0 };
                     let mut edit = TextEdit::singleline(&mut self.paste)
@@ -1941,7 +2071,7 @@ impl App {
             ui.painter().rect_stroke(
                 frame.response.rect.expand(1.5),
                 9.5,
-                Stroke::new(2.5, ACCENT.gamma_multiply(0.18 * focus_t)),
+                Stroke::new(2.5, accent().gamma_multiply(if glass() { 0.10 } else { 0.18 } * focus_t)),
                 StrokeKind::Outside,
             );
         }
@@ -1978,11 +2108,11 @@ impl App {
         let bottom = if last && !why_open { GROUP_RADIUS } else { 0 };
         let corners = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
         if asked {
-            p.rect_filled(rect, corners, AMBER.gamma_multiply(0.07));
+            p.rect_filled(rect, corners, if glass() { veil(8) } else { AMBER.gamma_multiply(0.07) });
             let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 10.0), pos2(rect.left() + 3.0, rect.bottom() - 10.0));
             p.rect_filled(bar, 2.0, AMBER);
         } else if hi > 0.0 {
-            p.rect_filled(rect, corners, ACCENT.gamma_multiply(0.22 * hi));
+            p.rect_filled(rect, corners, accent().gamma_multiply(if glass() { 0.14 } else { 0.22 } * hi));
         } else if row_ht > 0.0 {
             p.rect_filled(rect, corners, veil((8.0 * row_ht).round() as u8));
         }
@@ -1993,16 +2123,16 @@ impl App {
         let av = Rect::from_min_size(pos2(rect.left() + 14.0, rect.center().y - 18.0), Vec2::splat(36.0));
         let (fill, fg) = if !d.listed {
             (veil(16), DIM)
-        } else if d.auto {
-            (ACCENT.gamma_multiply(0.16), LINK)
+        } else if d.auto || glass() {
+            (accent().gamma_multiply(if glass() { 0.10 } else { 0.16 }), link())
         } else {
             (hex(0x8b7cf6).gamma_multiply(0.16), hex(0xb6a8ff))
         };
         p.rect_filled(av, 9.0, fill);
         glyph(&p, av.center(), if d.phone { ic::PHONE } else { ic::DESKTOP }, 18.0, fg);
         let dot = av.right_bottom() - vec2(3.0, 3.0);
-        p.circle_filled(dot, 6.0, CARD);
-        let dot_color = if session.is_some() { ACCENT } else if online { GREEN } else if unreachable { AMBER } else { GONE };
+        p.circle_filled(dot, 6.0, if glass() { tinted(0x1e202a, 0.95) } else { CARD });
+        let dot_color = if session.is_some() { accent() } else if online { GREEN } else if unreachable { AMBER } else { GONE };
         p.circle_filled(dot, 4.0, dot_color);
 
         // The buttons, from the right.
@@ -2238,7 +2368,7 @@ impl App {
         let (mut cancel, mut delete) = (false, false);
         egui::Area::new(Id::new("confirm")).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             Frame::new()
-                .fill(RAISED)
+                .fill(raised())
                 .stroke(Stroke::new(1.0, BORDER))
                 .corner_radius(12)
                 .inner_margin(20)
@@ -2832,7 +2962,7 @@ impl App {
                 Level::Ok => (GREEN, GREEN, ic::OK),
                 Level::Warn => (AMBER, AMBER_TEXT, ic::WARN),
                 Level::Err => (RED, DANGER, ic::ERR),
-                Level::Info => (ACCENT, LINK, ic::INFO),
+                Level::Info => (accent(), link(), ic::INFO),
             };
             Frame::new()
                 .fill(v_base.gamma_multiply(0.10))
@@ -2877,7 +3007,7 @@ impl App {
                 let (base, fg, icon) = match item.level {
                     Level::Err => (RED, DANGER, ic::ERR),
                     Level::Warn => (AMBER, AMBER_TEXT, ic::WARN),
-                    Level::Info => (ACCENT, LINK, ic::INFO),
+                    Level::Info => (accent(), link(), ic::INFO),
                     Level::Ok => (GREEN, GREEN, ic::OK),
                 };
                 Frame::new()
@@ -2953,7 +3083,7 @@ impl App {
                         ui.spacing_mut().item_spacing.y = 5.0;
                         for item in compact {
                             ui.horizontal(|ui| {
-                                let (icon, col) = if item.level == Level::Ok { (ic::CHECK, GREEN) } else { (ic::INFO, LINK) };
+                                let (icon, col) = if item.level == Level::Ok { (ic::CHECK, GREEN) } else { (ic::INFO, link()) };
                                 let ir = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover()).0;
                                 glyph(ui.painter(), ir.center(), icon, 11.5, col);
                                 ui.add_space(3.0);
@@ -3189,8 +3319,8 @@ impl App {
                     let corners = CornerRadius { nw: top, ne: top, sw: GROUP_RADIUS, se: GROUP_RADIUS };
                     ui.painter().rect_filled(rect, corners, veil(6));
                 }
-                glyph(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), ic::PLUS, 16.0, LINK);
-                ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, add_label, font(14.0), LINK);
+                glyph(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), ic::PLUS, 16.0, link());
+                ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, add_label, font(14.0), link());
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.adding_relay = true;
                 }
@@ -3391,7 +3521,7 @@ impl App {
                     }
                 };
                 let desc = format!("{}×{} · {}Hz · {src_desc}", d.width, d.height, d.hz);
-                Item::new(Lead::Dot(ACCENT), &title)
+                Item::new(Lead::Dot(accent()), &title)
                     .title_badge(kind_tag, tag_bg, tag_fg)
                     .desc(&desc)
                     .right_width(120.0)
@@ -3516,7 +3646,7 @@ impl App {
                     let corners = CornerRadius { nw: 0, ne: 0, sw: GROUP_RADIUS, se: GROUP_RADIUS };
                     ui.painter().rect_filled(rect, corners, veil(6));
                 }
-                let color = if at_limit { GONE } else { LINK };
+                let color = if at_limit { GONE } else { link() };
                 glyph(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), ic::PLUS, 16.0, color);
                 ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, label, font(14.0), color);
                 if at_limit {
@@ -3574,7 +3704,7 @@ impl App {
                 .show(ctx, |ui| {
                     ui.set_opacity(alpha);
                     Frame::new()
-                        .fill(RAISED)
+                        .fill(raised())
                         .stroke(Stroke::new(1.0, veil(18)))
                         .corner_radius(10)
                         .shadow(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(115) })

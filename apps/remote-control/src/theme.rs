@@ -5,15 +5,20 @@
 //! border colours need Windows 11; on Windows 10 those calls fail and the
 //! frame stays the system's.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         Graphics::Dwm::{
-            DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+            DWMWA_COLOR_DEFAULT, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Controls::MARGINS,
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             WindowsAndMessaging::{
                 HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, SM_CXICON,
@@ -91,6 +96,50 @@ pub fn set_icon(hwnd: HWND) {
             }
         }
     }
+}
+
+/// Whether the lobby's window shows the system's acrylic backdrop; the lobby
+/// then paints its layers translucent over it.
+static GLASS: AtomicBool = AtomicBool::new(false);
+
+pub fn glass() -> bool {
+    GLASS.load(Ordering::Relaxed)
+}
+
+/// Puts the system's acrylic backdrop behind the whole window (the frame
+/// extended into the client area) and says whether it took. Needs Windows 11
+/// 22H2 (build 22621); older systems and failed calls keep the window opaque.
+/// Windows itself draws a plain colour instead while transparency effects are
+/// off, on battery saver and over Remote Desktop.
+pub fn backdrop(hwnd: HWND) -> bool {
+    let build: u32 = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if build < 22621 {
+        crate::log!("lobby: backdrop: build {build} < 22621, staying opaque");
+        return false;
+    }
+    let all = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    let ok = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &DWMSBT_TRANSIENTWINDOW as *const _ as *const _,
+            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .is_ok()
+            && DwmExtendFrameIntoClientArea(hwnd, &all).is_ok()
+    };
+    crate::log!("lobby: backdrop: {}", if ok { "acrylic" } else { "failed, staying opaque" });
+    if ok {
+        // A caption colour would paint over the backdrop in the title bar.
+        set(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_DEFAULT);
+        GLASS.store(true, Ordering::Relaxed);
+    }
+    ok
 }
 
 fn set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) {

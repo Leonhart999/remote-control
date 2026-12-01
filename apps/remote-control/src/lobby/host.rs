@@ -67,7 +67,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             CallWindowProcW, GCLP_HBRBACKGROUND, GWLP_WNDPROC, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-            SetClassLongPtrW, SetWindowLongPtrW, WM_ERASEBKGND, WNDPROC,
+            SetClassLongPtrW, SetWindowLongPtrW, WM_ERASEBKGND, WM_NCACTIVATE, WNDPROC,
         },
     },
     core::{Interface, s},
@@ -123,6 +123,12 @@ unsafe extern "system" fn no_erase_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
     }
     let orig = ORIG_WNDPROC.load(Ordering::Acquire);
     let proc_fn: WNDPROC = unsafe { std::mem::transmute(orig) };
+    // Windows swaps the backdrop for a plain colour while the window is
+    // inactive. Telling the frame it is always active keeps the backdrop; the
+    // title bar then always looks active too.
+    if msg == WM_NCACTIVATE && theme::glass() {
+        return unsafe { CallWindowProcW(proc_fn, hwnd, msg, WPARAM(1), lparam) };
+    }
     unsafe { CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam) }
 }
 
@@ -943,6 +949,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
 
         install_no_erase(hwnd);
         theme::frame(hwnd, theme::CHROME);
+        // Acrylic behind the window where the system has it; opaque otherwise.
+        theme::backdrop(hwnd);
         theme::set_icon(hwnd);
         super::tray::set_window(hwnd);
 
