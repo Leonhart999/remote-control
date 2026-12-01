@@ -944,12 +944,13 @@ impl VirtualDisplayManager {
         res
     }
 
-    /// Stops the watchdog thread.
+    /// Stops the watchdog thread and removes displays.
     ///
-    /// When `keep_persistent` is true (service helper restart / handoff), active
-    /// displays are NOT explicitly removed: a replacement helper restores pings
-    /// within the 3-second SudoVDA watchdog window for zero-flicker continuity,
-    /// while a real service stop lets the watchdog auto-clean after ~3 seconds.
+    /// When `keep_persistent` is true (service helper restart / handoff), only
+    /// temporary and auto displays go: the next process would not know them,
+    /// so they would never expire. Persistent ones stay for the next process
+    /// to claim within SudoVDA's 3 s watchdog without a flicker; on a real
+    /// service stop the watchdog removes them after ~3 s. Otherwise all go.
     pub fn shutdown(&self, keep_persistent: bool) {
         self.inner.stop.store(true, Ordering::SeqCst);
         // Taking the lock first means the watchdog is either before its stop
@@ -961,6 +962,24 @@ impl VirtualDisplayManager {
         }
         if !keep_persistent {
             self.close_all(false);
+            return;
+        }
+        let _op = self.inner.op_lock.lock().unwrap();
+        let gone: Vec<VirtualDisplayInfo> = {
+            let mut st = self.inner.state.lock().unwrap();
+            let (gone, kept) = std::mem::take(&mut st.displays)
+                .into_iter()
+                .partition(|d| d.kind != DisplayKind::Persistent);
+            st.displays = kept;
+            gone
+        };
+        // No waiting for the path to go (`close_by_id`): the next process may
+        // not start until this one is done.
+        for d in &gone {
+            match sudo_remove_display(d.guid) {
+                Ok(()) => log!("vdisplay: removed {} slot {} ({}) before handing over", d.kind.as_str(), d.slot, d.id),
+                Err(e) => log!("vdisplay: remove {} before handing over failed: {e:#}", d.id),
+            }
         }
     }
 }
@@ -1025,6 +1044,9 @@ fn attach_sudo_display(
         let _ = sudo_remove_display(guid);
         bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
     };
+    // SudoVDA drops every display when no IOCTL comes for ~3 s, and the
+    // watchdog only pings once this display is listed: ping along the way.
+    let _ = sudo_ping();
 
     // Laptops often default a newly attached display to Clone mode: either same-adapter
     // (sharing DISPLAY1's GdiDeviceName) or cross-adapter (separate DISPLAYx with
@@ -1051,6 +1073,7 @@ fn attach_sudo_display(
         ) {
             path = extended;
         }
+        let _ = sudo_ping();
     }
 
     // Apply requested resolution/refresh rate if Windows picked a different mode,
@@ -1071,6 +1094,7 @@ fn attach_sudo_display(
             log!("vdisplay: apply_display_mode on {} failed: {e:#}", path.device_name);
         }
         thread::sleep(Duration::from_millis(120));
+        let _ = sudo_ping();
     }
 
     let settled = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);

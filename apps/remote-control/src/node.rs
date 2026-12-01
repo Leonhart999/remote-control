@@ -1665,9 +1665,6 @@ impl Node {
     /// transient state to `handoff.txt`, closes peers/sessions with
     /// `CLOSE_HANDOFF`, keeps own-relay guests/invites, and frees `IdLock`.
     pub async fn stop_for_handoff(&self) {
-        if let Some(vd) = &self.sh.vdisplay {
-            vd.shutdown(true);
-        }
         {
             let st = self.sh.st.lock().unwrap();
             if let Err(e) = save_handoff(&handoff_path(&self.sh.opts.key), &st) {
@@ -1687,6 +1684,12 @@ impl Node {
         // The device key stays taken until the endpoint and its relay
         // connections are gone: the helper waits for it before it goes online.
         self.sh.close_endpoint(HANDOFF_CLOSE_WAIT).await;
+        // After the sessions on them are gone, and before the service may
+        // start: it would not know the controllers' displays (they would
+        // never expire), and the persistent ones need pings until it does.
+        if let Some(vd) = &self.sh.vdisplay {
+            vd.shutdown(true);
+        }
         self.sh.st.lock().unwrap().hosting = None;
         self.sh.lock.lock().unwrap().take();
         log!("node stopped for handoff");
@@ -1740,10 +1743,11 @@ impl Node {
         self.sh.close_endpoint(left).await;
         if let Some(vd) = &self.sh.vdisplay {
             // In service mode, helper stops on user switch / logoff are followed
-            // by a new helper within ~0.5s: keeping displays alive avoids flicker
-            // and lets the new helper renew the 3s watchdog; on real service stop
-            // SudoVDA's 3s watchdog auto-cleans them. On shutdown or non-service
-            // exit, remove immediately.
+            // by a new helper within ~0.5s: keeping the persistent displays
+            // avoids flicker and lets the new helper renew the 3s watchdog; on
+            // real service stop SudoVDA's 3s watchdog auto-cleans them. The
+            // controllers' displays go at once (the new helper would not know
+            // them). On shutdown or non-service exit, all go.
             let keep = self.sh.opts.service && code != net::CLOSE_SHUTDOWN;
             vd.shutdown(keep);
         }
