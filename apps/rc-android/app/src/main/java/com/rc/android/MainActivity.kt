@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,6 +70,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.model.AppLayer
 import com.rc.android.model.SessionPhase
+import com.rc.android.model.ThemeMode
 import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
 import com.rc.android.ui.CreateVirtualDisplayOverlay
@@ -76,10 +78,12 @@ import com.rc.android.ui.DevicesScreen
 import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
 import com.rc.android.ui.HubScreen
+import com.rc.android.ui.QrScannerScreen
 import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
 import com.rc.android.ui.SettingsScreen
 import com.rc.android.ui.liquidPress
+import com.rc.android.ui.resolveRcStrings
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
@@ -116,8 +120,16 @@ class MainActivity : ComponentActivity() {
             val updater = remember { vm.updater(this@MainActivity) }
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
+            var qrScannerOpen by remember { mutableStateOf(false) }
+            var openAddSheetTrigger by remember { mutableIntStateOf(0) }
             val config = LocalConfiguration.current
-            val isDark = true
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (state.themeMode) {
+                ThemeMode.Light -> false
+                ThemeMode.Dark -> true
+                ThemeMode.System -> systemDark
+            }
+            val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
 
@@ -127,8 +139,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(state.layer, state.sessionPhase, config.orientation, config.smallestScreenWidthDp, isDark) {
-                applySystemBars(state.layer, isDark)
+            LaunchedEffect(state.layer, state.sessionPhase, config.orientation, config.smallestScreenWidthDp, isDark, qrScannerOpen) {
+                applySystemBars(state.layer, isDark || qrScannerOpen)
                 if (state.layer != AppLayer.Fullscreen) {
                     fullscreenMenuOpen = false
                 }
@@ -162,7 +174,7 @@ class MainActivity : ComponentActivity() {
                             vm.disconnectAndReturnToDevices()
                         } else {
                             lastHubBackMs = now
-                            vm.showToast("再滑一次断开并返回电脑列表")
+                            vm.showToast(strings.toastBackAgain)
                         }
                     }
                     AppLayer.Devices -> {}
@@ -177,7 +189,7 @@ class MainActivity : ComponentActivity() {
                 vm.dismissCreateVirtualDisplay()
             }
 
-            RcTheme(darkTheme = isDark) {
+            RcTheme(darkTheme = isDark, strings = strings) {
                 val c = RcThemeColors.current
                 Box(
                     modifier = Modifier
@@ -212,6 +224,8 @@ class MainActivity : ComponentActivity() {
                                     onToggleOrientation = { toggleOrientation() },
                                     onPasteCode = { vm.pasteCode(it) },
                                     onClearPasteFeedback = { vm.clearPasteFeedback() },
+                                    onOpenScanner = { qrScannerOpen = true },
+                                    openAddSheetTrigger = openAddSheetTrigger,
                                     onSelectDevice = { dev ->
                                         val (w, h) = currentScreenPixels()
                                         vm.connectToDevice(dev, w, h, currentScreenHz())
@@ -221,9 +235,10 @@ class MainActivity : ComponentActivity() {
                                     onRefuseRemember = { vm.refuseRemember(it.id) },
                                     onCancelRemember = { vm.cancelRemember(it.id) },
                                     onForgetDevice = { vm.forgetDevice(it.id) },
+                                    onRenameDevice = { dev, alias -> vm.renameDevice(dev.id, alias) },
                                     onRetryDevice = {
                                         vm.retryDevice(it.id)
-                                        vm.showToast("正在重新检测连接…")
+                                        vm.showToast(strings.toastRechecking)
                                     },
                                 )
                                 AnimatedVisibility(
@@ -236,6 +251,10 @@ class MainActivity : ComponentActivity() {
                                         modelName = state.modelName,
                                         maxNameLen = RcViewModel.MAX_NAME_LEN,
                                         onSetName = { vm.setDeviceName(it) },
+                                        themeMode = state.themeMode,
+                                        onSetThemeMode = { vm.setThemeMode(it) },
+                                        appLanguage = state.appLanguage,
+                                        onSetAppLanguage = { vm.setAppLanguage(it) },
                                         ownRelays = state.ownRelays,
                                         onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
                                         networkCheck = state.networkCheck,
@@ -248,6 +267,26 @@ class MainActivity : ComponentActivity() {
                                         onRetryUpdate = { updater.retry() },
                                         onInstall = { updater.install() },
                                         onBack = { settingsOpen = false },
+                                    )
+                                }
+                                AnimatedVisibility(
+                                    visible = qrScannerOpen,
+                                    enter = fadeIn(tween(200)) + scaleIn(
+                                        initialScale = 1.04f,
+                                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 380f),
+                                    ),
+                                    exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)),
+                                ) {
+                                    QrScannerScreen(
+                                        onDecodedCode = { code ->
+                                            qrScannerOpen = false
+                                            vm.pasteCode(code, showToastResult = true)
+                                        },
+                                        onSwitchToPaste = {
+                                            qrScannerOpen = false
+                                            openAddSheetTrigger += 1
+                                        },
+                                        onClose = { qrScannerOpen = false },
                                     )
                                 }
                             }
@@ -311,7 +350,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    val incomingAsk = if (state.layer == AppLayer.Hub) {
+                    val incomingAsk = if (state.layer != AppLayer.Devices) {
                         state.devices.firstOrNull { it.ask == "in" }
                     } else {
                         null
@@ -327,54 +366,63 @@ class MainActivity : ComponentActivity() {
                     ) {
                         val req = incomingAsk
                         if (req != null) {
+                            val isFull = state.layer == AppLayer.Fullscreen
                             FloatingGlass(
-                                cornerRadius = 18.dp,
-                                darkOverlay = false,
-                                elevation = 12.dp,
-                                modifier = Modifier.widthIn(max = 460.dp),
+                                cornerRadius = 22.dp,
+                                darkOverlay = isFull,
+                                elevation = 14.dp,
+                                modifier = Modifier.widthIn(max = 420.dp),
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        .padding(start = 15.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(
-                                        text = "「${req.name}」想记住这台手机",
-                                        color = c.label,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(c.bgField)
-                                            .liquidPress(pressedScale = 0.94f) { vm.refuseRemember(req.id) }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    ) {
+                                    androidx.compose.foundation.layout.Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "拒绝",
-                                            color = c.label2,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
+                                            text = strings.incomingAskTitle(req.name),
+                                            color = if (isFull) Color.White else c.label,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = strings.incomingAskSubtitle,
+                                            color = if (isFull) Color(0xA8EBEBF5) else c.label2,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
-                                            .background(c.accent)
-                                            .liquidPress(pressedScale = 0.94f) { vm.agreeRemember(req.id) }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                            .background(if (isFull) Color(0x24FFFFFF) else c.bgField)
+                                            .liquidPress(pressedScale = 0.94f) { vm.refuseRemember(req.id) }
+                                            .padding(horizontal = 11.dp, vertical = 6.dp),
                                     ) {
                                         Text(
-                                            text = "同意",
-                                            color = Color.White,
+                                            text = strings.btnRefuse,
+                                            color = if (isFull) Color.White else c.label,
                                             fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (isFull) Color(0xFFF5F5F7) else c.accent)
+                                            .liquidPress(pressedScale = 0.94f) { vm.agreeRemember(req.id) }
+                                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = strings.btnAgree,
+                                            color = if (isFull) Color(0xFF141519) else c.onPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                         )
                                     }
                                 }
@@ -432,12 +480,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isNightMode(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+    private fun isEffectiveDark(): Boolean = when (vm.ui.value.themeMode) {
+        ThemeMode.Light -> false
+        ThemeMode.Dark -> true
+        ThemeMode.System -> isNightMode()
+    }
+
     override fun onResume() {
         super.onResume()
         // Also scans the LAN; computers waiting out a redial backoff are tried now.
         vm.onForeground(this)
         vm.updater(this).onResume()
-        applySystemBars(vm.ui.value.layer, true)
+        applySystemBars(vm.ui.value.layer, isEffectiveDark())
     }
 
     override fun onStop() {
@@ -450,7 +507,7 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            applySystemBars(vm.ui.value.layer, true)
+            applySystemBars(vm.ui.value.layer, isEffectiveDark())
         } else {
             vm.releaseAllInput()
         }

@@ -520,6 +520,31 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDevice
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetSelfForm(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    form: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_self_form(form.clamp(0, u8::MAX as i32) as u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRenameDevice(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    alias: JString<'_>,
+) {
+    let id = jstr(&mut env, id_hex);
+    let alias = jstr(&mut env, alias);
+    if let Some(eng) = get_engine() {
+        eng.rename_device(&id, &alias);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeTriggerScan(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,

@@ -129,6 +129,7 @@ pub struct Dev {
     pub name: String,
     pub ask: Ask,
     pub phone: bool,
+    pub form: u8,
 }
 
 /// A request to remember each other, while it waits for an answer.
@@ -198,6 +199,7 @@ fn parse_snap(text: &str) -> (Snap, bool) {
                         _ => Ask::None,
                     },
                     phone: g(11) == "1",
+                    form: g(12).parse().unwrap_or(0),
                 });
             }
             "vdriver" => {

@@ -20,12 +20,31 @@ pub struct Found {
     pub id: PublicKey,
     pub name: String,
     pub addr: SocketAddr,
+    /// Optional trailing `proto::FORM_*` byte (`0` = unknown / legacy peer).
+    pub form: u8,
 }
 
 pub fn query_packet(asker: &PublicKey) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.push(QUERY);
     v.extend_from_slice(asker.as_bytes());
+    v
+}
+
+pub fn answer_packet(id: &PublicKey, port: u16, name: &str, form: u8) -> Vec<u8> {
+    let mut v = MAGIC.to_vec();
+    v.push(ANSWER);
+    v.extend_from_slice(id.as_bytes());
+    v.extend_from_slice(&port.to_be_bytes());
+    let mut n = name.len().min(64);
+    while !name.is_char_boundary(n) {
+        n -= 1;
+    }
+    v.push(n as u8);
+    v.extend_from_slice(&name.as_bytes()[..n]);
+    if form != crate::proto::FORM_UNKNOWN {
+        v.push(form);
+    }
     v
 }
 
@@ -36,10 +55,12 @@ pub fn parse_answer(b: &[u8], from: SocketAddr) -> Option<Found> {
     let port = u16::from_be_bytes(rest.get(32..34)?.try_into().ok()?);
     let n = *rest.get(34)? as usize;
     let name = String::from_utf8_lossy(rest.get(35..35 + n)?).into_owned();
+    let form = rest.get(35 + n).copied().unwrap_or(crate::proto::FORM_UNKNOWN);
     Some(Found {
         id,
         name,
         addr: SocketAddr::new(from.ip(), port),
+        form,
     })
 }
 
@@ -84,4 +105,33 @@ pub async fn scan_targets(
         }
     }
     Ok(found.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{FORM_DESKTOP, FORM_LAPTOP, FORM_UNKNOWN};
+
+    #[test]
+    fn answer_packet_round_trips_and_decodes_legacy() {
+        let id = iroh_base::SecretKey::from_bytes(&[7u8; 32]).public();
+        let from: SocketAddr = "192.168.1.20:55555".parse().unwrap();
+
+        let legacy = answer_packet(&id, 12345, "书房", FORM_UNKNOWN);
+        let with_form = answer_packet(&id, 12345, "书房", FORM_LAPTOP);
+        assert_eq!(with_form.len(), legacy.len() + 1);
+        assert_eq!(&with_form[..legacy.len()], &legacy[..]);
+
+        let f_old = parse_answer(&legacy, from).unwrap();
+        assert_eq!(f_old.id, id);
+        assert_eq!(f_old.name, "书房");
+        assert_eq!(f_old.addr, "192.168.1.20:12345".parse().unwrap());
+        assert_eq!(f_old.form, FORM_UNKNOWN);
+
+        let f_new = parse_answer(&with_form, from).unwrap();
+        assert_eq!(f_new.form, FORM_LAPTOP);
+
+        let f_desk = parse_answer(&answer_packet(&id, 12345, "PC", FORM_DESKTOP), from).unwrap();
+        assert_eq!(f_desk.form, FORM_DESKTOP);
+    }
 }

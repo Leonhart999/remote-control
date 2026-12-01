@@ -36,6 +36,8 @@ fun VideoSurface(
     cornerRadius: Dp = 0.dp,
     outsideColor: Color = Color.Black,
     ambient: Boolean = false,
+    sampleColor: Boolean = false,
+    onDominantColor: ((Float, Float, Float) -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val cornerRadiusPx = with(density) { cornerRadius.toPx() }
@@ -70,6 +72,8 @@ fun VideoSurface(
                         outsideG = outsideColor.green,
                         outsideB = outsideColor.blue,
                         ambient = ambient,
+                        sampleColor = sampleColor,
+                        dominantColorCallback = onDominantColor,
                     )
                 }
             },
@@ -85,6 +89,8 @@ fun VideoSurface(
                     outsideG = outsideColor.green,
                     outsideB = outsideColor.blue,
                     ambient = ambient,
+                    sampleColor = sampleColor,
+                    dominantColorCallback = onDominantColor,
                 )
             },
         )

@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -22,9 +22,10 @@ use rc_proto::{
     audio::{SAMPLE_RATE, normalize_lossless_rate},
     discovery,
     proto::{
-        AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, HOST_VOL_UNCHANGED,
-        MEET_ALPN, Msg, PLATFORM_ANDROID, REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN,
-        REFUSE_CODE_USED, REFUSE_FORGOTTEN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, read_msg,
+        AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
+        FORM_TABLET, FORM_UNKNOWN, HOST_VOL_UNCHANGED, MEET_ALPN, Msg, PLATFORM_ANDROID,
+        REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN,
+        THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word, normalize_form, read_msg,
     },
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
@@ -94,6 +95,7 @@ enum PeerStatus {
 
 struct PeerState {
     name: String,
+    form: u8,
     lan: Option<(SocketAddr, Instant)>,
     /// Found by a LAN scan while unlisted and without a code: it is only
     /// wanted while on the LAN (Windows `Met::Lan`).
@@ -150,6 +152,7 @@ impl PeerState {
     fn new() -> Self {
         Self {
             name: String::new(),
+            form: FORM_UNKNOWN,
             lan: None,
             met_lan: false,
             saved_addrs: Vec::new(),
@@ -262,6 +265,7 @@ struct DeviceItemJson {
     id: String,
     short_id: String,
     name: String,
+    form: String,
     status: String,
     rtt_ms: i32,
     path: String,
@@ -399,6 +403,7 @@ struct Inner {
     secret: SecretKey,
     me: EndpointId,
     device_name: Mutex<String>,
+    self_form: AtomicU8,
     store: Mutex<Store>,
     relay_active: Mutex<BTreeMap<String, RelayUrl>>,
     fallback: AtomicBool,
@@ -453,6 +458,7 @@ impl Engine {
             if let Ok(id) = d.id.parse::<EndpointId>() {
                 let mut ps = PeerState::new();
                 ps.name = d.name.clone();
+                ps.form = d.form;
                 ps.saved_addrs = d
                     .addrs
                     .iter()
@@ -481,6 +487,7 @@ impl Engine {
             secret,
             me,
             device_name: Mutex::new(device_name),
+            self_form: AtomicU8::new(FORM_PHONE),
             store: Mutex::new(store),
             relay_active: Mutex::new(BTreeMap::new()),
             fallback: AtomicBool::new(false),
@@ -772,6 +779,7 @@ impl Engine {
                         cc.addrs.first().copied(),
                         &home_relays,
                         None,
+                        FORM_UNKNOWN,
                     );
                 }
                 inner.guests_wake.notify_one();
@@ -1607,6 +1615,45 @@ impl Engine {
         }
     }
 
+    /// Sets this Android device's hardware form factor (`FORM_PHONE` or `FORM_TABLET`)
+    /// so peers show the right icon. Redials live meet connections if it changed.
+    pub fn set_self_form(&self, form: u8) {
+        let normalized = match form {
+            FORM_TABLET => FORM_TABLET,
+            _ => FORM_PHONE,
+        };
+        let prev = self.inner.self_form.swap(normalized, Ordering::Relaxed);
+        if prev == normalized {
+            return;
+        }
+        let wakes: Vec<_> = {
+            let mut peers = self.inner.peers.lock().unwrap();
+            peers
+                .values_mut()
+                .filter_map(|p| {
+                    let c = p.conn.take()?;
+                    c.close(0u32.into(), b"form");
+                    Some(p.wake.clone())
+                })
+                .collect()
+        };
+        for w in wakes {
+            w.notify_one();
+        }
+    }
+
+    /// Sets or clears a local display alias for peer `id_hex`.
+    pub fn rename_device(&self, id_hex: &str, alias: &str) {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
+            return;
+        };
+        let id_str = target.to_string();
+        let changed = self.inner.store.lock().unwrap().set_alias(&id_str, alias);
+        if changed {
+            emit_devices(&self.inner);
+        }
+    }
+
     pub fn forget_device(&self, id_hex: &str) {
         let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
             return;
@@ -1927,7 +1974,7 @@ async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
                 } else {
                     GuestKind::Temp
                 };
-                Some(Guest::new(id, d.name.clone(), kind))
+                Some(Guest::new(id, d.name.clone(), kind).with_form(d.form))
             })
             .collect();
         (groups, guests)
@@ -2090,7 +2137,7 @@ async fn scan_once(inner: &Arc<Inner>) {
     let mut new_ids = Vec::new();
     let mut changed = false;
     {
-        let st = inner.store.lock().unwrap();
+        let mut st = inner.store.lock().unwrap();
         let mut peers = inner.peers.lock().unwrap();
         for f in found {
             if st.is_forgotten(&f.id) {
@@ -2103,6 +2150,14 @@ async fn scan_once(inner: &Arc<Inner>) {
             if p.name.is_empty() && !f.name.is_empty() {
                 p.name = f.name.clone();
                 changed = true;
+            }
+            if f.form != FORM_UNKNOWN && p.form != f.form {
+                p.form = f.form;
+                changed = true;
+                let id_str = f.id.to_string();
+                if st.data.devices.iter().any(|d| d.id == id_str) {
+                    st.upsert_device(&f.id, None, None, &[], None, f.form);
+                }
             }
             let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
             p.lan = Some((f.addr, now));
@@ -2175,7 +2230,9 @@ async fn accept_loop(inner: Arc<Inner>, ep: Endpoint) {
     }
 }
 
-async fn next_hi(conn: &Connection) -> Result<Option<((String, String, Option<[u8; 8]>, u8), iroh::endpoint::SendStream)>> {
+async fn next_hi(
+    conn: &Connection,
+) -> Result<Option<((String, String, Option<[u8; 8]>, u8, u8, u8), iroh::endpoint::SendStream)>> {
     let (send, mut recv) = match conn.accept_bi().await {
         Ok(s) => s,
         Err(_) => return Ok(None),
@@ -2187,8 +2244,9 @@ async fn next_hi(conn: &Connection) -> Result<Option<((String, String, Option<[u
             home,
             token,
             event,
-            ..
-        } => Ok(Some(((name, home, token, event), send))),
+            platform,
+            form,
+        } => Ok(Some(((name, home, token, event, platform, form), send))),
         _ => Err(anyhow!("unexpected meet message")),
     }
 }
@@ -2201,9 +2259,9 @@ async fn serve_meet(inner: Arc<Inner>, conn: Connection) {
     }
     loop {
         match next_hi(&conn).await {
-            Ok(Some(((name, home, token, event), mut send))) => {
+            Ok(Some(((name, home, token, event, platform, form), mut send))) => {
                 let forget = event == EVENT_FORGET && token.is_none();
-                let reply = on_hi(&inner, from, &conn, name, home, event, forget);
+                let reply = on_hi(&inner, from, &conn, name, home, event, platform, form, forget);
                 if send.write_all(&reply.encode()).await.is_err() {
                     break;
                 }
@@ -2251,12 +2309,16 @@ fn home_str_for(inner: &Inner, ep: Option<&Endpoint>) -> String {
 }
 
 fn shown_name(inner: &Inner, id: &EndpointId) -> String {
+    let id_str = id.to_string();
+    if let Some(alias) = inner.store.lock().unwrap().alias_for(&id_str) {
+        return alias.to_string();
+    }
     if let Some(p) = inner.peers.lock().unwrap().get(id)
         && !p.name.is_empty()
     {
         return p.name.clone();
     }
-    id.to_string().chars().take(8).collect()
+    id_str.chars().take(8).collect()
 }
 
 fn wish_for(inner: &Inner, id: &EndpointId) -> u8 {
@@ -2280,18 +2342,18 @@ fn wish_for(inner: &Inner, id: &EndpointId) -> u8 {
 }
 
 fn befriend(inner: &Arc<Inner>, id: EndpointId, tell: bool) {
-    let (name, direct, home) = {
+    let (name, form, direct, home) = {
         let mut peers = inner.peers.lock().unwrap();
         let p = peers.entry(id).or_insert_with(PeerState::new);
         p.remembered = true;
         p.tell_remember = tell;
         p.ask = Ask::None;
         p.say_no = false;
-        (p.name.clone(), p.reached_at, p.home_relays.clone())
+        (p.name.clone(), p.form, p.reached_at, p.home_relays.clone())
     };
     {
         let mut st = inner.store.lock().unwrap();
-        st.upsert_device(&id, Some(&name), direct, &home, Some(true));
+        st.upsert_device(&id, Some(&name), direct, &home, Some(true), form);
         st.set_tell_remember(&id, tell);
     }
     if let Some(w) = inner.peers.lock().unwrap().get(&id).map(|p| p.wake.clone()) {
@@ -2423,11 +2485,14 @@ fn on_hi(
     name: String,
     home: String,
     event: u8,
+    platform: u8,
+    form: u8,
     forget: bool,
 ) -> Msg {
     let ep = inner.endpoint.lock().unwrap().clone();
     let home_reply = home_str_for(inner, ep.as_ref());
     let shown = shown_name(inner, &from);
+    let my_form = inner.self_form.load(Ordering::Relaxed);
 
     if forget {
         let had = inner.store.lock().unwrap().is_remembered(&from);
@@ -2442,23 +2507,28 @@ fn on_hi(
             home: home_reply,
             event: EVENT_NONE,
             platform: PLATFORM_ANDROID,
+            form: my_form,
         };
     }
 
     let parsed_home = net_util::parse_relay_urls(&home);
     let direct = net_util::direct_addr(conn);
     let (kind, rtt) = net_util::selected_path(conn);
+    let peer_form = normalize_form(platform, form);
     let mut spawn_id = None;
     let mut wake_existing = None;
     {
         let mut peers = inner.peers.lock().unwrap();
         let p = peers.entry(from).or_insert_with(PeerState::new);
         if !name.is_empty() {
-            p.name = name;
+            p.name = name.clone();
+        }
+        if peer_form != FORM_UNKNOWN {
+            p.form = peer_form;
         }
         rc_relay::tls::learn_all(&parsed_home);
         if !parsed_home.is_empty() {
-            p.home_relays = parsed_home;
+            p.home_relays = parsed_home.clone();
         }
         if direct.is_some() {
             p.reached_at = direct;
@@ -2480,6 +2550,13 @@ fn on_hi(
         if !p.running {
             p.running = true;
             spawn_id = Some(from);
+        }
+    }
+    if peer_form != FORM_UNKNOWN || !name.is_empty() || direct.is_some() || !parsed_home.is_empty() {
+        let mut st = inner.store.lock().unwrap();
+        let id_str = from.to_string();
+        if st.data.devices.iter().any(|d| d.id == id_str) {
+            st.upsert_device(&from, Some(&name), direct, &parsed_home, None, peer_form);
         }
     }
     if let Some(w) = wake_existing {
@@ -2505,6 +2582,7 @@ fn on_hi(
         home: home_reply,
         event: mine,
         platform: PLATFORM_ANDROID,
+        form: my_form,
     }
 }
 
@@ -2638,6 +2716,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             token,
             event,
             platform: PLATFORM_ANDROID,
+            form: inner.self_form.load(Ordering::Relaxed),
         };
 
         match meet_ask(&conn, &hi).await {
@@ -2645,7 +2724,8 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 name,
                 home,
                 event: reply_ev,
-                ..
+                platform,
+                form,
             }) => {
                 if event == EVENT_FORGET {
                     {
@@ -2678,6 +2758,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 let (path_kind, rtt_ms) = net_util::selected_path(&conn);
                 let direct = net_util::direct_addr(&conn);
                 let parsed_home = net_util::parse_relay_urls(&home);
+                let peer_form = normalize_form(platform, form);
                 let is_remembered;
                 let has_lan;
                 {
@@ -2685,6 +2766,9 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     if let Some(p) = peers.get_mut(&id) {
                         if !name.is_empty() {
                             p.name = name.clone();
+                        }
+                        if peer_form != FORM_UNKNOWN {
+                            p.form = peer_form;
                         }
                         rc_relay::tls::learn_all(&parsed_home);
                         if !parsed_home.is_empty() {
@@ -2734,8 +2818,13 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 {
                     let mut st = inner.store.lock().unwrap();
                     let in_store = st.data.devices.iter().any(|d| d.id == id.to_string());
-                    if in_store && (!name.is_empty() || direct.is_some() || !parsed_home.is_empty()) {
-                        st.upsert_device(&id, Some(&name), direct, &parsed_home, None);
+                    if in_store
+                        && (!name.is_empty()
+                            || direct.is_some()
+                            || !parsed_home.is_empty()
+                            || peer_form != FORM_UNKNOWN)
+                    {
+                        st.upsert_device(&id, Some(&name), direct, &parsed_home, None, peer_form);
                     }
                 }
                 emit_devices(&inner);
@@ -2834,7 +2923,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                             }
                             if let Some(a) = save_direct {
                                 let mut st = inner.store.lock().unwrap();
-                                st.upsert_device(&id, None, Some(a), &[], None);
+                                st.upsert_device(&id, None, Some(a), &[], None, FORM_UNKNOWN);
                             }
                             if upgrade_relay {
                                 tracing::info!(
@@ -2995,7 +3084,9 @@ fn emit_devices(inner: &Arc<Inner>) {
             };
             let id_str = id.to_string();
             let short_id = id_str.chars().take(8).collect::<String>();
-            let display_name = if p.name.is_empty() {
+            let display_name = if let Some(alias) = st.alias_for(&id_str) {
+                alias.to_string()
+            } else if p.name.is_empty() {
                 format!("电脑 {short_id}")
             } else {
                 p.name.clone()
@@ -3006,6 +3097,7 @@ fn emit_devices(inner: &Arc<Inner>) {
                 id: id_str,
                 short_id,
                 name: display_name,
+                form: form_word(p.form).to_string(),
                 status,
                 rtt_ms,
                 path,

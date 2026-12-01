@@ -45,6 +45,10 @@ object RcNative {
     /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
     external fun nativeSetLocalSubnets(csv: String)
     external fun nativeSetDeviceName(name: String)
+    /** Hardware form factor: 3 = phone, 4 = tablet. */
+    external fun nativeSetSelfForm(form: Int)
+    /** Sets or clears a local display alias for peer [idHex]. Blank restores the peer's own name. */
+    external fun nativeRenameDevice(idHex: String, alias: String)
     external fun nativeTriggerScan()
     external fun nativeNetworkChanged()
     /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */

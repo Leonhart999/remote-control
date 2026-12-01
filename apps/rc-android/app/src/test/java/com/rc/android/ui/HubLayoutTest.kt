@@ -15,11 +15,14 @@ class HubLayoutTest {
         assertEquals("TV hugs a 16:9 picture", 384f / r169, l.tv.h, 0.5f)
     }
 
-    @Test fun phoneLandscapeGoesSideBySideWithTwoCardColumns() {
-        val l = HubLayout.compute(887f, 300f, r169)
+    @Test fun phoneLandscapeGoesSideBySideWithTwoCardColumnsAndDockClearance() {
+        val l = HubLayout.compute(887f, 344f, r169)
         assertTrue(l.sideBySide)
         assertEquals(2, l.columns)
-        assertEquals(300f, l.tv.h, 0.01f)
+        assertTrue(
+            "TV leaves room below for the centered floating dock",
+            l.tv.y + l.tv.h <= 344f - HubLayout.DOCK_ROOM + 0.5f,
+        )
     }
 
     @Test fun unfoldedFoldableStacksEvenWhenHeldSideways() {
@@ -37,10 +40,11 @@ class HubLayoutTest {
         assertTrue("ultrawide TV takes most of the height", ultrawide.tv.h > 690f * 0.55f)
     }
 
-    @Test fun phoneLandscapeTvStaysTopAligned() {
-        val l = HubLayout.compute(887f, 300f, r169)
+    @Test fun phoneLandscapeTvStaysAboveDock() {
+        val l = HubLayout.compute(887f, 344f, r169)
         assertTrue(l.sideBySide)
-        assertEquals(0f, l.tv.y, 0.01f)
+        assertTrue(l.tv.y >= 0f)
+        assertTrue(l.tv.y + l.tv.h <= 344f - HubLayout.DOCK_ROOM + 0.5f)
     }
 
     @Test fun tabletPortraitUsesFourColumns() {
@@ -50,7 +54,7 @@ class HubLayoutTest {
     }
 
     @Test fun portraitMonitorOnLandscapePhoneLeavesWideCardArea() {
-        val l = HubLayout.compute(887f, 300f, 9f / 16f)
+        val l = HubLayout.compute(887f, 344f, 9f / 16f)
         assertTrue(l.sideBySide)
         assertTrue(l.columns >= 3)
     }
@@ -68,7 +72,7 @@ class HubLayoutTest {
     }
 
     @Test fun frameNeverLeavesStripsAroundAWidePicture() {
-        for ((w, h) in listOf(887f to 300f, 887f to 360f, 1252f to 690f, 384f to 790f, 813f to 560f)) {
+        for ((w, h) in listOf(887f to 344f, 887f to 360f, 1252f to 690f, 384f to 790f, 813f to 560f)) {
             for (ratio in listOf(r169, 1.6f, 21f / 9f, 32f / 9f)) {
                 val l = HubLayout.compute(w, h, ratio)
                 assertTrue("w=$w h=$h r=$ratio tv=${l.tv}", l.tv.h <= l.tv.w / ratio + 0.5f)
@@ -78,6 +82,24 @@ class HubLayoutTest {
 
     @Test fun forcedDecisionIsKept() {
         assertTrue(HubLayout.compute(384f, 790f, r169, forceSide = true).sideBySide)
-        assertFalse(HubLayout.compute(887f, 300f, r169, forceSide = false).sideBySide)
+        assertFalse(HubLayout.compute(887f, 344f, r169, forceSide = false).sideBySide)
+    }
+
+    @Test fun stageFitMatchesHtmlRules() {
+        val exact = HubStageFit.compute(364f, 205f, 2560f, 1440f)
+        assertFalse("16:9 inside 16:9 fills edge-to-edge", exact.tray)
+        assertEquals(364f, exact.w, 0.01f)
+        assertEquals(205f, exact.h, 0.01f)
+        assertEquals(14f, exact.radius, 0.01f)
+
+        val portrait = HubStageFit.compute(364f, 205f, 1080f, 1920f)
+        assertTrue("9:16 inside 16:9 enters Liquid Glass tray", portrait.tray)
+        assertTrue(portrait.pad in 6f..14f)
+        assertTrue(portrait.radius in 5f..10f)
+        assertEquals(portrait.w / portrait.h, 1080f / 1920f, 0.01f)
+
+        val ultrawide = HubStageFit.compute(364f, 205f, 3440f, 1440f)
+        assertTrue("21:9 inside 16:9 enters Liquid Glass tray", ultrawide.tray)
+        assertEquals(ultrawide.w / ultrawide.h, 3440f / 1440f, 0.01f)
     }
 }

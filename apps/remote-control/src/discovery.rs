@@ -10,15 +10,52 @@
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointId, PublicKey};
+use rc_proto::proto;
 use tokio::net::UdpSocket;
 
 use crate::log;
+
+/// Detects whether this Windows PC is a laptop or desktop using native Win32
+/// power platform role (`PowerDeterminePlatformRoleEx`) with a battery fallback.
+/// Cached for the lifetime of the process (zero WMI, zero admin rights).
+pub fn local_device_form() -> u8 {
+    static FORM: OnceLock<u8> = OnceLock::new();
+    *FORM.get_or_init(detect_windows_form)
+}
+
+fn detect_windows_form() -> u8 {
+    use windows::Win32::System::Power::{
+        GetSystemPowerStatus, POWER_PLATFORM_ROLE_V2, PlatformRoleAppliancePC, PlatformRoleDesktop,
+        PlatformRoleEnterpriseServer, PlatformRoleMobile, PlatformRoleSOHOServer, PlatformRoleSlate,
+        PlatformRoleWorkstation, PowerDeterminePlatformRoleEx, SYSTEM_POWER_STATUS,
+    };
+    let role = unsafe { PowerDeterminePlatformRoleEx(POWER_PLATFORM_ROLE_V2) };
+    if role == PlatformRoleMobile || role == PlatformRoleSlate {
+        return proto::FORM_LAPTOP;
+    }
+    if role == PlatformRoleDesktop
+        || role == PlatformRoleWorkstation
+        || role == PlatformRoleEnterpriseServer
+        || role == PlatformRoleSOHOServer
+        || role == PlatformRoleAppliancePC
+    {
+        return proto::FORM_DESKTOP;
+    }
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok()
+        && ps.BatteryFlag != 128
+        && ps.BatteryFlag != 255
+    {
+        return proto::FORM_LAPTOP;
+    }
+    proto::FORM_DESKTOP
+}
 
 pub const PORT: u16 = 47821;
 const MAGIC: &[u8; 4] = b"RCD1";
@@ -31,6 +68,8 @@ pub struct Found {
     pub name: String,
     /// The answer's source address with the answering iroh port.
     pub addr: SocketAddr,
+    /// Optional trailing `proto::FORM_*` byte (`0` = unknown / legacy peer).
+    pub form: u8,
 }
 
 fn query_packet(asker: &EndpointId) -> Vec<u8> {
@@ -40,7 +79,7 @@ fn query_packet(asker: &EndpointId) -> Vec<u8> {
     v
 }
 
-fn answer_packet(id: &EndpointId, port: u16, name: &str) -> Vec<u8> {
+fn answer_packet(id: &EndpointId, port: u16, name: &str, form: u8) -> Vec<u8> {
     let mut v = MAGIC.to_vec();
     v.push(ANSWER);
     v.extend_from_slice(id.as_bytes());
@@ -51,6 +90,9 @@ fn answer_packet(id: &EndpointId, port: u16, name: &str) -> Vec<u8> {
     }
     v.push(n as u8);
     v.extend_from_slice(&name.as_bytes()[..n]);
+    if form != proto::FORM_UNKNOWN {
+        v.push(form);
+    }
     v
 }
 
@@ -61,7 +103,8 @@ fn parse_answer(b: &[u8], from: SocketAddr) -> Option<Found> {
     let port = u16::from_be_bytes(rest.get(32..34)?.try_into().ok()?);
     let n = *rest.get(34)? as usize;
     let name = String::from_utf8_lossy(rest.get(35..35 + n)?).into_owned();
-    Some(Found { id, name, addr: SocketAddr::new(from.ip(), port) })
+    let form = rest.get(35 + n).copied().unwrap_or(proto::FORM_UNKNOWN);
+    Some(Found { id, name, addr: SocketAddr::new(from.ip(), port), form })
 }
 
 /// A query, and who asked (None from versions that did not say).
@@ -105,7 +148,7 @@ pub fn respond(ep: Endpoint, answer: Answerer) -> tokio::task::JoinHandle<()> {
                             && asker != Some(id)
                             && let Some(name) = answer(asker)
                         {
-                            let _ = sock.send_to(&answer_packet(&id, port, &name), from).await;
+                            let _ = sock.send_to(&answer_packet(&id, port, &name, local_device_form()), from).await;
                         }
                     }
                     // Windows reports an earlier send's ICMP "port unreachable" here.
@@ -174,9 +217,11 @@ mod tests {
     fn packets_round_trip() {
         let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
         let from: SocketAddr = "192.168.0.5:47821".parse().unwrap();
-        let p = answer_packet(&id, 50123, "笔记本");
+        let p = answer_packet(&id, 50123, "笔记本", proto::FORM_LAPTOP);
         let f = parse_answer(&p, from).unwrap();
-        assert_eq!(f, Found { id, name: "笔记本".into(), addr: "192.168.0.5:50123".parse().unwrap() });
+        assert_eq!(f, Found { id, name: "笔记本".into(), addr: "192.168.0.5:50123".parse().unwrap(), form: proto::FORM_LAPTOP });
+        let legacy = answer_packet(&id, 50123, "笔记本", proto::FORM_UNKNOWN);
+        assert_eq!(parse_answer(&legacy, from).unwrap().form, proto::FORM_UNKNOWN);
         assert!(parse_answer(&p[..20], from).is_none());
         let q = query_packet(&id);
         assert!(parse_answer(&q, from).is_none());

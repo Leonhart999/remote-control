@@ -121,6 +121,8 @@ mod ic {
     pub const ERR: char = '\u{EA39}';
     pub const REFRESH: char = '\u{E72C}';
     pub const PHONE: char = '\u{E8EA}';
+    pub const LAPTOP: char = '\u{E7F8}';
+    pub const TABLET: char = '\u{E70A}';
     pub const CHEVRON_UP: char = '\u{E70E}';
     pub const CHEVRON_DOWN: char = '\u{E70D}';
 }
@@ -1999,7 +2001,14 @@ impl App {
             (hex(0x8b7cf6).gamma_multiply(0.16), hex(0xb6a8ff))
         };
         p.rect_filled(av, 9.0, fill);
-        glyph(&p, av.center(), if d.phone { ic::PHONE } else { ic::DESKTOP }, 18.0, fg);
+        let dev_glyph = match d.form {
+            rc_proto::proto::FORM_TABLET => ic::TABLET,
+            rc_proto::proto::FORM_PHONE => ic::PHONE,
+            rc_proto::proto::FORM_LAPTOP => ic::LAPTOP,
+            _ if d.phone => ic::PHONE,
+            _ => ic::DESKTOP,
+        };
+        glyph(&p, av.center(), dev_glyph, 18.0, fg);
         let dot = av.right_bottom() - vec2(3.0, 3.0);
         p.circle_filled(dot, 6.0, CARD);
         let dot_color = if session.is_some() { ACCENT } else if online { GREEN } else if unreachable { AMBER } else { GONE };
@@ -3681,6 +3690,7 @@ mod tests {
             name: "Device".into(),
             ask: Ask::None,
             phone,
+            form: 0,
         };
         for status in [
             Status::Online { rtt_ms: 12.0, path: PathKind::Direct },

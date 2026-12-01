@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.dp
 @Stable
 class GlassBackdrop internal constructor(internal val layer: GraphicsLayer) {
     internal var origin by mutableStateOf(Offset.Zero)
+    internal var hasRecording: Boolean = false
 }
 
 /** Backdrop blur needs RenderEffect (Android 12+); older systems keep the plain tinted glass. */
@@ -42,11 +44,23 @@ fun rememberGlassBackdrop(): GlassBackdrop {
     return remember(layer) { GlassBackdrop(layer) }
 }
 
-/** Marks the content that glass surfaces should see through. Must not contain those surfaces. */
-fun Modifier.glassBackdropSource(backdrop: GlassBackdrop): Modifier = this
+/**
+ * Marks the content that glass surfaces should see through. Must not contain those surfaces.
+ * When [active] is false, skips offscreen GraphicsLayer recording entirely for zero-cost scrolling.
+ */
+fun Modifier.glassBackdropSource(
+    backdrop: GlassBackdrop,
+    active: Boolean = true,
+): Modifier = this
     .onGloballyPositioned { backdrop.origin = it.positionInRoot() }
     .drawWithContent {
+        if (!active || !supportsBackdropBlur) {
+            backdrop.hasRecording = false
+            drawContent()
+            return@drawWithContent
+        }
         backdrop.layer.record { this@drawWithContent.drawContent() }
+        backdrop.hasRecording = true
         drawLayer(backdrop.layer)
     }
 
@@ -54,16 +68,21 @@ fun Modifier.glassBackdropSource(backdrop: GlassBackdrop): Modifier = this
 fun Modifier.glassBackdropBlur(
     backdrop: GlassBackdrop,
     pageColor: Color,
-    radius: Dp = 26.dp,
+    radius: Dp = 18.dp,
 ): Modifier = composed {
     if (!supportsBackdropBlur) return@composed this
+    val density = LocalDensity.current
+    val radiusPx = with(density) { radius.toPx() }.coerceAtLeast(1f)
+    val blurEffect = remember(radiusPx) { BlurEffect(radiusPx, radiusPx, TileMode.Clamp) }
     val blurLayer = rememberGraphicsLayer()
     var origin by remember { mutableStateOf(Offset.Zero) }
     this
         .onGloballyPositioned { origin = it.positionInRoot() }
         .drawBehind {
-            val r = radius.toPx()
-            blurLayer.renderEffect = BlurEffect(r, r, TileMode.Clamp)
+            if (!backdrop.hasRecording) return@drawBehind
+            if (blurLayer.renderEffect !== blurEffect) {
+                blurLayer.renderEffect = blurEffect
+            }
             blurLayer.record {
                 // Opaque page colour first, so the blurred copy fully hides the sharp page below.
                 drawRect(pageColor)

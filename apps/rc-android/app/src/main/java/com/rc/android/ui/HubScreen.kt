@@ -1,28 +1,40 @@
 package com.rc.android.ui
 
-import android.graphics.BlurMaskFilter
-import android.graphics.LinearGradient
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.view.Surface
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -57,7 +69,6 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Forum
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.HeadsetMic
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.MusicNote
@@ -75,35 +86,48 @@ import androidx.compose.material.icons.rounded.WebAsset
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -122,6 +146,11 @@ import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.keepCardOrder
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 
 private data class DockAppGroup(
     val appKey: String,
@@ -204,153 +233,254 @@ fun HubScreen(
     val halo = rememberHalo()
     var tvBounds by remember { mutableStateOf(Rect.Zero) }
     var haloOrigin by remember { mutableStateOf(Offset.Zero) }
-    val bottomClearance = if (showFloatingDock) 82.dp else 16.dp
-    val dockRoom = bottomClearance.value + 4f
+    val showHalo = state.sessionPhase == SessionPhase.Connected && state.monitors.isNotEmpty()
 
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(c.bg)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .displayCutoutPadding(),
-    ) {
-        // First pass on the whole area decides the arrangement, which picks the top bar;
-        // the second pass below sizes everything in the space that is really left.
-        val sideBySide = HubLayout.compute(
-            w = maxWidth.value - HUB_PAD_H * 2,
-            h = maxHeight.value - 58f,
-            pcRatio = mainRatio,
-            dockRoom = dockRoom,
-        ).sideBySide
-        val compactBar = sideBySide && maxHeight < 520.dp
+    Box(modifier = Modifier.fillMaxSize()) {
+        AmbientWallpaperBackground()
 
-        Column(modifier = Modifier.fillMaxSize().glassBackdropSource(glassBackdrop)) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .displayCutoutPadding(),
+        ) {
+            val compactDock = maxWidth < 480.dp || maxHeight < 520.dp
+            val dockH = if (compactDock) 58f else 72f
+            val dockRoom = if (showFloatingDock) dockH + 14f else 0f
+            val stackedBottomClearance = if (showFloatingDock) (dockRoom + 24f).dp else 20.dp
+
+            // First pass on the whole area decides the arrangement, which picks the top bar;
+            // the second pass below sizes everything in the space that is really left.
+            val sideBySide = HubLayout.compute(
+                w = maxWidth.value - HUB_PAD_H * 2,
+                h = maxHeight.value - 58f,
+                pcRatio = mainRatio,
+                dockRoom = dockRoom,
+            ).sideBySide
+            val compactBar = sideBySide && maxHeight < 520.dp
             val showSpacesPill = state.sessionPhase == SessionPhase.Connected || state.monitors.isNotEmpty()
             val canCreateVirtual = state.sessionPhase == SessionPhase.Connected &&
                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS
+
+            var sideDockX by remember { mutableStateOf(0f) }
+            var sideDockW by remember { mutableStateOf(0f) }
+
             if (sideBySide) {
-                WideHubTopBar(
-                    state = state,
-                    liveStats = liveStats,
-                    compact = compactBar,
-                    showSpacesPill = showSpacesPill,
-                    canCreateVirtual = canCreateVirtual,
-                    onBackToDevices = onBackToDevices,
-                    onSelectMonitor = onSelectMonitor,
-                    onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
-                    onCloseVirtualDisplay = onCloseVirtualDisplay,
-                    onToggleOrientation = onToggleOrientation,
+                val availH = maxHeight
+                val topBarH = if (compactBar) 44.dp else 48.dp
+                val contentTopOffset = topBarH + 4.dp
+                val layout = HubLayout.compute(
+                    w = (maxWidth.value - HUB_PAD_H * 2).coerceAtLeast(1f),
+                    h = (availH.value - contentTopOffset.value).coerceAtLeast(1f),
+                    pcRatio = mainRatio,
+                    dockRoom = dockRoom,
+                    forceSide = true,
                 )
+                sideDockX = HUB_PAD_H + layout.tv.x
+                sideDockW = layout.tv.w
+
+                // In landscape side-by-side mode, the Dock sits over AmbientWallpaperBackground
+                // beneath the left TV (no cards scroll behind it), so glassBackdrop is never recorded.
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Right window card grid spans full screen height and scrolls smoothly under the
+                    // floating top bar with a soft top-edge feather fade (no mid-air hard clip).
+                    // Dock sits strictly under the left TV, so right cards only need 24dp bottom breathing room.
+                    MissionControlWindowsSection(
+                        windows = orderedWindows,
+                        appIcons = state.appIcons,
+                        windowThumbs = state.windowThumbs,
+                        appWindowCounts = appWindowCounts,
+                        selectedWindowHwnd = state.activeWindow?.hwnd,
+                        pinnedAppKey = dockPinnedApp,
+                        pulseToken = dockPulseToken,
+                        columns = layout.columns,
+                        topClearance = contentTopOffset,
+                        bottomClearance = 24.dp,
+                        topFeather = true,
+                        onTapWindow = onFocusWindow,
+                        modifier = Modifier
+                            .offset(x = (HUB_PAD_H + layout.list.x).dp, y = 0.dp)
+                            .size(width = layout.list.w.dp, height = availH),
+                    )
+                    HubLiveDesktop(
+                        state = state,
+                        tvWidthDp = layout.tv.w,
+                        tvHeightDp = layout.tv.h,
+                        cornerRadius = HUB_TV_RADIUS,
+                        halo = halo,
+                        onEnterFullscreen = onEnterFullscreen,
+                        onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                        onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
+                        onReconnect = onReconnect,
+                        onSurfaceReady = onSurfaceReady,
+                        onSurfaceDestroyed = onSurfaceDestroyed,
+                        modifier = Modifier
+                            .offset(
+                                x = (HUB_PAD_H + layout.tv.x).dp,
+                                y = contentTopOffset + layout.tv.y.dp,
+                            )
+                            .size(layout.tv.w.dp, layout.tv.h.dp)
+                            .onGloballyPositioned { tvBounds = it.boundsInRoot() },
+                    )
+                    WideHubTopBar(
+                        state = state,
+                        liveStats = liveStats,
+                        compact = compactBar,
+                        showSpacesPill = showSpacesPill,
+                        canCreateVirtual = canCreateVirtual,
+                        onBackToDevices = onBackToDevices,
+                        onSelectMonitor = onSelectMonitor,
+                        onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                        onCloseVirtualDisplay = onCloseVirtualDisplay,
+                        onToggleOrientation = onToggleOrientation,
+                        modifier = Modifier.align(Alignment.TopStart),
+                    )
+                }
             } else {
-                PortraitHubTopBar(
-                    state = state,
-                    liveStats = liveStats,
-                    onBackToDevices = onBackToDevices,
-                    onToggleOrientation = onToggleOrientation,
-                )
-                if (showSpacesPill) {
-                    Box(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp), contentAlignment = Alignment.Center) {
-                        MonitorSpacesPill(
-                            monitors = state.monitors,
-                            currentIndex = state.currentMonitorIndex,
-                            canCreate = canCreateVirtual,
-                            onSelect = onSelectMonitor,
-                            onOpenCreate = onOpenCreateVirtualDisplay,
-                            onCloseVirtual = onCloseVirtualDisplay,
+                Column(modifier = Modifier.fillMaxSize()) {
+                    PortraitHubTopBar(
+                        state = state,
+                        liveStats = liveStats,
+                        onBackToDevices = onBackToDevices,
+                        onToggleOrientation = onToggleOrientation,
+                    )
+                    if (showSpacesPill) {
+                        Box(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp), contentAlignment = Alignment.Center) {
+                            MonitorSpacesPill(
+                                monitors = state.monitors,
+                                currentIndex = state.currentMonitorIndex,
+                                canCreate = canCreateVirtual,
+                                onSelect = onSelectMonitor,
+                                onOpenCreate = onOpenCreateVirtualDisplay,
+                                onCloseVirtual = onCloseVirtualDisplay,
+                            )
+                        }
+                    }
+
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(start = HUB_PAD_H.dp, end = HUB_PAD_H.dp, top = 4.dp),
+                    ) {
+                        val layout = HubLayout.compute(
+                            w = maxWidth.value,
+                            h = maxHeight.value,
+                            pcRatio = mainRatio,
+                            dockRoom = dockRoom,
+                            forceSide = false,
+                        )
+                        val listBox = DpBox(0f, 0f, layout.list.w, layout.list.y + layout.list.h)
+                        // Isolate glassBackdropSource strictly to the window grid that scrolls
+                        // behind the Dock — never wrap animated HubLiveDesktop inside it.
+                        MissionControlWindowsSection(
+                            windows = orderedWindows,
+                            appIcons = state.appIcons,
+                            windowThumbs = state.windowThumbs,
+                            appWindowCounts = appWindowCounts,
+                            selectedWindowHwnd = state.activeWindow?.hwnd,
+                            pinnedAppKey = dockPinnedApp,
+                            pulseToken = dockPulseToken,
+                            columns = layout.columns,
+                            topClearance = (layout.list.y + 6f).dp,
+                            bottomClearance = stackedBottomClearance,
+                            topFeather = false,
+                            onTapWindow = onFocusWindow,
+                            modifier = Modifier
+                                .offset(listBox.x.dp, listBox.y.dp)
+                                .size(listBox.w.dp, listBox.h.dp)
+                                .glassBackdropSource(glassBackdrop, active = showFloatingDock),
+                        )
+                        HubLiveDesktop(
+                            state = state,
+                            tvWidthDp = layout.tv.w,
+                            tvHeightDp = layout.tv.h,
+                            cornerRadius = HUB_TV_RADIUS,
+                            halo = halo,
+                            onEnterFullscreen = onEnterFullscreen,
+                            onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                            onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
+                            onReconnect = onReconnect,
+                            onSurfaceReady = onSurfaceReady,
+                            onSurfaceDestroyed = onSurfaceDestroyed,
+                            modifier = Modifier
+                                .offset(layout.tv.x.dp, layout.tv.y.dp)
+                                .size(layout.tv.w.dp, layout.tv.h.dp)
+                                .onGloballyPositioned { tvBounds = it.boundsInRoot() },
                         )
                     }
                 }
             }
 
-            BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(start = HUB_PAD_H.dp, end = HUB_PAD_H.dp, top = 4.dp),
-            ) {
-                val layout = HubLayout.compute(
-                    w = maxWidth.value,
-                    h = maxHeight.value,
-                    pcRatio = mainRatio,
-                    dockRoom = dockRoom,
-                    forceSide = sideBySide,
-                )
-                val tvRadius = HUB_TV_RADIUS
-                // Layers, bottom to top: window cards, desktop preview, colour halo (drawn
-                // above the page, so the cards never hide it). Stacked cards scroll up
-                // underneath the preview.
-                val listBox = if (layout.sideBySide) layout.list else DpBox(0f, 0f, layout.list.w, layout.list.y + layout.list.h)
-                MissionControlWindowsSection(
-                    windows = orderedWindows,
-                    appIcons = state.appIcons,
-                    windowThumbs = state.windowThumbs,
-                    appWindowCounts = appWindowCounts,
-                    selectedWindowHwnd = state.activeWindow?.hwnd,
-                    pinnedAppKey = dockPinnedApp,
-                    pulseToken = dockPulseToken,
-                    columns = layout.columns,
-                    topClearance = if (layout.sideBySide) 4.dp else (layout.list.y + 4f).dp,
-                    bottomClearance = bottomClearance,
-                    onTapWindow = onFocusWindow,
-                    modifier = Modifier
-                        .offset(listBox.x.dp, listBox.y.dp)
-                        .size(listBox.w.dp, listBox.h.dp),
-                )
-                HubLiveDesktop(
-                    state = state,
-                    cornerRadius = tvRadius,
-                    onEnterFullscreen = onEnterFullscreen,
-                    onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
-                    onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
-                    onReconnect = onReconnect,
-                    onSurfaceReady = onSurfaceReady,
-                    onSurfaceDestroyed = onSurfaceDestroyed,
-                    modifier = Modifier
-                        .offset(layout.tv.x.dp, layout.tv.y.dp)
-                        .size(layout.tv.w.dp, layout.tv.h.dp)
-                        .onGloballyPositioned { tvBounds = it.boundsInRoot() },
+            // Outer rotating halo + crisp 1.5dp luminous edge ring (drawn only when connected,
+            // outside the glassBackdropSource so the halo's turning never re-blurs the Dock).
+            if (showHalo) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .onGloballyPositioned { haloOrigin = it.positionInRoot() }
+                        .ambientHalo(halo, { tvBounds.translate(-haloOrigin) }, HUB_TV_RADIUS, isDark = c.isDark),
                 )
             }
-        }
 
-        // The halo sits outside the page the dock's glass blurs, so its turning doesn't
-        // make the dock blur the whole page again every frame.
-        Box(
-            Modifier
-                .matchParentSize()
-                .onGloballyPositioned { haloOrigin = it.positionInRoot() }
-                .ambientHalo(halo, { tvBounds.translate(-haloOrigin) }, HUB_TV_RADIUS),
-        )
-
-        // True floating Liquid Glass Dock overlay in BOTH Portrait and Landscape/Tablet
-        if (showFloatingDock) {
-            MacOsFloatingDock(
-                appGroups = appGroups,
-                appIcons = state.appIcons,
-                selectedAppKey = dockPinnedApp,
-                backdrop = glassBackdrop,
-                compact = compactBar || !sideBySide,
-                onSelectAll = { dockPinnedApp = null },
-                onTapApp = { key ->
-                    if (dockPinnedApp == key) {
-                        dockPinnedApp = null
-                    } else {
-                        dockPinnedApp = key
-                        dockPulseToken += 1
-                    }
-                },
-                modifier = Modifier
+            // Floating Liquid Glass Dock with spring `dock-in` entrance:
+            // - Side-by-side: strictly centered directly beneath the left TV (never covers right cards!)
+            // - Stacked: centered at the bottom with 14dp breathing margin
+            val dockContainerMod = if (sideBySide && sideDockW > 0f) {
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = sideDockX.dp)
+                    .width(sideDockW.dp)
+                    .padding(bottom = 10.dp)
+            } else {
+                Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 12.dp)
-                    .padding(bottom = if (compactBar) 8.dp else 10.dp),
-            )
+                    .padding(bottom = 14.dp)
+            }
+            Box(
+                modifier = dockContainerMod,
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                AnimatedVisibility(
+                    visible = showFloatingDock,
+                    enter = fadeIn(tween(240)) +
+                        slideInVertically(
+                            initialOffsetY = { (it * 0.7f).toInt().coerceAtLeast(36) },
+                            animationSpec = spring(dampingRatio = 0.76f, stiffness = 360f),
+                        ) +
+                        scaleIn(
+                            initialScale = 0.92f,
+                            animationSpec = spring(dampingRatio = 0.76f, stiffness = 360f),
+                        ),
+                    exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { it / 2 },
+                ) {
+                    MacOsFloatingDock(
+                        appGroups = appGroups,
+                        appIcons = state.appIcons,
+                        dockIcons = state.dockIcons,
+                        selectedAppKey = dockPinnedApp,
+                        backdrop = if (sideBySide) null else glassBackdrop,
+                        compact = compactDock,
+                        onSelectAll = { dockPinnedApp = null },
+                        onTapApp = { key ->
+                            if (dockPinnedApp == key) {
+                                dockPinnedApp = null
+                            } else {
+                                dockPinnedApp = key
+                                dockPulseToken += 1
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 }
 
 private const val HUB_PAD_H = 14f
-private val HUB_TV_RADIUS = 12.dp
+private val HUB_TV_RADIUS = 14.dp
 
 @Composable
 private fun PortraitHubTopBar(
@@ -360,8 +490,9 @@ private fun PortraitHubTopBar(
     onToggleOrientation: () -> Unit,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     val devName = state.activeDevice?.name ?: "Windows"
-    val connStatus = formatConnectionStatus(state, liveStats.value)
+    val connStatus = formatConnectionStatus(state, liveStats.value, s)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
     Box(
@@ -414,14 +545,18 @@ private fun PortraitHubTopBar(
             }
         }
 
-        FramelessIconButton(
-            icon = Icons.Rounded.ScreenRotation,
-            contentDescription = "切换横竖屏",
-            tint = c.label,
-            iconSize = 19.dp,
+        LiquidNavCircleButton(
             onClick = onToggleOrientation,
+            contentDescription = s.rotateScreen,
             modifier = Modifier.align(Alignment.CenterEnd),
-        )
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ScreenRotation,
+                contentDescription = null,
+                tint = c.label,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -437,20 +572,22 @@ private fun WideHubTopBar(
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onToggleOrientation: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     val devName = state.activeDevice?.name ?: "Windows"
-    val connStatus = formatConnectionStatus(state, liveStats.value)
+    val connStatus = formatConnectionStatus(state, liveStats.value, s)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = if (compact) 42.dp else 46.dp)
+            .heightIn(min = if (compact) 44.dp else 48.dp)
             .padding(
                 start = if (compact) 14.dp else 16.dp,
                 end = if (compact) 14.dp else 16.dp,
-                top = 2.dp,
+                top = 4.dp,
                 bottom = 2.dp,
             ),
         verticalAlignment = Alignment.CenterVertically,
@@ -515,18 +652,24 @@ private fun WideHubTopBar(
 
         Spacer(modifier = Modifier.weight(1f))
 
-        FramelessIconButton(
-            icon = Icons.Rounded.ScreenRotation,
-            contentDescription = "切换横竖屏",
-            tint = c.label,
-            iconSize = 18.dp,
+        LiquidNavCircleButton(
             onClick = onToggleOrientation,
-        )
+            contentDescription = s.rotateScreen,
+            size = if (compact) 34.dp else 36.dp,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ScreenRotation,
+                contentDescription = null,
+                tint = c.label,
+                modifier = Modifier.size(17.dp),
+            )
+        }
     }
 }
 
 /**
  * Compact centered full-rounded pill capsule (`999dp`) for monitors + `＋` create virtual display button.
+ * Features a true gliding elastic selection thumb matching `android.html` `.mons` + `glideAll()`.
  */
 @Composable
 private fun MonitorSpacesPill(
@@ -539,108 +682,303 @@ private fun MonitorSpacesPill(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
+    val density = LocalDensity.current
     val pillShape = RoundedCornerShape(999.dp)
+    val tabBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
+    val activeBounds = tabBounds[currentIndex]
 
-    Row(
+    val thumbLeftPx by animateFloatAsState(
+        targetValue = activeBounds?.first ?: 0f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        label = "monThumbX",
+    )
+    val thumbWidthPx by animateFloatAsState(
+        targetValue = activeBounds?.second ?: 0f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        label = "monThumbW",
+    )
+
+    Box(
         modifier = modifier
             .clip(pillShape)
             .background(c.segTrack)
             .padding(3.dp)
             .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        monitors.forEach { m ->
-            val active = m.index == currentIndex
-            val segMod = if (active) {
-                Modifier
+        if (activeBounds != null && thumbWidthPx > 1f) {
+            val leftDp = with(density) { thumbLeftPx.toDp() }
+            val widthDp = with(density) { thumbWidthPx.toDp() }
+            Box(
+                modifier = Modifier
+                    .offset(x = leftDp)
+                    .width(widthDp)
+                    .height(30.dp)
                     .shadow(
-                        elevation = 2.dp,
+                        elevation = 3.dp,
                         shape = pillShape,
                         ambientColor = Color(0x28000000),
                         spotColor = Color(0x28000000),
                     )
                     .clip(pillShape)
                     .background(c.segThumb)
-            } else {
-                Modifier.clip(pillShape)
-            }
+                    .border(
+                        width = 0.5.dp,
+                        color = if (c.isDark) Color(0x2EFFFFFF) else Color(0x59FFFFFF),
+                        shape = pillShape,
+                    ),
+            )
+        }
 
-            Row(
-                modifier = segMod
-                    .height(30.dp)
-                    .liquidPress(pressedScale = 0.95f) { onSelect(m.index) }
-                    .padding(start = 12.dp, end = if (m.isVirtual && m.id.isNotEmpty()) 6.dp else 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = m.displayTitle,
-                    color = if (active) c.label else c.label2,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            monitors.forEach { m ->
+                val active = m.index == currentIndex
+                val kindLabel = s.monitorKind(m.kind)
+                val textColor by animateColorAsState(
+                    targetValue = if (active) c.label else c.label2,
+                    animationSpec = tween(180),
+                    label = "monTabCol",
                 )
-                if (m.isVirtual && m.kindLabel.isNotEmpty()) {
+
+                Row(
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            tabBounds[m.index] = coords.positionInParent().x to coords.size.width.toFloat()
+                        }
+                        .clip(pillShape)
+                        .height(30.dp)
+                        .liquidPress(pressedScale = 0.94f) { onSelect(m.index) }
+                        .padding(start = 12.dp, end = if (m.isVirtual && m.id.isNotEmpty()) 8.dp else 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
                     Text(
-                        text = m.kindLabel,
-                        color = (if (active) c.label else c.label2).copy(alpha = 0.65f),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Normal,
+                        text = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot),
+                        color = textColor,
+                        style = TextStyle(
+                            fontSize = 12.5.sp,
+                            lineHeight = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
                         maxLines = 1,
                     )
-                }
-                if (m.shortRes.isNotEmpty()) {
-                    Text(
-                        text = m.shortRes,
-                        color = (if (active) c.label else c.label2).copy(alpha = 0.58f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Normal,
-                        maxLines = 1,
-                    )
-                }
-                if (m.isVirtual && m.id.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x1CFFFFFF))
-                            .liquidPress(pressedScale = 0.88f) { onCloseVirtual(m.id) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭虚拟屏",
-                            tint = (if (active) c.label else c.label2).copy(alpha = 0.85f),
-                            modifier = Modifier.size(12.dp),
+                    if (m.isVirtual && kindLabel.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(pillShape)
+                                .background(c.bgField)
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = kindLabel,
+                                color = c.label2,
+                                style = TextStyle(
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                ),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    if (m.shortRes.isNotEmpty()) {
+                        Text(
+                            text = m.shortRes,
+                            color = textColor.copy(alpha = 0.58f),
+                            style = TextStyle(
+                                fontSize = 11.sp,
+                                lineHeight = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                            maxLines = 1,
                         )
+                    }
+                    if (m.isVirtual && m.id.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .size(17.dp)
+                                .clip(CircleShape)
+                                .background(if (c.isDark) Color(0x1CFFFFFF) else Color(0x14000000))
+                                .liquidPress(pressedScale = 0.86f) { onCloseVirtual(m.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = s.closeVirtualDisplay,
+                                tint = textColor.copy(alpha = 0.82f),
+                                modifier = Modifier.size(10.dp),
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        Box(
-            modifier = Modifier
-                .alpha(if (canCreate) 1f else 0.4f)
-                .size(30.dp)
-                .clip(pillShape)
-                .liquidPress(enabled = canCreate, pressedScale = 0.9f, onClick = onOpenCreate),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Add,
-                contentDescription = "新建虚拟屏",
-                tint = c.label2,
-                modifier = Modifier.size(17.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .alpha(if (canCreate) 1f else 0.35f)
+                    .size(30.dp)
+                    .clip(pillShape)
+                    .liquidPress(enabled = canCreate, pressedScale = 0.9f, onClick = onOpenCreate),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = s.createVirtualDisplay,
+                    tint = c.label2,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
         }
+    }
+}
+
+private fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+    val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/**
+ * Exact Kotlin port of `ambientGlowCss(rgb, isDark)` in `android.html`:
+ * - Chroma-gated (`smoothstep(0.08, 0.34, chroma)`): pure white docs & monochrome dark terminals
+ *   yield `Color.Transparent` so the frosted stage stays crystal clean with zero muddy gray wash.
+ * - Colorful scenes produce a theme-safe luminance-clamped radial wash fading gently to 0.
+ */
+private fun computeChromaGatedAmbient(
+    r: Float,
+    g: Float,
+    b: Float,
+    isDark: Boolean,
+): Pair<Color, Color> {
+    val mx = maxOf(r, g, b)
+    val mn = minOf(r, g, b)
+    val chroma = mx - mn
+    val w = smoothstep(0.08f, 0.34f, chroma)
+    if (w <= 0.01f) return Color.Transparent to Color.Transparent
+    val l = (mx + mn) * 0.5f
+    val sRaw = if (chroma > 1e-4f) {
+        if (l > 0.5f) chroma / (2f - mx - mn) else chroma / (mx + mn)
+    } else {
+        0f
+    }
+    val hDeg = when {
+        chroma <= 1e-4f -> 0f
+        mx == r -> (((g - b) / chroma) + if (g < b) 6f else 0f) * 60f
+        mx == g -> (((b - r) / chroma) + 2f) * 60f
+        else -> (((r - g) / chroma) + 4f) * 60f
+    }
+    val s = if (isDark) (sRaw * 0.85f).coerceIn(0.48f, 0.78f) else (sRaw * 0.75f).coerceIn(0.38f, 0.68f)
+    val lum = if (isDark) 0.52f else 0.62f
+    // HSL -> RGB
+    val cVal = (1f - kotlin.math.abs(2f * lum - 1f)) * s
+    val xVal = cVal * (1f - kotlin.math.abs((hDeg / 60f) % 2f - 1f))
+    val mVal = lum - cVal * 0.5f
+    val (rr, gg, bb) = when {
+        hDeg < 60f -> Triple(cVal, xVal, 0f)
+        hDeg < 120f -> Triple(xVal, cVal, 0f)
+        hDeg < 180f -> Triple(0f, cVal, xVal)
+        hDeg < 240f -> Triple(0f, xVal, cVal)
+        hDeg < 300f -> Triple(xVal, 0f, cVal)
+        else -> Triple(cVal, 0f, xVal)
+    }
+    val base = Color(
+        red = (rr + mVal).coerceIn(0f, 1f),
+        green = (gg + mVal).coerceIn(0f, 1f),
+        blue = (bb + mVal).coerceIn(0f, 1f),
+    )
+    val a0 = (if (isDark) 0.36f else 0.25f) * w
+    val a1 = (if (isDark) 0.14f else 0.09f) * w
+    return base.copy(alpha = a0) to base.copy(alpha = a1)
+}
+
+private val PrismSweepColors = intArrayOf(
+    0xFF5AC8FA.toInt(),
+    0xFF0A84FF.toInt(),
+    0xFFBF5AF2.toInt(),
+    0xFFFF375F.toInt(),
+    0xFFFF9F0A.toInt(),
+    0xFF5AC8FA.toInt(),
+)
+
+private const val PRISM_MASK_SCALE = 0.5f
+
+/**
+ * Pre-baked half-res ALPHA_8 elliptical edge mask for `.tv-prism` inside [HubLiveDesktop].
+ * Only the [SweepGradient] local matrix rotates each frame — zero rotated geometry, zero
+ * offscreen compositing layer, zero BlendMode.DstOut, silky edge-only prismatic refraction.
+ */
+private class PrismEdgeCache {
+    private var w = 0f
+    private var h = 0f
+    private var cornerPx = 0f
+    var mask: Bitmap? = null
+        private set
+    val dst = RectF()
+    val matrix = Matrix()
+    var shader: SweepGradient? = null
+        private set
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+    fun release() {
+        mask?.recycle()
+        mask = null
+    }
+
+    fun update(w: Float, h: Float, cornerPx: Float) {
+        if (mask != null && w == this.w && h == this.h && cornerPx == this.cornerPx) return
+        this.w = w
+        this.h = h
+        this.cornerPx = cornerPx
+        val bw = ceil(w * PRISM_MASK_SCALE).toInt().coerceAtLeast(1)
+        val bh = ceil(h * PRISM_MASK_SCALE).toInt().coerceAtLeast(1)
+        mask?.recycle()
+        val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
+        val cv = AndroidCanvas(bmp)
+        cv.scale(PRISM_MASK_SCALE, PRISM_MASK_SCALE)
+        // Smooth elliptical radial fade matching CSS `.tv-prism`:
+        // alpha = 0 across the center (0..42%), soft rise through 72%, full alpha along outer perimeter (78..100%).
+        val radial = RadialGradient(
+            0f,
+            0f,
+            1f,
+            intArrayOf(
+                0x00000000,
+                0x00000000,
+                0x59000000,
+                0xE6000000.toInt(),
+                0xFF000000.toInt(),
+            ),
+            floatArrayOf(0f, 0.42f, 0.72f, 0.90f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+        val radMatrix = Matrix().apply {
+            setScale(w * 0.56f, h * 0.56f)
+            postTranslate(w * 0.5f, h * 0.5f)
+        }
+        radial.setLocalMatrix(radMatrix)
+        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = radial
+        }
+        cv.drawRoundRect(0f, 0f, w, h, cornerPx, cornerPx, maskPaint)
+        mask = bmp
+        dst.set(0f, 0f, w, h)
+        shader = SweepGradient(w * 0.5f, h * 0.5f, PrismSweepColors, null)
+        paint.shader = shader
     }
 }
 
 @Composable
 private fun HubLiveDesktop(
     state: RcUiState,
+    tvWidthDp: Float,
+    tvHeightDp: Float,
     cornerRadius: Dp,
+    halo: HaloState,
     onEnterFullscreen: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
@@ -650,90 +988,293 @@ private fun HubLiveDesktop(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     val isLive = state.sessionPhase == SessionPhase.Connected
     val noDisplay = state.hintCode == HINT_NO_DISPLAY
-    val shape = RoundedCornerShape(cornerRadius)
+    val showPc = state.monitors.isNotEmpty() &&
+        state.sessionPhase != SessionPhase.Connecting &&
+        state.sessionPhase != SessionPhase.WaitingConsent
+    val outerShape = RoundedCornerShape(cornerRadius)
+    val prismCache = remember { PrismEdgeCache() }
+    DisposableEffect(prismCache) {
+        onDispose { prismCache.release() }
+    }
+
+    // Always prefer live decoded stream dimensions so tapping a window on a portrait/ultrawide
+    // monitor immediately transitions into the Scheme 2 Liquid Glass tray even before monitor-tab sync.
+    val activeMon = state.monitors.getOrNull(state.currentMonitorIndex)
+    val picSrcW = when {
+        state.hasFirstFrame && state.streamMeta.width > 0 && state.streamMeta.height > 0 ->
+            state.streamMeta.width.toFloat()
+        activeMon != null && activeMon.width > 0 && activeMon.height > 0 ->
+            activeMon.width.toFloat()
+        else -> tvWidthDp
+    }
+    val picSrcH = when {
+        state.hasFirstFrame && state.streamMeta.width > 0 && state.streamMeta.height > 0 ->
+            state.streamMeta.height.toFloat()
+        activeMon != null && activeMon.width > 0 && activeMon.height > 0 ->
+            activeMon.height.toFloat()
+        else -> tvHeightDp
+    }
+    val stage = remember(tvWidthDp, tvHeightDp, picSrcW, picSrcH, cornerRadius) {
+        HubStageFit.compute(tvWidthDp, tvHeightDp, picSrcW, picSrcH, cornerRadius.value)
+    }
+    val isTray = showPc && stage.tray && !noDisplay
+
+    val animPicX by animateDpAsState(stage.x.dp, tween(300, easing = FastOutSlowInEasing), label = "picX")
+    val animPicY by animateDpAsState(stage.y.dp, tween(300, easing = FastOutSlowInEasing), label = "picY")
+    val animPicW by animateDpAsState(stage.w.dp, tween(300, easing = FastOutSlowInEasing), label = "picW")
+    val animPicH by animateDpAsState(stage.h.dp, tween(300, easing = FastOutSlowInEasing), label = "picH")
+    val animPicR by animateDpAsState(stage.radius.dp, tween(260, easing = FastOutSlowInEasing), label = "picR")
+
+    // Event-driven chroma-gated ambient color sampled on GPU thread ONLY while in tray mode
+    var sampledRgb by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
+    LaunchedEffect(isTray, state.currentMonitorIndex) {
+        if (!isTray) sampledRgb = null
+    }
+    val (targetAmbCenter, targetAmbMid) = remember(sampledRgb, isTray, c.isDark) {
+        val rgb = sampledRgb
+        if (isTray && rgb != null) {
+            computeChromaGatedAmbient(rgb.first, rgb.second, rgb.third, c.isDark)
+        } else {
+            Color.Transparent to Color.Transparent
+        }
+    }
+    val ambCenter by animateColorAsState(targetAmbCenter, tween(360), label = "ambC")
+    val ambMid by animateColorAsState(targetAmbMid, tween(360), label = "ambM")
+
+    val trayFill = if (c.isDark) {
+        Brush.verticalGradient(listOf(Color(0x991C1E2A), Color(0xBD0C0D14)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0x94E0E7F3), Color(0x70ECF0F8)))
+    }
+    val trayRim = if (c.isDark) {
+        Brush.linearGradient(
+            0.0f to Color(0x6BFFFFFF),
+            0.32f to Color(0x1AFFFFFF),
+            0.62f to Color(0x08FFFFFF),
+            1.0f to Color(0x2EFFFFFF),
+        )
+    } else {
+        Brush.linearGradient(
+            0.0f to Color(0xFAFFFFFF),
+            0.35f to Color(0x59FFFFFF),
+            0.65f to Color(0x26FFFFFF),
+            1.0f to Color(0xD1FFFFFF),
+        )
+    }
+    val stageShadow = if (c.isDark) Color(0x94000000) else Color(0x3D14203C)
+    val tvPlainBg = if (c.isDark) Color(0xFF101116) else Color(0xFFDFE4EE)
+    val tvPlainRim = if (c.isDark) Color(0x1FFFFFFF) else Color(0x1A0F172A)
 
     Box(
         modifier = modifier
+            .shadow(
+                elevation = if (c.isDark) 16.dp else 14.dp,
+                shape = outerShape,
+                ambientColor = stageShadow,
+                spotColor = stageShadow,
+            )
             .liquidPress(
                 enabled = isLive && !noDisplay,
                 pressedScale = 0.99f,
                 onClick = onEnterFullscreen,
-            )
-
+            ),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(shape)
-                .background(Color(0xFF111215)),
+                .clip(outerShape)
+                .then(
+                    if (isTray) {
+                        Modifier
+                            .background(trayFill)
+                            .border(0.95.dp, trayRim, outerShape)
+                    } else {
+                        Modifier
+                            .background(tvPlainBg)
+                            .border(if (c.isDark) 0.75.dp else 0.5.dp, tvPlainRim, outerShape)
+                    },
+                ),
         ) {
-            VideoSurface(
-                streamWidth = state.streamMeta.width,
-                streamHeight = state.streamMeta.height,
-                onSurfaceReady = onSurfaceReady,
-                onSurfaceDestroyed = onSurfaceDestroyed,
-                cornerRadius = cornerRadius,
-                outsideColor = c.bg,
-                ambient = true,
-                modifier = Modifier.fillMaxSize(),
-            )
+            // Subtle inner edge prism refraction (`.tv-prism` in android.html) via pre-baked ALPHA_8 mask
+            if (isTray && isLive) {
+                val prismAlpha = if (c.isDark) 0.17f else 0.13f
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    if (w <= 0f || h <= 0f) return@Canvas
+                    prismCache.update(w, h, cornerRadius.toPx())
+                    val mask = prismCache.mask ?: return@Canvas
+                    prismCache.matrix.setRotate(halo.angle.floatValue, w * 0.5f, h * 0.5f)
+                    prismCache.shader?.setLocalMatrix(prismCache.matrix)
+                    prismCache.paint.alpha = (prismAlpha * 255f).roundToInt()
+                    drawContext.canvas.nativeCanvas.drawBitmap(mask, null, prismCache.dst, prismCache.paint)
+                }
+            }
 
-            // Minimal top-right translucent fullscreen affordance (zero visual clutter over desktop)
-            if (isLive && state.hasFirstFrame && !noDisplay) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x7A14151B))
-                        .border(0.6.dp, Color(0x33FFFFFF), CircleShape)
-                        .liquidPress(pressedScale = 0.90f, onClick = onEnterFullscreen),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.OpenInFull,
-                        contentDescription = "进入全屏",
-                        tint = Color(0xE6FFFFFF),
-                        modifier = Modifier.size(13.5.dp),
+            // Chroma-gated ambient wash (`.tv-amb` in android.html)
+            if (isTray && ambCenter.alpha > 0.005f) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            0.0f to ambCenter,
+                            0.52f to ambMid,
+                            0.86f to Color.Transparent,
+                            center = center,
+                            radius = maxOf(size.width, size.height) * 0.55f,
+                        ),
                     )
                 }
             }
 
+            // Floating inner picture container (`.tv-pic`): full-bleed when matched, inset with
+            // optical concentric corners & elevation shadow when mismatched (tray mode).
+            val picShape = RoundedCornerShape(animPicR)
+            val picOutsideColor = if (isTray) {
+                if (c.isDark) Color(0xFF141620) else Color(0xFFE4EAF4)
+            } else {
+                c.bg
+            }
+            Box(
+                modifier = Modifier
+                    .offset(x = animPicX, y = animPicY)
+                    .size(width = animPicW, height = animPicH)
+                    .then(
+                        if (isTray) {
+                            Modifier.shadow(
+                                elevation = 12.dp,
+                                shape = picShape,
+                                ambientColor = if (c.isDark) Color(0xDB000000) else Color(0x47121E3C),
+                                spotColor = if (c.isDark) Color(0xDB000000) else Color(0x47121E3C),
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clip(picShape),
+            ) {
+                VideoSurface(
+                    streamWidth = state.streamMeta.width,
+                    streamHeight = state.streamMeta.height,
+                    onSurfaceReady = onSurfaceReady,
+                    onSurfaceDestroyed = onSurfaceDestroyed,
+                    cornerRadius = animPicR,
+                    outsideColor = picOutsideColor,
+                    ambient = false,
+                    sampleColor = isTray && isLive && state.hasFirstFrame,
+                    onDominantColor = { r, g, b ->
+                        val prev = sampledRgb
+                        if (prev == null ||
+                            abs(prev.first - r) > 0.025f ||
+                            abs(prev.second - g) > 0.025f ||
+                            abs(prev.third - b) > 0.025f
+                        ) {
+                            sampledRgb = Triple(r, g, b)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (isTray) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .border(
+                                width = if (c.isDark) 0.75.dp else 0.55.dp,
+                                color = if (c.isDark) Color(0x2EFFFFFF) else Color(0x210F172A),
+                                shape = picShape,
+                            ),
+                    )
+                }
+            }
+
+            // Bottom-right translucent glass "进入全屏" pill matching android.html `.tv-full`
+            if (isLive && state.hasFirstFrame && !noDisplay) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .shadow(
+                            elevation = 8.dp,
+                            shape = RoundedCornerShape(999.dp),
+                            ambientColor = Color(0x4D000000),
+                            spotColor = Color(0x4D000000),
+                        )
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xA314161C))
+                        .border(0.75.dp, Color(0x3DFFFFFF), RoundedCornerShape(999.dp))
+                        .liquidPress(pressedScale = 0.92f, onClick = onEnterFullscreen)
+                        .padding(start = 10.dp, end = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInFull,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = s.hubEnterFullscreen,
+                        color = Color.White,
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // Theme-aware frosted overlay (`.tv-over` in android.html: light bright frost / dark obsidian frost)
             val showOverlay = !isLive || !state.hasFirstFrame || state.hintCode != 0
+            val overBg = if (c.isDark) Color(0xD10C0D12) else Color(0xDBF4F6FB)
+            val overInk = if (c.isDark) Color.White else Color(0xFF1D1D1F)
+            val overPillBg = if (c.isDark) Color(0x24FFFFFF) else Color(0xE0FFFFFF)
+            val overPillBorder = if (c.isDark) Color(0x3DFFFFFF) else Color(0x10000000)
+
             AnimatedVisibility(
                 visible = showOverlay,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(tween(240)),
+                exit = fadeOut(tween(200)),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xC80D0D10)),
+                        .background(overBg),
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.padding(horizontal = 24.dp),
                     ) {
                         when (state.sessionPhase) {
                             SessionPhase.Connecting, SessionPhase.WaitingConsent -> {
-                                SubtleGlassRing(size = 54.dp) {
+                                SubtleGlassRing(size = 58.dp, lightSurface = !c.isDark) {
                                     Icon(
                                         imageVector = Icons.Outlined.DesktopWindows,
                                         contentDescription = null,
-                                        tint = Color(0xCCFFFFFF),
-                                        modifier = Modifier.size(20.dp),
+                                        tint = overInk.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(22.dp),
                                     )
                                 }
                                 Text(
-                                    text = state.sessionMessage.ifEmpty { "正在连接…" },
-                                    color = Color.White,
-                                    fontSize = 13.sp,
+                                    text = state.sessionMessage.ifEmpty {
+                                        if (state.sessionPhase == SessionPhase.WaitingConsent) {
+                                            s.hubWaitingConsent
+                                        } else {
+                                            s.hubConnecting
+                                        }
+                                    },
+                                    color = overInk,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
                                 )
                             }
 
@@ -749,17 +1290,18 @@ private fun HubLiveDesktop(
                                 } else if (state.hintCode != 0) {
                                     Text(
                                         text = state.hintMessage,
-                                        color = c.warn,
-                                        fontSize = 13.sp,
+                                        color = c.warnText,
+                                        fontSize = 13.5.sp,
                                     )
                                 } else {
-                                    SubtleGlassRing(size = 50.dp) {
-                                        StatusDot(color = c.green, size = 7.dp)
+                                    SubtleGlassRing(size = 58.dp, lightSurface = !c.isDark) {
+                                        StatusDot(color = c.green, breathing = true, size = 11.dp)
                                     }
                                     Text(
-                                        text = "正在加载画面…",
-                                        color = Color(0xB3FFFFFF),
-                                        fontSize = 12.sp,
+                                        text = s.hubLoadingFrame,
+                                        color = overInk.copy(alpha = 0.78f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
                                     )
                                 }
                             }
@@ -767,40 +1309,47 @@ private fun HubLiveDesktop(
                             SessionPhase.Paused -> {
                                 Text(
                                     text = state.sessionMessage,
-                                    color = c.warn,
-                                    fontSize = 13.sp,
+                                    color = c.warnText,
+                                    fontSize = 13.5.sp,
                                 )
                             }
 
                             SessionPhase.Disconnected, SessionPhase.Error -> {
                                 Text(
-                                    text = state.sessionMessage.ifEmpty { "连接已断开" },
-                                    color = c.red,
-                                    fontSize = 13.sp,
+                                    text = state.sessionMessage.ifEmpty { s.hubDisconnected },
+                                    color = c.redText,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
-                                FloatingGlass(
-                                    cornerRadius = 999.dp,
-                                    darkOverlay = true,
-                                    modifier = Modifier.liquidPress(pressedScale = 0.94f, onClick = onReconnect),
+                                Row(
+                                    modifier = Modifier
+                                        .shadow(
+                                            elevation = 6.dp,
+                                            shape = RoundedCornerShape(999.dp),
+                                            ambientColor = Color(0x2E141E3C),
+                                            spotColor = Color(0x2E141E3C),
+                                        )
+                                        .height(32.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(overPillBg)
+                                        .border(0.75.dp, overPillBorder, RoundedCornerShape(999.dp))
+                                        .liquidPress(pressedScale = 0.93f, onClick = onReconnect)
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Refresh,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Text(
-                                            text = "重新连接",
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = overInk,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = s.hubReconnect,
+                                        color = overInk,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                 }
                             }
 
@@ -829,10 +1378,12 @@ private fun MissionControlWindowsSection(
     columns: Int,
     topClearance: Dp,
     bottomClearance: Dp,
+    topFeather: Boolean = false,
     onTapWindow: (RunningWindowItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     val gridState = rememberLazyGridState()
     val compact = false
 
@@ -842,7 +1393,31 @@ private fun MissionControlWindowsSection(
         }
     }
 
-    Box(modifier = modifier) {
+    val featherModifier = if (topFeather) {
+        Modifier
+            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+            .drawWithContent {
+                drawContent()
+                val fadePx = 28.dp.toPx().coerceAtMost(size.height * 0.2f)
+                if (fadePx > 1f) {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.5f to Color(0x99000000),
+                            1.0f to Color.Black,
+                            startY = 0f,
+                            endY = fadePx,
+                        ),
+                        size = Size(size.width, fadePx),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            }
+    } else {
+        Modifier
+    }
+
+    Box(modifier = modifier.then(featherModifier)) {
         if (windows.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -854,7 +1429,7 @@ private fun MissionControlWindowsSection(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "等待同步运行中窗口（点上方画面直接进入桌面）",
+                    text = s.hubWaitingWindows,
                     color = c.label3,
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
@@ -940,84 +1515,83 @@ private fun WindowThumbCard(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     val style = remember(window.appKey) { appVisualFor(window.appKey) }
-    val cardRadius = if (compact) 13.dp else 15.dp
+    val cardRadius = 16.dp
     val cardShape = RoundedCornerShape(cardRadius)
     val subtitle = remember(window.title, window.appName) {
         cleanWindowSubtitle(window.title, window.appName)
     }
-    val displayApp = window.appName.ifEmpty { window.title.ifEmpty { "窗口" } }
+    val displayApp = window.appName.ifEmpty { window.title.ifEmpty { if (s.isEn) "Window" else "窗口" } }
 
-    // Tactile pop + luminous cyan-blue rim flash when floated to top via Dock tap
+    // Pure HTML `.card.pop` spring bounce when floated via Dock (`0.96 -> 1.035 -> 1.0`) — zero extraneous blue wash
     val popScale = remember { Animatable(1f) }
-    val glowAlpha = remember { Animatable(0f) }
-
     LaunchedEffect(pinned, pulseToken) {
         if (pinned && pulseToken > 0) {
-            coroutineScope {
-                launch {
-                    popScale.snapTo(0.95f)
-                    popScale.animateTo(
-                        targetValue = 1.045f,
-                        animationSpec = spring(
-                            dampingRatio = 0.52f,
-                            stiffness = Spring.StiffnessMedium,
-                        ),
-                    )
-                    popScale.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
-                    )
-                }
-                launch {
-                    glowAlpha.snapTo(1f)
-                    glowAlpha.animateTo(
-                        targetValue = 0.45f,
-                        animationSpec = tween(durationMillis = 680),
-                    )
-                }
-            }
-        } else if (!pinned) {
-            glowAlpha.animateTo(0f, animationSpec = tween(220))
+            popScale.snapTo(0.96f)
+            popScale.animateTo(
+                targetValue = 1.035f,
+                animationSpec = spring(dampingRatio = 0.52f, stiffness = Spring.StiffnessMedium),
+            )
+            popScale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+            )
         }
     }
 
-    val glow = glowAlpha.value
-    val borderWidth = when {
-        selected -> 2.dp
-        glow > 0.05f -> (0.75f + 1.35f * glow).dp
-        else -> 0.75.dp
-    }
-    val borderColor = when {
-        selected -> Color(0xFF0A84FF)
-        glow > 0.05f -> Color(0xFF0A84FF).copy(alpha = (0.35f + 0.65f * glow).coerceIn(0f, 1f))
-        c.isDark -> Color(0x24FFFFFF)
-        else -> Color(0x18000000)
-    }
-
-    Column(
+    val borderWidth by animateDpAsState(
+        targetValue = if (selected) 2.dp else 0.75.dp,
+        animationSpec = tween(200),
+        label = "cardRimW",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            selected -> c.accent
+            c.isDark -> Color(0x1FFFFFFF)
+            else -> Color(0x14000000)
+        },
+        animationSpec = tween(200),
+        label = "cardRimC",
+    )
+    // Outer 3dp soft selection halo (`0 0 0 3px var(--accent-tint)` in android.html `.card.sel`)
+    // drawn outside the card bounds so selecting never shrinks or shifts the card geometry.
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .scale(popScale.value)
-            .liquidPress(pressedScale = 0.965f, onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .liquidPress(pressedScale = 0.96f, onClick = onClick)
+            .drawBehind {
+                if (selected) {
+                    val spread = 3.dp.toPx()
+                    val r = (cardRadius + 3.dp).toPx()
+                    drawRoundRect(
+                        color = c.accentTint,
+                        topLeft = Offset(-spread, -spread),
+                        size = Size(size.width + spread * 2f, size.height + spread * 2f),
+                        cornerRadius = CornerRadius(r, r),
+                    )
+                }
+            },
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 10.8f)
+                .shadow(
+                    elevation = if (selected) 11.dp else 7.dp,
+                    shape = cardShape,
+                    ambientColor = if (selected) Color(0x73000000) else Color(0x5E000000),
+                    spotColor = if (selected) Color(0x73000000) else Color(0x5E000000),
+                )
                 .clip(cardShape)
-                .background(if (c.isDark) Color(0xFF15171E) else Color(0xFFE9EBEF))
+                .background(if (c.isDark) Color(0xFF15161B) else Color(0xFFE9EBEF))
                 .border(
                     width = borderWidth,
                     color = borderColor,
                     shape = cardShape,
                 ),
         ) {
-            // Thumbnail or soft app-tinted radial glow backdrop (minimized / loading)
             if (thumb != null) {
                 Image(
                     bitmap = thumb,
@@ -1026,10 +1600,10 @@ private fun WindowThumbCard(
                     alignment = Alignment.TopCenter,
                     modifier = Modifier
                         .fillMaxSize()
-                        .alpha(if (window.minimized) 0.62f else 1f),
+                        .alpha(if (window.minimized) 0.6f else 1f),
                 )
             } else {
-                val baseBg = if (c.isDark) Color(0xFF15171F) else Color(0xFFECEEF3)
+                val baseBg = if (c.isDark) Color(0xFF15161B) else Color(0xFFECEEF3)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1079,68 +1653,101 @@ private fun WindowThumbCard(
                 }
             }
 
-            // Minimal top-right status pill when minimized
+            // Minimal top-right badge when minimized (`.card .minb`)
             if (window.minimized) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
+                        .padding(7.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x99121318))
-                        .border(0.5.dp, Color(0x28FFFFFF), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 6.5.dp, vertical = 2.dp),
+                        .background(Color(0x85000000))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = "已最小化",
-                        color = Color(0xCCFFFFFF),
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Medium,
+                        text = s.hubMinimized,
+                        color = Color.White,
+                        style = TextStyle(
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
                     )
                 }
             }
 
-            // Luminous flash sheen when popped to top from Dock
-            if (glow > 0.46f) {
-                val sheenAlpha = ((glow - 0.45f) / 0.55f * 0.24f).coerceIn(0f, 0.24f)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color(0xFF0A84FF).copy(alpha = sheenAlpha),
-                                    Color(0xFF0A84FF).copy(alpha = sheenAlpha * 0.45f),
-                                ),
-                            ),
-                        ),
-                )
-            }
-
-            // Bottom progressive scrim ensuring crystal-clear frosted pill contrast on light or dark windows
+            // Bottom progressive scrim matching `.card .scrimb` (`height: 42%`, `rgba(0,0,0,.58)`)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .fillMaxHeight(0.32f)
+                    .fillMaxHeight(0.42f)
                     .background(
                         Brush.verticalGradient(
                             0.0f to Color.Transparent,
-                            1.0f to Color(0x38000000),
+                            1.0f to Color(0x94000000),
                         ),
                     ),
             )
 
-            // Floating frosted glass pill tag: [16dp icon] AppName · shortTitle
+            // Centered glass cue pill on selected non-minimized card (`.card .go-cue`, top 44%, spring `cue-in`)
+            AnimatedVisibility(
+                visible = selected && !window.minimized,
+                enter = fadeIn(tween(150)) + scaleIn(
+                    initialScale = 0.82f,
+                    animationSpec = spring(dampingRatio = 0.62f, stiffness = 460f),
+                ),
+                exit = fadeOut(tween(110)) + scaleOut(targetScale = 0.88f, animationSpec = tween(110)),
+                modifier = Modifier.align(BiasAlignment(0f, -0.12f)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .shadow(
+                            elevation = 8.dp,
+                            shape = RoundedCornerShape(999.dp),
+                            ambientColor = Color(0x6B000000),
+                            spotColor = Color(0x6B000000),
+                        )
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xB814161C))
+                        .border(0.75.dp, Color(0x47FFFFFF), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInFull,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(12.5.dp),
+                    )
+                    Text(
+                        text = s.hubTapFullscreen,
+                        color = Color.White,
+                        style = TextStyle(
+                            fontSize = 11.5.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // Crisp balanced bottom pill matching `.card .lab span` (exact 22dp height, 13dp icon, zero font padding drift)
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(horizontal = 7.dp, vertical = 7.dp)
+                    .padding(6.dp)
+                    .height(22.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xAB181A22))
-                    .border(0.6.dp, Color(0x30FFFFFF), RoundedCornerShape(999.dp))
-                    .padding(start = 5.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    .background(Color(0xA816181E))
+                    .border(0.75.dp, Color(0x2EFFFFFF), RoundedCornerShape(999.dp))
+                    .padding(start = 5.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (realIcon != null) {
                     Image(
@@ -1148,14 +1755,14 @@ private fun WindowThumbCard(
                         contentDescription = displayApp,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(16.dp)
-                            .clip(RoundedCornerShape(4.dp)),
+                            .size(13.dp)
+                            .clip(RoundedCornerShape(3.5.dp)),
                     )
                 } else {
                     Box(
                         modifier = Modifier
-                            .size(16.dp)
-                            .clip(RoundedCornerShape(4.dp))
+                            .size(13.dp)
+                            .clip(RoundedCornerShape(3.5.dp))
                             .background(Brush.verticalGradient(listOf(style.topColor, style.bottomColor))),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1163,7 +1770,7 @@ private fun WindowThumbCard(
                             imageVector = style.icon,
                             contentDescription = null,
                             tint = Color.White,
-                            modifier = Modifier.size(10.dp),
+                            modifier = Modifier.size(8.5.dp),
                         )
                     }
                 }
@@ -1174,10 +1781,8 @@ private fun WindowThumbCard(
                             append(displayApp)
                         }
                         if (subtitle.isNotEmpty()) {
-                            withStyle(SpanStyle(color = Color(0x66FFFFFF))) {
+                            withStyle(SpanStyle(color = Color(0xB8FFFFFF), fontWeight = FontWeight.Normal)) {
                                 append(" · ")
-                            }
-                            withStyle(SpanStyle(color = Color(0xD0FFFFFF), fontWeight = FontWeight.Normal)) {
                                 append(subtitle)
                             }
                         }
@@ -1186,7 +1791,11 @@ private fun WindowThumbCard(
 
                 Text(
                     text = pillText,
-                    fontSize = if (compact) 10.5.sp else 11.sp,
+                    style = TextStyle(
+                        fontSize = 10.5.sp,
+                        lineHeight = 13.sp,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1195,13 +1804,21 @@ private fun WindowThumbCard(
     }
 }
 
+private val DOCK_HEADROOM = 16.dp
+
 /**
- * 1:1 HTML .mac-dock: centered floating Liquid Glass dock with "全部" + running app icons.
+ * True Apple macOS / Liquid Glass floating Dock:
+ * - FloatingGlass sits strictly as the bottom background tray while icons enjoy 16dp of unclipped
+ *   top headroom (including inside the horizontal scroll viewport) so spring-bouncing icons pop
+ *   proudly above the Dock rim.
+ * - Elastic rubbery press-down squish ("pinch") + 3-phase spring launch + immediate neighbor wave.
+ * - Theme-distinct Launchpad "All Apps" icon and optically normalized full-bleed / squircle app tiles.
  */
 @Composable
 private fun MacOsFloatingDock(
     appGroups: List<DockAppGroup>,
     appIcons: Map<String, ImageBitmap>,
+    dockIcons: Map<String, DockIconAsset>,
     selectedAppKey: String?,
     backdrop: GlassBackdrop?,
     compact: Boolean,
@@ -1210,70 +1827,153 @@ private fun MacOsFloatingDock(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val tileSize = if (compact) 38.dp else 48.dp
-    val iconRadius = if (compact) 10.dp else 13.dp
-    val dockRadius = if (compact) 19.dp else 24.dp
+    val s = RcL10n.current
+    val tileSize = if (compact) 38.dp else 46.dp
+    val iconRadius = if (compact) 11.dp else 13.dp
+    val dockRadius = if (compact) 21.dp else 26.dp
+    val gap = if (compact) 6.dp else 8.dp
+    val padH = if (compact) 8.dp else 10.dp
+    val padTop = if (compact) 7.dp else 8.dp
+    val padBottom = if (compact) 5.dp else 6.dp
+    val headroomTop = DOCK_HEADROOM + padTop
 
-    FloatingGlass(
-        cornerRadius = dockRadius,
-        darkOverlay = false,
-        elevation = 12.dp,
-        backdrop = backdrop,
+    // Dock-wide tap wave: index 0 = "All", indices 1..n = apps
+    var waveIndex by remember { mutableIntStateOf(-1) }
+    var waveToken by remember { mutableIntStateOf(0) }
+
+    Box(
         modifier = modifier,
+        contentAlignment = Alignment.BottomCenter,
     ) {
+        // Bottom Liquid Glass tray (leaves DOCK_HEADROOM unclipped above for bouncing icons)
+        FloatingGlass(
+            cornerRadius = dockRadius,
+            darkOverlay = false,
+            elevation = 14.dp,
+            backdrop = backdrop,
+            modifier = Modifier
+                .matchParentSize()
+                .padding(top = DOCK_HEADROOM),
+        ) {}
+
         Row(
             modifier = Modifier.padding(
-                start = if (compact) 9.dp else 10.dp,
-                end = if (compact) 9.dp else 10.dp,
-                top = if (compact) 5.dp else 7.dp,
-                bottom = if (compact) 4.dp else 6.dp,
+                start = padH,
+                end = padH,
+                bottom = padBottom,
             ),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Bottom,
         ) {
-            // Leftmost "全部" (All windows) icon
             DockItemTile(
                 size = tileSize,
                 radius = iconRadius,
-                label = "全部",
+                headroomTop = headroomTop,
+                label = s.hubAllApps,
+                dockAsset = null,
                 realIcon = null,
-                fallbackIcon = Icons.Rounded.GridView,
+                fallbackStyle = null,
                 isAllButton = true,
-                iconGlyphSize = if (compact) 18.dp else 20.dp,
-                badgeCount = 0,
+                iconGlyphSize = if (compact) 19.dp else 22.dp,
                 selected = selectedAppKey == null,
-                onClick = onSelectAll,
+                itemIndex = 0,
+                waveIndex = waveIndex,
+                waveToken = waveToken,
+                onClick = {
+                    waveIndex = 0
+                    waveToken += 1
+                    onSelectAll()
+                },
             )
 
             if (appGroups.isNotEmpty()) {
+                // Vertical separator aligned cleanly with the bottom Dock glass tray
                 Box(
                     modifier = Modifier
-                        .padding(start = 7.dp, end = 7.dp, top = 4.dp, bottom = 5.dp)
+                        .padding(
+                            start = gap,
+                            end = (gap - 3.dp).coerceAtLeast(1.dp),
+                            bottom = if (compact) 11.dp else 12.dp,
+                        )
                         .width(1.dp)
-                        .height(if (compact) 22.dp else 28.dp)
-                        .background(c.dockSep),
+                        .height(if (compact) 26.dp else 32.dp)
+                        .background(c.label.copy(alpha = 0.16f)),
                 )
 
+                val dockScroll = rememberScrollState()
+                val fadeRight = dockScroll.canScrollForward
+                val fadeLeft = dockScroll.canScrollBackward
+                val needsFade = fadeLeft || fadeRight
                 Row(
                     modifier = Modifier
                         .weight(1f, fill = false)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    appGroups.forEach { g ->
-                        val style = appVisualFor(g.appKey)
-                        DockItemTile(
-                            size = tileSize,
-                            radius = iconRadius,
-                            label = g.appName,
-                            realIcon = appIcons[g.appKey],
-                            fallbackIcon = style.icon,
-                            isAllButton = false,
-                            iconGlyphSize = if (compact) 18.dp else 20.dp,
-                            badgeCount = if (g.count > 1) g.count else 0,
-                            selected = selectedAppKey == g.appKey,
-                            onClick = { onTapApp(g.appKey) },
+                        .then(
+                            if (needsFade) {
+                                Modifier
+                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                    .drawWithContent {
+                                        drawContent()
+                                        val edgePx = 16.dp.toPx().coerceAtMost(size.width * 0.18f)
+                                        if (fadeRight && edgePx > 1f) {
+                                            drawRect(
+                                                brush = Brush.horizontalGradient(
+                                                    0.0f to Color.Black,
+                                                    1.0f to Color.Transparent,
+                                                    startX = size.width - edgePx,
+                                                    endX = size.width,
+                                                ),
+                                                topLeft = Offset(size.width - edgePx, 0f),
+                                                size = Size(edgePx, size.height),
+                                                blendMode = BlendMode.DstIn,
+                                            )
+                                        }
+                                        if (fadeLeft && edgePx > 1f) {
+                                            drawRect(
+                                                brush = Brush.horizontalGradient(
+                                                    0.0f to Color.Transparent,
+                                                    1.0f to Color.Black,
+                                                    startX = 0f,
+                                                    endX = edgePx,
+                                                ),
+                                                topLeft = Offset.Zero,
+                                                size = Size(edgePx, size.height),
+                                                blendMode = BlendMode.DstIn,
+                                            )
+                                        }
+                                    }
+                            } else {
+                                Modifier
+                            },
                         )
+                        .horizontalScroll(dockScroll)
+                        .padding(start = 3.dp, end = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    appGroups.forEachIndexed { idx, g ->
+                        key(g.appKey) {
+                            val style = remember(g.appKey) { appVisualFor(g.appKey) }
+                            val itemIdx = idx + 1
+                            DockItemTile(
+                                size = tileSize,
+                                radius = iconRadius,
+                                headroomTop = headroomTop,
+                                label = g.appName,
+                                dockAsset = dockIcons[g.appKey],
+                                realIcon = appIcons[g.appKey],
+                                fallbackStyle = style,
+                                isAllButton = false,
+                                iconGlyphSize = if (compact) 18.dp else 20.dp,
+                                selected = selectedAppKey == g.appKey,
+                                itemIndex = itemIdx,
+                                waveIndex = waveIndex,
+                                waveToken = waveToken,
+                                onClick = {
+                                    waveIndex = itemIdx
+                                    waveToken += 1
+                                    onTapApp(g.appKey)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -1282,79 +1982,283 @@ private fun MacOsFloatingDock(
 }
 
 @Composable
+private fun LaunchpadGridIcon(
+    isDark: Boolean,
+    size: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val brush = if (isDark) {
+        Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFDDE1EB)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xFF2D2E33), Color(0xFF141518)))
+    }
+    Canvas(modifier = modifier.size(size)) {
+        val u = this.size.minDimension / 24f
+        val sq = Size(6.5f * u, 6.5f * u)
+        val cr = CornerRadius(1.7f * u, 1.7f * u)
+        drawRoundRect(brush = brush, topLeft = Offset(4f * u, 4f * u), size = sq, cornerRadius = cr)
+        drawRoundRect(brush = brush, topLeft = Offset(13.5f * u, 4f * u), size = sq, cornerRadius = cr)
+        drawRoundRect(brush = brush, topLeft = Offset(4f * u, 13.5f * u), size = sq, cornerRadius = cr)
+        drawRoundRect(brush = brush, topLeft = Offset(13.5f * u, 13.5f * u), size = sq, cornerRadius = cr)
+    }
+}
+
+@Composable
 private fun DockItemTile(
     size: Dp,
     radius: Dp,
+    headroomTop: Dp,
     label: String,
+    dockAsset: DockIconAsset?,
     realIcon: ImageBitmap?,
-    fallbackIcon: ImageVector,
+    fallbackStyle: AppVisualStyle?,
     isAllButton: Boolean,
     iconGlyphSize: Dp,
-    badgeCount: Int,
     selected: Boolean,
+    itemIndex: Int,
+    waveIndex: Int,
+    waveToken: Int,
     onClick: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    // macOS Dock feel: the chosen app lifts a little and its dot lights up; no outlines, no counters.
-    val liftY by animateDpAsState(targetValue = if (selected) (-3).dp else 0.dp, label = "dockLift")
-    val dotAlpha by animateFloatAsState(targetValue = if (selected) 0.95f else 0.32f, label = "dockDotA")
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+
+    // Subtle tactile haptic right when the finger pinches down
+    LaunchedEffect(pressed) {
+        if (pressed) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    // Finger press-down rubbery pinch/squish (applied ONLY to the icon tile)
+    val pressSX by animateFloatAsState(
+        targetValue = if (pressed) 1.07f else 1f,
+        animationSpec = if (pressed) {
+            tween(65, easing = FastOutSlowInEasing)
+        } else {
+            spring(dampingRatio = 0.78f, stiffness = 580f)
+        },
+        label = "dockPressSX",
+    )
+    val pressSY by animateFloatAsState(
+        targetValue = if (pressed) 0.82f else 1f,
+        animationSpec = if (pressed) {
+            tween(65, easing = FastOutSlowInEasing)
+        } else {
+            spring(dampingRatio = 0.78f, stiffness = 580f)
+        },
+        label = "dockPressSY",
+    )
+    val pressYDp by animateFloatAsState(
+        targetValue = if (pressed) 2.5f else 0f,
+        animationSpec = if (pressed) {
+            tween(65, easing = FastOutSlowInEasing)
+        } else {
+            spring(dampingRatio = 0.78f, stiffness = 580f)
+        },
+        label = "dockPressY",
+    )
+
+    // Tap release 3-phase macOS bounce + companion neighbor wave
+    var bounceToken by remember { mutableIntStateOf(0) }
+    val waveLatch = remember { IntArray(2) } // [0] = lastSeenWaveToken, [1] = activeNeighborTrigger
+    if (waveToken != waveLatch[0]) {
+        waveLatch[0] = waveToken
+        if (waveToken > 0 && waveIndex >= 0 && abs(itemIndex - waveIndex) == 1) {
+            waveLatch[1] = waveToken
+        }
+    }
+    val neighborTrigger = waveLatch[1]
+    val lastBounceRun = remember { IntArray(1) }
+
+    val jumpYDp = remember { Animatable(0f) }
+    val bounceSX = remember { Animatable(1f) }
+    val bounceSY = remember { Animatable(1f) }
+
+    LaunchedEffect(bounceToken, neighborTrigger) {
+        val runSelf = bounceToken > 0 && bounceToken != lastBounceRun[0]
+        if (runSelf) {
+            lastBounceRun[0] = bounceToken
+            // Phase 1: Spring UP & magnify
+            coroutineScope {
+                launch { jumpYDp.animateTo(-10f, tween(115, easing = FastOutSlowInEasing)) }
+                launch { bounceSX.animateTo(1.10f, tween(115, easing = FastOutSlowInEasing)) }
+                launch { bounceSY.animateTo(1.18f, tween(115, easing = FastOutSlowInEasing)) }
+            }
+            // Phase 2: Elastic soft landing squish
+            coroutineScope {
+                launch { jumpYDp.animateTo(1.5f, tween(95, easing = FastOutSlowInEasing)) }
+                launch { bounceSX.animateTo(1.06f, tween(95, easing = FastOutSlowInEasing)) }
+                launch { bounceSY.animateTo(0.92f, tween(95, easing = FastOutSlowInEasing)) }
+            }
+            // Phase 3: Spring settle back to rest
+            val settle = spring<Float>(dampingRatio = 0.50f, stiffness = 420f)
+            coroutineScope {
+                launch { jumpYDp.animateTo(0f, settle) }
+                launch { bounceSX.animateTo(1f, settle) }
+                launch { bounceSY.animateTo(1f, settle) }
+            }
+        } else if (neighborTrigger > 0) {
+            // Companion macOS Dock wave for immediate left/right neighbors
+            coroutineScope {
+                launch { jumpYDp.animateTo(-3.5f, tween(110, easing = FastOutSlowInEasing)) }
+                launch { bounceSX.animateTo(1.07f, tween(110, easing = FastOutSlowInEasing)) }
+                launch { bounceSY.animateTo(1.07f, tween(110, easing = FastOutSlowInEasing)) }
+            }
+            val waveSettle = spring<Float>(dampingRatio = 0.54f, stiffness = 400f)
+            coroutineScope {
+                launch { jumpYDp.animateTo(0f, waveSettle) }
+                launch { bounceSX.animateTo(1f, waveSettle) }
+                launch { bounceSY.animateTo(1f, waveSettle) }
+            }
+        }
+    }
+
+    val dotAlpha by animateFloatAsState(
+        targetValue = if (selected) 0.95f else 0.28f,
+        animationSpec = tween(220),
+        label = "dockDotA",
+    )
+
     val shape = RoundedCornerShape(radius)
-    val squircleBacking = if (c.isDark) Color(0x14FFFFFF) else Color(0x0F000000)
+    val shadowColor = if (c.isDark) Color(0x7A000000) else Color(0x3819243E)
+    val isFullBleed = !isAllButton && dockAsset != null && dockAsset.isFullBleed
+
+    val tileBackground: Brush? = when {
+        isAllButton -> if (c.isDark) {
+            Brush.verticalGradient(listOf(Color(0xFF424652), Color(0xFF20222B)))
+        } else {
+            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFE4EAF4)))
+        }
+        isFullBleed -> null
+        dockAsset != null -> if (c.isDark) {
+            if (dockAsset.isDarkGlyph) {
+                Brush.verticalGradient(listOf(Color(0xFF3F4354), Color(0xFF2C2F3D)))
+            } else {
+                Brush.verticalGradient(listOf(Color(0xFF2B2E39), Color(0xFF1C1E27)))
+            }
+        } else {
+            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFF1F4FA)))
+        }
+        realIcon != null -> if (c.isDark) {
+            Brush.verticalGradient(listOf(Color(0xFF2B2E39), Color(0xFF1C1E27)))
+        } else {
+            Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFF1F4FA)))
+        }
+        fallbackStyle != null -> Brush.verticalGradient(
+            listOf(fallbackStyle.topColor, fallbackStyle.bottomColor),
+        )
+        else -> Brush.verticalGradient(listOf(Color(0xFF434752), Color(0xFF2A2D35)))
+    }
+
+    val tileRimColor = when {
+        isAllButton -> if (c.isDark) Color(0x30FFFFFF) else Color(0x1C0F172A)
+        isFullBleed -> if (c.isDark) Color(0x28FFFFFF) else Color(0x180F172A)
+        dockAsset != null || realIcon != null -> if (c.isDark) Color(0x28FFFFFF) else Color(0x160F172A)
+        else -> if (c.isDark) Color(0x2EFFFFFF) else Color(0x1F0F172A)
+    }
+    val tileRimWidth = if (isFullBleed) 0.5.dp else 0.55.dp
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier
-            .padding(top = 4.dp)
-            .offset(y = liftY)
-            .liquidPress(pressedScale = 0.90f, onClick = onClick),
+            // Headroom padding sits OUTSIDE clickable so transparent air above the Dock
+            // stays pass-through while expanding the horizontalScroll viewport upwards.
+            .padding(top = headroomTop)
+            .semantics { contentDescription = label }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+            ) {
+                bounceToken += 1
+                onClick()
+            },
     ) {
-        Box {
-            val tileMod = Modifier
+        Box(
+            modifier = Modifier
                 .size(size)
-                .clip(shape)
-                .let { base ->
-                    when {
-                        isAllButton -> base.background(Brush.verticalGradient(listOf(Color(0xFF434752), Color(0xFF2A2D35))))
-                        realIcon != null -> base.background(Color.Transparent)
-                        else -> base.background(squircleBacking)
-                    }
+                .graphicsLayer {
+                    transformOrigin = TransformOrigin(0.5f, 0.90f)
+                    scaleX = pressSX * bounceSX.value
+                    scaleY = pressSY * bounceSY.value
+                    translationY = (pressYDp + jumpYDp.value).dp.toPx()
                 }
+                .shadow(
+                    elevation = if (c.isDark) 5.dp else 4.dp,
+                    shape = shape,
+                    ambientColor = shadowColor,
+                    spotColor = shadowColor,
+                )
+                .clip(shape)
+                .then(if (tileBackground != null) Modifier.background(tileBackground) else Modifier)
                 .then(
-                    when {
-                        realIcon != null && !isAllButton -> Modifier
-                        else -> Modifier.border(
-                            width = 0.5.dp,
-                            color = if (c.isDark || isAllButton) Color(0x28FFFFFF) else Color(0x18000000),
-                            shape = shape,
-                        )
+                    if (isAllButton) {
+                        Modifier.drawWithContent {
+                            drawContent()
+                            val r = radius.toPx().coerceAtMost(this.size.minDimension / 2f)
+                            drawRoundRect(
+                                brush = Brush.verticalGradient(
+                                    0.0f to Color.White.copy(alpha = if (c.isDark) 0.16f else 0.72f),
+                                    0.38f to Color.Transparent,
+                                ),
+                                cornerRadius = CornerRadius(r, r),
+                            )
+                        }
+                    } else {
+                        Modifier
                     },
                 )
-
-            Box(
-                modifier = tileMod,
-                contentAlignment = Alignment.Center,
-            ) {
-                if (realIcon != null) {
+                .border(width = tileRimWidth, color = tileRimColor, shape = shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                isAllButton -> {
+                    LaunchpadGridIcon(
+                        isDark = c.isDark,
+                        size = iconGlyphSize,
+                    )
+                }
+                dockAsset != null && dockAsset.isFullBleed -> {
+                    Image(
+                        bitmap = dockAsset.bitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                dockAsset != null -> {
+                    Image(
+                        bitmap = dockAsset.bitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                realIcon != null -> {
                     Image(
                         bitmap = realIcon,
-                        contentDescription = label,
+                        contentDescription = null,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .size(size - 2.dp)
-                            .clip(shape),
+                            .fillMaxSize()
+                            .padding(5.dp),
                     )
-                } else {
+                }
+                fallbackStyle != null -> {
                     Icon(
-                        imageVector = fallbackIcon,
-                        contentDescription = label,
-                        tint = if (isAllButton) Color.White else c.label2,
+                        imageVector = fallbackStyle.icon,
+                        contentDescription = null,
+                        tint = Color.White,
                         modifier = Modifier.size(iconGlyphSize),
                     )
                 }
             }
         }
 
+        // Rock-steady 4dp baseline indicator dot (never scales or shifts vertically)
         Box(
             modifier = Modifier
                 .size(4.dp)
@@ -1403,22 +2307,27 @@ private fun appVisualFor(appKey: String): AppVisualStyle = when (appKey.lowercas
     else -> AppVisualStyle(Color(0xFF434752), Color(0xFF2A2D35), Icons.Rounded.WebAsset)
 }
 
-private fun formatConnectionStatus(state: RcUiState, stats: LiveStats): String {
+private fun formatConnectionStatus(state: RcUiState, stats: LiveStats, s: RcStrings): String {
     return when (state.sessionPhase) {
         SessionPhase.Connected -> buildString {
-            val route = pathKindLabel(stats.pathKind)
+            val route = when (stats.pathKind) {
+                "direct" -> s.statusDirect
+                "relay" -> s.statusRelay
+                "public" -> s.statusTryingDirect
+                else -> ""
+            }
             if (route.isNotEmpty()) append(route)
             if (stats.rttMs > 0) {
                 if (isNotEmpty()) append(" · ")
                 append("${stats.rttMs} ms")
             }
-            if (isEmpty()) append("已连接")
+            if (isEmpty()) append(s.hubConnected)
         }
-        SessionPhase.WaitingConsent -> "等待电脑允许…"
-        SessionPhase.Connecting -> "连接中…"
-        SessionPhase.Paused -> "等待直连恢复…"
-        SessionPhase.Disconnected -> "已断开"
-        SessionPhase.Error -> "连接失败"
+        SessionPhase.WaitingConsent -> s.hubWaitingConsent
+        SessionPhase.Connecting -> s.hubConnecting
+        SessionPhase.Paused -> s.hubWaitingDirect
+        SessionPhase.Disconnected -> s.hubDisconnected
+        SessionPhase.Error -> s.hubConnFailed
         SessionPhase.Idle -> ""
     }
 }

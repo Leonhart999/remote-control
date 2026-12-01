@@ -132,8 +132,10 @@ struct Peer {
     /// Bumped when a freshly pasted code supplies new addresses/relay/token so
     /// an in-flight dial or stale connection is dropped and redialed at once.
     redial: u64,
-    /// It said it is a phone in its last hello or welcome.
+    /// It said it is a mobile device (phone or tablet) in its last hello or welcome.
     phone: bool,
+    /// Hardware form factor (`proto::FORM_*`), from hello/welcome or LAN discovery.
+    form: u8,
     /// When its newest own meet connection to this computer was welcomed:
     /// one later than the last answer on this computer's connection means it
     /// may have given that one up (`talk`).
@@ -175,6 +177,7 @@ impl Peer {
             keep_wait: KEEP_WAIT,
             redial: 0,
             phone: false,
+            form: proto::FORM_UNKNOWN,
             called: None,
         }
     }
@@ -631,12 +634,12 @@ impl Shared {
         let mut m: BTreeMap<EndpointId, Guest> = st
             .store
             .listed()
-            .map(|d| (d.id, Guest::new(d.id, d.name.clone(), if d.auto_accept { GuestKind::Mine } else { GuestKind::Trusted }).with_phone(d.phone)))
+            .map(|d| (d.id, Guest::new(d.id, d.name.clone(), if d.auto_accept { GuestKind::Mine } else { GuestKind::Trusted }).with_phone(d.phone).with_form(d.form)))
             .collect();
         if self.lobby_open(st) && !self.is_stopped() && !self.leaving.load(std::sync::atomic::Ordering::SeqCst) {
             for (id, p) in &st.peers {
                 if p.met == Some(Met::Code) {
-                    m.entry(*id).or_insert_with(|| Guest::new(*id, p.name.clone(), GuestKind::Temp).with_phone(p.phone));
+                    m.entry(*id).or_insert_with(|| Guest::new(*id, p.name.clone(), GuestKind::Temp).with_phone(p.phone).with_form(p.form));
                 }
             }
         }
@@ -937,12 +940,16 @@ impl Shared {
     fn befriend(self: &Arc<Self>, st: &mut St, id: EndpointId, tell: bool) {
         let name = st.peers.get(&id).map(|p| p.name.clone()).unwrap_or_default();
         let phone = st.peers.get(&id).map(|p| p.phone);
+        let form = st.peers.get(&id).map(|p| p.form).unwrap_or(proto::FORM_UNKNOWN);
         let d = st.store.add(id);
         if d.name.is_empty() {
             d.name = name;
         }
         if let Some(phone) = phone {
             d.phone = phone;
+        }
+        if form != proto::FORM_UNKNOWN {
+            d.form = form;
         }
         d.tell = tell;
         if let Some(p) = st.peers.get_mut(&id) {
@@ -954,20 +961,32 @@ impl Shared {
         self.ensure(st, id);
     }
 
-    /// What `id` said it is in its hello or welcome (`proto::PLATFORM_*`),
+    /// What `id` said it is in its hello or welcome (`proto::PLATFORM_*` and optional `proto::FORM_*`),
     /// on every meet connection: kept with it and in the device list, so the
-    /// guest list for this computer's relay tells phones from computers.
-    fn said_platform(&self, st: &mut St, id: &EndpointId, platform: u8) {
-        let phone = platform == proto::PLATFORM_ANDROID;
+    /// guest list for this computer's relay tells desktops/laptops/phones/tablets apart.
+    fn said_platform(&self, st: &mut St, id: &EndpointId, platform: u8, raw_form: u8) {
+        let form = proto::normalize_form(platform, raw_form);
+        let phone = proto::is_mobile(platform, form);
         if let Some(p) = st.peers.get_mut(id) {
             p.phone = phone;
+            if form != proto::FORM_UNKNOWN {
+                p.form = form;
+            }
         }
         let dirty = match st.store.get_mut(id) {
-            Some(d) if d.phone != phone => {
-                d.phone = phone;
-                true
+            Some(d) => {
+                let mut changed = false;
+                if d.phone != phone {
+                    d.phone = phone;
+                    changed = true;
+                }
+                if form != proto::FORM_UNKNOWN && d.form != form {
+                    d.form = form;
+                    changed = true;
+                }
+                changed
             }
-            _ => false,
+            None => false,
         };
         if dirty {
             self.save(st);
@@ -1042,7 +1061,17 @@ impl Shared {
         let event = self.wish(st, id);
         let home = url_list(&self.home_list(st));
         let token = st.peers.get(id).and_then(|p| p.token);
-        (Msg::MeetHi { name: st.settings.shown_name(), home, token, event, platform: proto::PLATFORM_PC }, event)
+        (
+            Msg::MeetHi {
+                name: st.settings.shown_name(),
+                home,
+                token,
+                event,
+                platform: proto::PLATFORM_PC,
+                form: discovery::local_device_form(),
+            },
+            event,
+        )
     }
 
     /// Status of a connected device from its connection's selected path.
@@ -1073,7 +1102,7 @@ impl Shared {
 
     /// `event`: where this computer stands in its list (see `heard`).
     #[allow(clippy::too_many_arguments)]
-    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8) {
+    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8) {
         if sent == meet::EVENT_FORGET {
             // Re-added (e.g. a freshly pasted connection code) while this delete
             // was in flight: keep the new peer state intact.
@@ -1094,7 +1123,7 @@ impl Shared {
         }
         let name = clean(&name);
         let home = relay_urls(&home);
-        self.said_platform(st, id, platform);
+        self.said_platform(st, id, platform, form);
         if let Some(p) = st.peers.get_mut(id) {
             // Met: the code has done its work. Shown again after the other side
             // forgot this computer, it would only read as a void code.
@@ -1204,13 +1233,14 @@ impl Shared {
 
     /// The answer to a hello from `from` (see `meet`).
     #[allow(clippy::too_many_arguments)]
-    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8) -> Msg {
+    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8) -> Msg {
         let mut st = self.st.lock().unwrap();
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
             event,
             platform: proto::PLATFORM_PC,
+            form: discovery::local_device_form(),
         };
         let name = clean(&name);
         if event == meet::EVENT_FORGET && token.is_none() {
@@ -1304,7 +1334,7 @@ impl Shared {
                 p.home = h;
             }
         }
-        self.said_platform(&mut st, &from, platform);
+        self.said_platform(&mut st, &from, platform, form);
         self.heard(&mut st, from, event);
         // Waking a connected peer task here would make the two sides' hellos wake
         // each other forever; only an idle one (not connected) needs it.
@@ -2453,7 +2483,12 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         Ask::None => "-",
     };
     let phone = (st.store.get(id).is_some_and(|d| d.phone) || p.is_some_and(|p| p.phone)) as u8;
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\n", listed as u8, auto as u8)
+    let form = p
+        .map(|p| p.form)
+        .filter(|&f| f != proto::FORM_UNKNOWN)
+        .or_else(|| st.store.get(id).map(|d| d.form))
+        .unwrap_or(proto::FORM_UNKNOWN);
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", listed as u8, auto as u8)
 }
 
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
@@ -2657,11 +2692,11 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             answered = Some(Instant::now());
         }
         match reply {
-            Ok(Msg::MeetWelcome { name, home, event, platform, .. }) => {
+            Ok(Msg::MeetWelcome { name, home, event, platform, form }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
-                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform);
+                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form);
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
                 if first {
@@ -2813,7 +2848,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
     let mut watching = false;
     loop {
         match meet::next_hi(&conn).await {
-            Ok(Some((Msg::MeetHi { name, home, token, event, platform, .. }, send))) => {
+            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form }, send))) => {
                 let forget = event == meet::EVENT_FORGET && token.is_none();
                 // A device met only on the LAN is let in for its LAN path;
                 // when its handshake finished over a relay, that path opens
@@ -2825,7 +2860,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if wait_lan && net::wait_lan_addr(&conn, Duration::from_millis(1500)).await.is_none() {
                     log!("{} ({name}) is not on this LAN yet: {}", from.fmt_short(), net::describe_paths(&conn));
                 }
-                let reply = sh.on_hi(from, &conn, name, home, token, event, platform);
+                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
                 if let Err(e) = meet::answer(send, &reply).await {
                     log!("answer to {}: {e:#}", from.fmt_short());
@@ -3261,6 +3296,9 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 let p = st.peers.entry(f.id).or_insert_with(Peer::new);
                 let was_seen = p.on_lan();
                 p.lan = Some((f.addr, Instant::now()));
+                if f.form != proto::FORM_UNKNOWN {
+                    p.form = f.form;
+                }
                 if p.name.is_empty() {
                     p.name = clean(&f.name);
                 }
@@ -4798,29 +4836,32 @@ mod handoff_tests {
             }
             // Listed devices learn it from every hello or welcome; an older
             // app (no platform) is a computer.
-            node.sh.said_platform(&mut st, &phone, proto::PLATFORM_ANDROID);
-            node.sh.said_platform(&mut st, &pc, proto::PLATFORM_PC);
+            node.sh.said_platform(&mut st, &phone, proto::PLATFORM_ANDROID, proto::FORM_TABLET);
+            node.sh.said_platform(&mut st, &pc, proto::PLATFORM_PC, proto::FORM_LAPTOP);
             assert!(st.peers[&phone].phone && st.store.get(&phone).unwrap().phone);
-            assert!(!st.store.get(&pc).unwrap().phone);
+            assert_eq!(st.store.get(&phone).unwrap().form, proto::FORM_TABLET);
+            assert!(!st.store.get(&pc).unwrap().phone && st.store.get(&pc).unwrap().form == proto::FORM_LAPTOP);
             let g = node.sh.guests(&st);
             let of = |id| g.iter().find(|g| g.id == id).unwrap();
-            assert!(of(phone).phone && of(phone).kind == GuestKind::Mine);
-            assert!(!of(pc).phone && of(pc).kind == GuestKind::Mine);
+            assert!(of(phone).phone && of(phone).form == proto::FORM_TABLET && of(phone).kind == GuestKind::Mine);
+            assert!(!of(pc).phone && of(pc).form == proto::FORM_LAPTOP && of(pc).kind == GuestKind::Mine);
             // Saved: back after a restart.
             let saved = Store::load(&store::devices_path(&dir.join("device.key"))).unwrap();
-            assert!(saved.get(&phone).unwrap().phone && !saved.get(&pc).unwrap().phone);
+            assert!(saved.get(&phone).unwrap().phone && saved.get(&phone).unwrap().form == proto::FORM_TABLET);
+            assert!(!saved.get(&pc).unwrap().phone && saved.get(&pc).unwrap().form == proto::FORM_LAPTOP);
             // A phone heard before it is listed keeps the mark when listed
             // (`running`: no dialing task for this made-up device).
             let mut p = Peer::new();
             p.running = true;
             st.peers.insert(new_phone, p);
-            node.sh.said_platform(&mut st, &new_phone, proto::PLATFORM_ANDROID);
+            node.sh.said_platform(&mut st, &new_phone, proto::PLATFORM_ANDROID, proto::FORM_PHONE);
             assert!(st.store.get(&new_phone).is_none());
         }
         {
             let mut st = node.sh.st.lock().unwrap();
             node.sh.befriend(&mut st, new_phone, false);
             assert!(st.store.get(&new_phone).unwrap().phone);
+            assert_eq!(st.store.get(&new_phone).unwrap().form, proto::FORM_PHONE);
         }
         rt.block_on(node.goodbye(0));
         let _ = std::fs::remove_dir_all(&dir);

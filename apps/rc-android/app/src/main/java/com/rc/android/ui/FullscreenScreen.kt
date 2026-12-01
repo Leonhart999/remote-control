@@ -100,13 +100,16 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -196,6 +199,7 @@ fun FullscreenScreen(
     initialInputBarOpen: Boolean = false,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     val config = LocalConfiguration.current
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
@@ -1169,10 +1173,10 @@ fun FullscreenScreen(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
-                        .height(grow(38f, 42f).dp)
-                        .padding(horizontal = 2.dp),
+                        .height(grow(36f, 42f).dp)
+                        .padding(horizontal = 4.dp),
                 ) {
-                    CapsuleItem(g = capsuleGrow, contentDescription = "返回", onClick = {
+                    CapsuleItem(g = capsuleGrow, contentDescription = s.back, onClick = {
                         lastCapsuleTouchMs = System.currentTimeMillis()
                         onReturnToHub()
                     }) {
@@ -1182,18 +1186,31 @@ fun FullscreenScreen(
                     CapsuleDivider()
 
                     val isTrackpad = state.touchMode == TouchMode.Trackpad
-                    CapsuleItem(g = capsuleGrow, contentDescription = "切换触控模式", horizontalPadding = 11.dp, onClick = {
-                        lastCapsuleTouchMs = System.currentTimeMillis()
-                        val next = if (isTrackpad) TouchMode.Direct else TouchMode.Trackpad
-                        onSetTouchMode(next)
-                        onShowToast(
-                            if (next == TouchMode.Trackpad) {
-                                "触控板：单指移光标，双指缩放拖动，右下轮盘滚动"
-                            } else {
-                                "直触：点哪按哪，双指缩放拖动，右下轮盘滚动"
-                            },
-                        )
-                    }) {
+                    CapsuleItem(
+                        g = capsuleGrow,
+                        contentDescription = if (s.isEn) "Switch touch mode" else "切换触控模式",
+                        horizontalPadding = 11.dp,
+                        onClick = {
+                            lastCapsuleTouchMs = System.currentTimeMillis()
+                            val next = if (isTrackpad) TouchMode.Direct else TouchMode.Trackpad
+                            onSetTouchMode(next)
+                            onShowToast(
+                                if (next == TouchMode.Trackpad) {
+                                    if (s.isEn) {
+                                        "Trackpad: 1-finger cursor, 2-finger pinch/pan, bottom-right wheel to scroll"
+                                    } else {
+                                        "触控板：单指移光标，双指缩放拖动，右下轮盘滚动"
+                                    }
+                                } else {
+                                    if (s.isEn) {
+                                        "Touch: tap directly, 2-finger pinch/pan, bottom-right wheel to scroll"
+                                    } else {
+                                        "直触：点哪按哪，双指缩放拖动，右下轮盘滚动"
+                                    }
+                                },
+                            )
+                        },
+                    ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1205,7 +1222,7 @@ fun FullscreenScreen(
                                 modifier = Modifier.size(grow(15f, 18f).dp),
                             )
                             Text(
-                                text = if (isTrackpad) "触控板" else "直触",
+                                text = if (isTrackpad) s.fsTrackpad else s.fsDirectTouch,
                                 color = Color.White,
                                 fontSize = grow(12.5f, 13.5f).sp,
                                 fontWeight = FontWeight.Medium,
@@ -1216,18 +1233,28 @@ fun FullscreenScreen(
                     }
 
                     if (zoomScale > 1.02f) {
-                        CapsuleItem(g = capsuleGrow, contentDescription = "恢复全屏", onClick = {
-                            lastCapsuleTouchMs = System.currentTimeMillis()
-                            userAdjustedViewport = true
-                            zoomScale = 1f
-                            panX = 0f
-                            panY = 0f
-                        }) {
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 3.dp)
+                                .height(25.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(RcInk.accent)
+                                .semantics { contentDescription = if (s.isEn) "Reset zoom" else "恢复全屏" }
+                                .liquidPress(pressedScale = 0.9f) {
+                                    lastCapsuleTouchMs = System.currentTimeMillis()
+                                    userAdjustedViewport = true
+                                    zoomScale = 1f
+                                    panX = 0f
+                                    panY = 0f
+                                }
+                                .padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
                                 text = String.format(java.util.Locale.US, "%.1f×", zoomScale),
-                                color = RcInk.accent,
-                                fontSize = grow(12f, 13.5f).sp,
-                                fontWeight = FontWeight.SemiBold,
+                                color = RcInk.onAccent,
+                                fontSize = grow(11.5f, 12.5f).sp,
+                                fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false,
                             )
@@ -1236,19 +1263,19 @@ fun FullscreenScreen(
 
                     CapsuleDivider()
 
-                    CapsuleItem(g = capsuleGrow, contentDescription = "键盘", active = inputBarOpen, onClick = {
+                    CapsuleItem(g = capsuleGrow, contentDescription = s.fsKeyboard, active = inputBarOpen, onClick = {
                         lastCapsuleTouchMs = System.currentTimeMillis()
                         toggleKeyboard()
                     }) {
                         Icon(
                             imageVector = Icons.Rounded.Keyboard,
                             contentDescription = null,
-                            tint = if (inputBarOpen) RcInk.accent else Color.White,
+                            tint = if (inputBarOpen) RcInk.onAccent else Color.White,
                             modifier = Modifier.size(grow(17f, 20f).dp),
                         )
                     }
 
-                    CapsuleItem(g = capsuleGrow, contentDescription = "切换横竖屏", onClick = {
+                    CapsuleItem(g = capsuleGrow, contentDescription = s.rotateScreen, onClick = {
                         lastCapsuleTouchMs = System.currentTimeMillis()
                         onToggleOrientation()
                     }) {
@@ -1260,7 +1287,7 @@ fun FullscreenScreen(
                         )
                     }
 
-                    CapsuleItem(g = capsuleGrow, contentDescription = "更多", active = menuExpanded, neutralActive = true, onClick = {
+                    CapsuleItem(g = capsuleGrow, contentDescription = s.fsMenu, active = menuExpanded, neutralActive = true, onClick = {
                         lastCapsuleTouchMs = System.currentTimeMillis()
                         onMenuExpandedChange(!menuExpanded)
                     }) {
@@ -1293,14 +1320,25 @@ fun FullscreenScreen(
                 ),
             ) {
                 val stats = liveStats.value
-                val curMon = state.monitors.getOrNull(state.currentMonitorIndex)?.displayTitle ?: "主屏 1"
+                val curMonObj = state.monitors.getOrNull(state.currentMonitorIndex)
+                val curMon = if (curMonObj != null) {
+                    s.monitorTitle(curMonObj.index, curMonObj.primary, curMonObj.isVirtual, curMonObj.slot)
+                } else {
+                    "${s.monPrimary} 1"
+                }
                 val activeWin = state.activeWindow
+                val fallbackPc = if (s.isEn) "Computer" else "电脑"
                 val headerTitle = if (activeWin != null) {
                     "${activeWin.appName} · $curMon"
                 } else {
-                    "${state.activeDevice?.name ?: "电脑"} · $curMon"
+                    "${state.activeDevice?.name ?: fallbackPc} · $curMon"
                 }
-                val pathLabel = pathKindLabel(stats.pathKind)
+                val pathLabel = when (stats.pathKind) {
+                    "direct" -> s.statusDirect
+                    "relay" -> s.statusRelay
+                    "public" -> if (s.isEn) "Trying direct" else "等待直连"
+                    else -> ""
+                }
                 val showRouteOption = state.ownRelayCount > 0 || state.activeDevice?.hasSelfHostedRelay == true
                 val cfg = LocalConfiguration.current
                 val compactPopover = cfg.screenHeightDp < 480
@@ -1397,7 +1435,11 @@ fun FullscreenScreen(
                             quality = state.quality,
                             onUpdateQuality = onUpdateQuality,
                             showRouteOption = showRouteOption,
-                            routeHint = if (pathLabel.isNotEmpty()) "当前：$pathLabel" else "",
+                            routeHint = if (pathLabel.isNotEmpty()) {
+                                if (s.isEn) "Current: $pathLabel" else "当前：$pathLabel"
+                            } else {
+                                ""
+                            },
                             compact = compactPopover,
                             modifier = Modifier.padding(
                                 horizontal = 16.dp,
@@ -1430,9 +1472,10 @@ fun FullscreenScreen(
         // riding cleanly in the visible screen so touching the screen never jumps back to an old
         // corner; in Direct mode it pans the viewport without moving the PC cursor.
         val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val wheelSizeDp = if (isLandscape) 104f else 96f
-        val wheelSidePad = if (isLandscape) 22.dp else 16.dp
-        val wheelBottomPad = if (isLandscape) 24.dp else 32.dp
+        val joySizeDp = if (isLandscape) 100f else 98f
+        val wheelSizeDp = if (isLandscape) 102f else 100f
+        val wheelSidePad = if (isLandscape) 22.dp else 18.dp
+        val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
         AnimatedVisibility(
             visible = zoomScale > 1.05f && !menuExpanded,
             enter = fadeIn(tween(150)) + scaleIn(
@@ -1451,7 +1494,7 @@ fun FullscreenScreen(
         ) {
             var lastJoyMouseSyncMs by remember { mutableLongStateOf(0L) }
             VirtualPanJoystick(
-                outerSizeDp = wheelSizeDp,
+                outerSizeDp = joySizeDp,
                 onPanVelocity = { nx, ny, dtSec ->
                     val cw = videoContainerSize.width.toFloat().coerceAtLeast(1f)
                     val ch = videoContainerSize.height.toFloat().coerceAtLeast(1f)
@@ -1588,9 +1631,8 @@ fun FullscreenScreen(
 }
 
 /**
- * Minimalist dual-circle pan joystick (left thumb) for zoomed-in desktops.
- * Pure two-circle geometry — translucent outer ring + clean white glass inner circle,
- * zero extra dots/glows/clutter, smooth spring return on release.
+ * Apple Liquid Glass pan joystick (left thumb) ported 1:1 from `android-v2.html` (`.joy.glass.dk` + `.k`).
+ * Dark frosted circular glass body with top specular sheen & diagonal rim + translucent glass knob.
  */
 @Composable
 private fun VirtualPanJoystick(
@@ -1605,7 +1647,7 @@ private fun VirtualPanJoystick(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
-    val knobSizeDp = outerSizeDp * 0.40f
+    val knobSizeDp = outerSizeDp * 0.39f
     val maxTravelPx = with(density) { ((outerSizeDp - knobSizeDp) * 0.48f).dp.toPx() }.coerceAtLeast(1f)
 
     val knobX = remember { Animatable(0f) }
@@ -1613,12 +1655,12 @@ private fun VirtualPanJoystick(
     var active by remember { mutableStateOf(false) }
 
     val baseAlpha by animateFloatAsState(
-        targetValue = if (active) 0.94f else 0.56f,
-        animationSpec = tween(140),
+        targetValue = if (active) 0.98f else 0.68f,
+        animationSpec = tween(160),
         label = "joyAlpha",
     )
     val knobScale by animateFloatAsState(
-        targetValue = if (active) 1.06f else 1f,
+        targetValue = if (active) 1.07f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMedium,
@@ -1649,17 +1691,43 @@ private fun VirtualPanJoystick(
         }
     }
 
+    val glassFill = Brush.verticalGradient(
+        listOf(Color(0xB82E303A), Color(0xAD16171E)),
+    )
+    val glassRim = Brush.linearGradient(
+        0.0f to Color(0x6BFFFFFF),
+        0.32f to Color(0x1AFFFFFF),
+        0.60f to Color(0x08FFFFFF),
+        1.0f to Color(0x2EFFFFFF),
+    )
+    val knobRim = Brush.verticalGradient(
+        0.0f to Color(0x9EFFFFFF),
+        0.45f to Color(0x26FFFFFF),
+        1.0f to Color(0x12FFFFFF),
+    )
+
     Box(
         modifier = modifier
             .size(outerSizeDp.dp)
             .alpha(baseAlpha)
-            .clip(CircleShape)
-            .background(Color(0x2B000000))
-            .border(
-                width = 1.dp,
-                color = if (active) Color(0x72FFFFFF) else Color(0x42FFFFFF),
+            .shadow(
+                elevation = 14.dp,
                 shape = CircleShape,
+                ambientColor = Color(0x94000000),
+                spotColor = Color(0x94000000),
             )
+            .clip(CircleShape)
+            .background(glassFill)
+            .drawWithContent {
+                drawContent()
+                drawCircle(
+                    brush = Brush.verticalGradient(
+                        0.0f to Color(0x2EFFFFFF),
+                        0.26f to Color.Transparent,
+                    ),
+                )
+            }
+            .border(width = 0.9.dp, brush = glassRim, shape = CircleShape)
             .pointerInput(maxTravelPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -1717,22 +1785,29 @@ private fun VirtualPanJoystick(
             },
         contentAlignment = Alignment.Center,
     ) {
-        // Pure single translucent white inner circle
+        // Frosted glass inner thumb knob (`.joy .k`)
         Box(
             modifier = Modifier
                 .offset { IntOffset(knobX.value.roundToInt(), knobY.value.roundToInt()) }
                 .scale(knobScale)
                 .size(knobSizeDp.dp)
+                .shadow(
+                    elevation = 6.dp,
+                    shape = CircleShape,
+                    ambientColor = Color(0x52000000),
+                    spotColor = Color(0x52000000),
+                )
                 .clip(CircleShape)
-                .background(if (active) Color(0xEBFFFFFF) else Color(0xBDFFFFFF)),
+                .background(if (active) Color(0x82FFFFFF) else Color(0x59FFFFFF))
+                .border(width = 0.85.dp, brush = knobRim, shape = CircleShape),
         )
     }
 }
 
 /**
- * Hollow concentric 4-way scroll wheel (Click-Wheel style, bottom-right).
- * Center stays completely hollow so the remote desktop shows through; tapping any arc sends
- * one mouse-wheel notch and holding scrolls at a steady constant speed in ↑ / ↓ / ← / →.
+ * Apple Liquid Glass circular scroll wheel (bottom-right) ported 1:1 from `android-v2.html`
+ * (`.wheel.glass.dk` + `.wheel::before` + `.wheel .a`).
+ * Unified smooth frosted glass ring + recessed center well + crisp thin SF-style directional chevrons.
  */
 @Composable
 private fun VirtualScrollWheel(
@@ -1748,8 +1823,8 @@ private fun VirtualScrollWheel(
     var activeDir by remember { mutableStateOf<ScrollWheelDir?>(null) }
 
     val wheelAlpha by animateFloatAsState(
-        targetValue = if (activeDir != null) 0.95f else 0.62f,
-        animationSpec = tween(140),
+        targetValue = if (activeDir != null) 0.95f else 0.58f,
+        animationSpec = tween(160),
         label = "scrollWheelAlpha",
     )
 
@@ -1772,10 +1847,29 @@ private fun VirtualScrollWheel(
         }
     }
 
-    Canvas(
+    val glassFill = Brush.verticalGradient(
+        listOf(Color(0xB82E303A), Color(0xAD16171E)),
+    )
+    val glassRim = Brush.linearGradient(
+        0.0f to Color(0x6BFFFFFF),
+        0.32f to Color(0x1AFFFFFF),
+        0.60f to Color(0x08FFFFFF),
+        1.0f to Color(0x2EFFFFFF),
+    )
+
+    Box(
         modifier = modifier
             .size(outerSizeDp.dp)
             .alpha(wheelAlpha)
+            .shadow(
+                elevation = 14.dp,
+                shape = CircleShape,
+                ambientColor = Color(0x94000000),
+                spotColor = Color(0x94000000),
+            )
+            .clip(CircleShape)
+            .background(glassFill)
+            .border(width = 0.9.dp, brush = glassRim, shape = CircleShape)
             .semantics { contentDescription = "Scroll wheel" }
             .pointerInput(Unit) {
                 awaitEachGesture {
@@ -1783,13 +1877,13 @@ private fun VirtualScrollWheel(
                     val cx = size.width * 0.5f
                     val cy = size.height * 0.5f
                     val outerR = minOf(cx, cy)
-                    val innerR = outerR * 0.45f
+                    val innerR = outerR * 0.42f
 
                     fun resolveDir(pos: Offset): ScrollWheelDir? {
                         val dx = pos.x - cx
                         val dy = pos.y - cy
                         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                        if (dist < innerR * 0.60f || dist > outerR * 1.18f) return null
+                        if (dist < innerR * 0.62f || dist > outerR * 1.18f) return null
                         return if (abs(dy) >= abs(dx)) {
                             if (dy < 0f) ScrollWheelDir.Up else ScrollWheelDir.Down
                         } else {
@@ -1799,7 +1893,6 @@ private fun VirtualScrollWheel(
 
                     val initialDir = resolveDir(down.position)
                     if (initialDir == null) {
-                        // Touch landed inside the hollow center or outside the ring; ignore cleanly.
                         down.consume()
                         do {
                             val ev = awaitPointerEvent()
@@ -1834,87 +1927,96 @@ private fun VirtualScrollWheel(
                 }
             },
     ) {
-        val cx = size.width * 0.5f
-        val cy = size.height * 0.5f
-        val strokePx = 1.dp.toPx()
-        val outerR = minOf(cx, cy) - strokePx
-        val innerR = outerR * 0.45f
-        val outerRect = Rect(cx - outerR, cy - outerR, cx + outerR, cy + outerR)
-        val innerRect = Rect(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
-        val gapDeg = 2.0f
-        val sweepDeg = 90f - gapDeg * 2f
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val outerR = minOf(cx, cy)
+            val innerR = outerR * 0.42f
+            val midR = (outerR + innerR) * 0.5f
+            val ringW = outerR - innerR
 
-        val idleFill = Color(0x570E1014)
-        val idleStroke = Color(0x3DFFFFFF)
-        val activeFill = Color(0x5C0A84FF)
-        val activeStroke = Color(0xBF78BEFF)
-
-        val sectors = listOf(
-            ScrollWheelDir.Up to (-135f + gapDeg),
-            ScrollWheelDir.Right to (-45f + gapDeg),
-            ScrollWheelDir.Down to (45f + gapDeg),
-            ScrollWheelDir.Left to (135f + gapDeg),
-        )
-
-        for ((dir, startDeg) in sectors) {
-            val pressed = activeDir == dir
-            val arcPath = Path().apply {
-                arcTo(outerRect, startDeg, sweepDeg, forceMoveTo = true)
-                arcTo(innerRect, startDeg + sweepDeg, -sweepDeg, forceMoveTo = false)
-                close()
-            }
-            drawPath(path = arcPath, color = if (pressed) activeFill else idleFill)
-            drawPath(
-                path = arcPath,
-                color = if (pressed) activeStroke else idleStroke,
-                style = Stroke(width = if (pressed) 1.25.dp.toPx() else strokePx, join = StrokeJoin.Round),
+            // Top specular sheen matching `.glass::before`
+            drawCircle(
+                brush = Brush.verticalGradient(
+                    0.0f to Color(0x2EFFFFFF),
+                    0.26f to Color.Transparent,
+                ),
             )
-        }
 
-        // Crisp directional triangles centered in each ring arc
-        val midR = (outerR + innerR) * 0.5f
-        val ringW = outerR - innerR
-        val triHalfBase = ringW * 0.21f
-        val triHalfH = ringW * 0.16f
+            // Recessed center circle (`.wheel::before`: rgba(0,0,0,.35) + 1px rgba(255,255,255,.16))
+            drawCircle(
+                color = Color(0x59000000),
+                radius = innerR,
+                center = Offset(cx, cy),
+            )
+            drawCircle(
+                color = Color(0x29FFFFFF),
+                radius = innerR,
+                center = Offset(cx, cy),
+                style = Stroke(width = 1.dp.toPx()),
+            )
 
-        fun drawTriangle(dir: ScrollWheelDir) {
-            val tint = if (activeDir == dir) Color.White else Color(0xD1FFFFFF)
-            val tri = Path().apply {
-                when (dir) {
-                    ScrollWheelDir.Up -> {
-                        val y = cy - midR
-                        moveTo(cx, y - triHalfH)
-                        lineTo(cx - triHalfBase, y + triHalfH)
-                        lineTo(cx + triHalfBase, y + triHalfH)
-                    }
-                    ScrollWheelDir.Down -> {
-                        val y = cy + midR
-                        moveTo(cx, y + triHalfH)
-                        lineTo(cx - triHalfBase, y - triHalfH)
-                        lineTo(cx + triHalfBase, y - triHalfH)
-                    }
-                    ScrollWheelDir.Left -> {
-                        val x = cx - midR
-                        moveTo(x - triHalfH, cy)
-                        lineTo(x + triHalfH, cy - triHalfBase)
-                        lineTo(x + triHalfH, cy + triHalfBase)
-                    }
-                    ScrollWheelDir.Right -> {
-                        val x = cx + midR
-                        moveTo(x + triHalfH, cy)
-                        lineTo(x - triHalfH, cy - triHalfBase)
-                        lineTo(x - triHalfH, cy + triHalfBase)
+            // 4 sleek SF-style chevrons (`.wheel .a`) with soft frosted press pill
+            val arm = 3.8.dp.toPx()
+            val depth = 2.6.dp.toPx()
+            val chevStroke = Stroke(
+                width = 2.1.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            )
+            val spotR = ringW * 0.44f
+
+            fun drawDir(dir: ScrollWheelDir) {
+                val pressed = activeDir == dir
+                val center = when (dir) {
+                    ScrollWheelDir.Up -> Offset(cx, cy - midR)
+                    ScrollWheelDir.Down -> Offset(cx, cy + midR)
+                    ScrollWheelDir.Left -> Offset(cx - midR, cy)
+                    ScrollWheelDir.Right -> Offset(cx + midR, cy)
+                }
+                if (pressed) {
+                    drawCircle(
+                        color = Color(0x38FFFFFF),
+                        radius = spotR,
+                        center = center,
+                    )
+                }
+                val path = Path().apply {
+                    when (dir) {
+                        ScrollWheelDir.Up -> {
+                            moveTo(center.x - arm, center.y + depth * 0.55f)
+                            lineTo(center.x, center.y - depth * 0.95f)
+                            lineTo(center.x + arm, center.y + depth * 0.55f)
+                        }
+                        ScrollWheelDir.Down -> {
+                            moveTo(center.x - arm, center.y - depth * 0.55f)
+                            lineTo(center.x, center.y + depth * 0.95f)
+                            lineTo(center.x + arm, center.y - depth * 0.55f)
+                        }
+                        ScrollWheelDir.Left -> {
+                            moveTo(center.x + depth * 0.55f, center.y - arm)
+                            lineTo(center.x - depth * 0.95f, center.y)
+                            lineTo(center.x + depth * 0.55f, center.y + arm)
+                        }
+                        ScrollWheelDir.Right -> {
+                            moveTo(center.x - depth * 0.55f, center.y - arm)
+                            lineTo(center.x + depth * 0.95f, center.y)
+                            lineTo(center.x - depth * 0.55f, center.y + arm)
+                        }
                     }
                 }
-                close()
+                drawPath(
+                    path = path,
+                    color = if (pressed) Color.White else Color(0xE8FFFFFF),
+                    style = chevStroke,
+                )
             }
-            drawPath(path = tri, color = tint)
-        }
 
-        drawTriangle(ScrollWheelDir.Up)
-        drawTriangle(ScrollWheelDir.Down)
-        drawTriangle(ScrollWheelDir.Left)
-        drawTriangle(ScrollWheelDir.Right)
+            drawDir(ScrollWheelDir.Up)
+            drawDir(ScrollWheelDir.Down)
+            drawDir(ScrollWheelDir.Left)
+            drawDir(ScrollWheelDir.Right)
+        }
     }
 }
 
@@ -1936,7 +2038,7 @@ private fun CapsuleItem(
         targetValue = when {
             !active -> Color.Transparent
             neutralActive -> Color(0x29FFFFFF)
-            else -> RcInk.accentTint
+            else -> RcInk.accent
         },
         animationSpec = tween(160),
         label = "capsuleItemBg",

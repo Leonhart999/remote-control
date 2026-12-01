@@ -12,6 +12,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -48,6 +49,10 @@ class GlVideoSurfaceView(
     @Volatile private var bgG: Float = 0f
     @Volatile private var bgB: Float = 0f
     @Volatile private var ambientEnabled: Boolean = ambient
+    @Volatile private var sampleColorEnabled: Boolean = false
+    @Volatile private var colorSampleDirty: Boolean = true
+    @Volatile private var colorSampleDirtyMs: Long = 0L
+    @Volatile private var onDominantColor: ((Float, Float, Float) -> Unit)? = null
 
     private var renderThread: RenderThread? = null
 
@@ -66,9 +71,14 @@ class GlVideoSurfaceView(
         outsideG: Float = 0f,
         outsideB: Float = 0f,
         ambient: Boolean = ambientEnabled,
+        sampleColor: Boolean = false,
+        dominantColorCallback: ((Float, Float, Float) -> Unit)? = null,
     ) {
-        val changed = streamWidth != streamW ||
-            streamHeight != streamH ||
+        val newW = streamW.coerceAtLeast(1)
+        val newH = streamH.coerceAtLeast(1)
+        val sizeChanged = streamWidth != newW || streamHeight != newH
+        val sampleActivated = !sampleColorEnabled && sampleColor
+        val changed = sizeChanged ||
             zoomScale != zoom ||
             panX != px ||
             panY != py ||
@@ -76,9 +86,10 @@ class GlVideoSurfaceView(
             bgR != outsideR ||
             bgG != outsideG ||
             bgB != outsideB ||
-            ambientEnabled != ambient
-        streamWidth = streamW.coerceAtLeast(1)
-        streamHeight = streamH.coerceAtLeast(1)
+            ambientEnabled != ambient ||
+            sampleColorEnabled != sampleColor
+        streamWidth = newW
+        streamHeight = newH
         zoomScale = zoom.coerceIn(1f, 6f)
         panX = px
         panY = py
@@ -87,6 +98,12 @@ class GlVideoSurfaceView(
         bgG = outsideG.coerceIn(0f, 1f)
         bgB = outsideB.coerceIn(0f, 1f)
         ambientEnabled = ambient
+        sampleColorEnabled = sampleColor
+        onDominantColor = dominantColorCallback
+        if (sampleActivated || sizeChanged) {
+            colorSampleDirty = true
+            colorSampleDirtyMs = SystemClock.uptimeMillis()
+        }
         if (changed) {
             renderThread?.requestRender()
         }
@@ -163,6 +180,8 @@ class GlVideoSurfaceView(
         private var ambientFboW = 0
         private var ambientFboH = 0
         private var ambientInitFailed = false
+        private var lastColorSampleMs = 0L
+        private val colorSampleBuf: ByteBuffer = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder())
 
         private val quadBuffer: FloatBuffer = ByteBuffer
             .allocateDirect(4 * 4 * 4)
@@ -264,8 +283,17 @@ class GlVideoSurfaceView(
                 var keepGoing = true
                 synchronized(lock) {
                     while (running.get() && !renderRequested && pendingFrames == 0) {
+                        val waitMs = pendingColorSampleWaitMs(hasReceivedFrame)
+                        if (waitMs == 0L) {
+                            renderRequested = true
+                            break
+                        }
                         try {
-                            lock.wait()
+                            if (waitMs > 0L) {
+                                lock.wait(waitMs)
+                            } else {
+                                lock.wait()
+                            }
                         } catch (_: InterruptedException) {
                             keepGoing = false
                             break
@@ -294,12 +322,18 @@ class GlVideoSurfaceView(
                         if (packed != 0L) {
                             val fw = (packed ushr 32).toInt()
                             val fh = (packed and 0xffffffffL).toInt()
-                            if (fw > 0 && fh > 0) {
+                            if (fw > 0 && fh > 0 && (latchedW != fw || latchedH != fh)) {
                                 latchedW = fw
                                 latchedH = fh
+                                colorSampleDirty = true
+                                colorSampleDirtyMs = SystemClock.uptimeMillis()
                             }
                         }
-                        hasReceivedFrame = true
+                        if (!hasReceivedFrame) {
+                            hasReceivedFrame = true
+                            colorSampleDirty = true
+                            colorSampleDirtyMs = SystemClock.uptimeMillis()
+                        }
                     } catch (e: Throwable) {
                         Log.w(TAG, "updateTexImage failed: ${e.message}")
                     }
@@ -432,6 +466,49 @@ class GlVideoSurfaceView(
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+
+            // Event-driven dominant-color probe ONLY when Hub Liquid Glass stage tray is active.
+            // Samples once (~120ms after frame arrival/resize) and at most once every 3.5s so
+            // synchronous glReadPixels never stalls video playback at 2 Hz.
+            val cb = onDominantColor
+            if (sampleColorEnabled && cb != null) {
+                val nowMs = SystemClock.uptimeMillis()
+                val dirtyReady = colorSampleDirty && (nowMs - colorSampleDirtyMs >= COLOR_SAMPLE_SETTLE_MS)
+                val periodicReady = !colorSampleDirty && (nowMs - lastColorSampleMs >= COLOR_SAMPLE_INTERVAL_MS)
+                if (dirtyReady || periodicReady) {
+                    colorSampleDirty = false
+                    lastColorSampleMs = nowMs
+                    sampleDominantRgb(cb)
+                }
+            }
+        }
+
+        private fun pendingColorSampleWaitMs(hasFrame: Boolean): Long {
+            if (!hasFrame || !sampleColorEnabled || onDominantColor == null || !colorSampleDirty) return -1L
+            val elapsed = SystemClock.uptimeMillis() - colorSampleDirtyMs
+            return if (elapsed >= COLOR_SAMPLE_SETTLE_MS) {
+                0L
+            } else {
+                (COLOR_SAMPLE_SETTLE_MS - elapsed).coerceAtLeast(1L)
+            }
+        }
+
+        private fun sampleDominantRgb(cb: (Float, Float, Float) -> Unit) {
+            if (!renderAmbientPass(4, 4)) return
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ambientFboId)
+            colorSampleBuf.position(0)
+            GLES20.glReadPixels(0, 0, 4, 4, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, colorSampleBuf)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            var rSum = 0f
+            var gSum = 0f
+            var bSum = 0f
+            for (i in 0 until 16) {
+                val base = i * 4
+                rSum += (colorSampleBuf.get(base).toInt() and 0xFF) / 255f
+                gSum += (colorSampleBuf.get(base + 1).toInt() and 0xFF) / 255f
+                bSum += (colorSampleBuf.get(base + 2).toInt() and 0xFF) / 255f
+            }
+            cb(rSum / 16f, gSum / 16f, bSum / 16f)
         }
 
         private fun ensureAmbientGl(targetW: Int, targetH: Int): Boolean {
@@ -676,6 +753,8 @@ class GlVideoSurfaceView(
     companion object {
         private const val TAG = "GlVideoSurfaceView"
         private const val AMBIENT_LONG_EDGE = 32
+        private const val COLOR_SAMPLE_SETTLE_MS = 120L
+        private const val COLOR_SAMPLE_INTERVAL_MS = 3500L
 
         private const val AMBIENT_VERTEX_SHADER = """
             precision mediump float;
@@ -954,6 +1033,8 @@ class GlVideoSurfaceView(
                         float distToVideo = length(px - clampedPx);
                         float shadow = mix(0.55, 1.0, smoothstep(0.0, 14.0, distToVideo));
                         barCol = amb * shadow;
+                    } else if (uCornerRadius > 0.5) {
+                        barCol = uBgColor;
                     } else {
                         barCol = vec3(0.0);
                     }

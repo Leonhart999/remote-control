@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rc.android.audio.AudioPlayer
+import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
@@ -40,7 +41,9 @@ import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
+import com.rc.android.model.ThemeMode
 import com.rc.android.model.TouchMode
+import com.rc.android.ui.DockIconNormalizer
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.VdisplayPref
 import com.rc.android.model.normalizePhoneDisplaySpec
@@ -143,10 +146,21 @@ class RcViewModel : ViewModel(), NativeCallback {
         initialized = true
         val savedQuality = loadQualityPrefs(appCtx)
         val modelName = buildDeviceName()
-        val customName = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
-            .getString("device_name", "").orEmpty()
-        _ui.update { it.copy(quality = savedQuality, customName = customName, modelName = modelName) }
+        val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+        val customName = sp.getString("device_name", "").orEmpty()
+        val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
+        val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
+        _ui.update {
+            it.copy(
+                quality = savedQuality,
+                customName = customName,
+                modelName = modelName,
+                themeMode = themeMode,
+                appLanguage = appLanguage,
+            )
+        }
         val deviceName = customName.ifEmpty { modelName }
+        val selfForm = if (appCtx.resources.configuration.smallestScreenWidthDp >= 600) 4 else 3
         val broadcasts = collectBroadcastAddresses(appCtx)
         val subnets = collectLocalSubnets(appCtx)
         ioExecutor.execute {
@@ -156,6 +170,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 _ui.update { it.copy(initError = err) }
                 return@execute
             }
+            RcNative.nativeSetSelfForm(selfForm)
             val nativeRate = runCatching {
                 AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
             }.getOrDefault(48_000).takeIf { it > 0 } ?: 48_000
@@ -308,7 +323,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    fun pasteCode(raw: String) {
+    fun pasteCode(raw: String, showToastResult: Boolean = false) {
         val text = raw.trim()
         if (text.isEmpty()) {
             _ui.update { it.copy(pasteFeedback = PasteFeedback(false, "请先粘贴连接码或自建中转码")) }
@@ -323,8 +338,11 @@ class RcViewModel : ViewModel(), NativeCallback {
             _ui.update {
                 it.copy(
                     pasteBusy = false,
-                    pasteFeedback = PasteFeedback(ok, msg),
+                    pasteFeedback = if (showToastResult) null else PasteFeedback(ok, msg),
                 )
+            }
+            if (showToastResult) {
+                showToast(msg)
             }
         }
     }
@@ -344,6 +362,20 @@ class RcViewModel : ViewModel(), NativeCallback {
             ?.edit()?.putString("device_name", custom)?.apply()
         val shown = custom.ifEmpty { st.modelName }
         ioExecutor.execute { RcNative.nativeSetDeviceName(shown) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        if (_ui.value.themeMode == mode) return
+        _ui.update { it.copy(themeMode = mode) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("theme_mode", mode.prefValue)?.apply()
+    }
+
+    fun setAppLanguage(lang: AppLanguage) {
+        if (_ui.value.appLanguage == lang) return
+        _ui.update { it.copy(appLanguage = lang) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("app_language", lang.prefValue)?.apply()
     }
 
     fun rememberDevice(idHex: String) {
@@ -368,6 +400,12 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun retryDevice(idHex: String) {
         ioExecutor.execute { RcNative.nativeRetryDevice(idHex) }
+    }
+
+    /** Sets a local display alias for a computer on this device; blank restores its original name. */
+    fun renameDevice(idHex: String, alias: String) {
+        val cleaned = alias.replace(Regex("[\\t\\r\\n]"), " ").trim().take(64)
+        ioExecutor.execute { RcNative.nativeRenameDevice(idHex, cleaned) }
     }
 
     /** `url` = "" clears the primary relay. */
@@ -913,6 +951,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                     id = o.optString("id"),
                     shortId = o.optString("short_id"),
                     name = o.optString("name"),
+                    form = o.optString("form", ""),
                     status = o.optString("status"),
                     rttMs = o.optInt("rtt_ms"),
                     path = o.optString("path"),
@@ -1080,10 +1119,17 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onAppIcon(appKey: String, pngBytes: ByteArray) {
         if (pngBytes.isEmpty()) return
         imageExecutor.execute {
-            val bmp = runCatching {
-                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
+            val rawBmp = runCatching {
+                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
             }.getOrNull() ?: return@execute
-            _ui.update { it.copy(appIcons = it.appIcons + (appKey to bmp)) }
+            val imgBmp = rawBmp.asImageBitmap()
+            val dockAsset = runCatching { DockIconNormalizer.normalize(rawBmp) }.getOrNull()
+            _ui.update { st ->
+                st.copy(
+                    appIcons = st.appIcons + (appKey to imgBmp),
+                    dockIcons = if (dockAsset != null) st.dockIcons + (appKey to dockAsset) else st.dockIcons,
+                )
+            }
         }
     }
 

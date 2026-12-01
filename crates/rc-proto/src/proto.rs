@@ -438,11 +438,13 @@ pub enum Msg {
     /// On the meet ALPN, from the one who connected: who I am, where I am
     /// reachable (my home relay), the token of the other side's connection
     /// code if I am redeeming one, a change to its place in my device
-    /// list (`meet::EVENT_*`), and what I am (`PLATFORM_*`).
-    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8 },
-    /// The answer: the other side knows me, and where I stand in its device
-    /// list (`meet::EVENT_*`, as in a hello), and what it is (`PLATFORM_*`).
-    MeetWelcome { name: String, home: String, event: u8, platform: u8 },
+    /// list (`meet::EVENT_*`), what I am (`PLATFORM_*`), and optional hardware
+    /// form factor (`FORM_*`, trailing byte ignored by older peers).
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8 },
+    /// The answer: the other side knows me, where I stand in its device
+    /// list (`meet::EVENT_*`, as in a hello), what it is (`PLATFORM_*`), and
+    /// optional hardware form factor (`FORM_*`, trailing byte ignored by older peers).
+    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8 },
     /// The answer: it does not (`meet::REFUSE_*`).
     MeetRefuse { reason: u8 },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
@@ -557,8 +559,51 @@ impl W {
 
 /// A computer.
 pub const PLATFORM_PC: u8 = 0;
-/// An Android phone (`crates/rc-proto` sends it).
+/// An Android device (phone or tablet).
 pub const PLATFORM_ANDROID: u8 = 1;
+
+/// Hardware form factor (`MeetHi` / `MeetWelcome` optional trailing byte and
+/// `RCD1` LAN discovery optional trailing byte).
+pub const FORM_UNKNOWN: u8 = 0;
+pub const FORM_DESKTOP: u8 = 1;
+pub const FORM_LAPTOP: u8 = 2;
+pub const FORM_PHONE: u8 = 3;
+pub const FORM_TABLET: u8 = 4;
+
+/// True when the peer is a mobile device (Android phone or tablet).
+pub fn is_mobile(platform: u8, form: u8) -> bool {
+    platform == PLATFORM_ANDROID || matches!(form, FORM_PHONE | FORM_TABLET)
+}
+
+/// Normalizes a raw `form` byte; unknown/future values fall back to `FORM_PHONE`
+/// for Android and `FORM_UNKNOWN` for PCs.
+pub fn normalize_form(platform: u8, form: u8) -> u8 {
+    match form {
+        FORM_DESKTOP | FORM_LAPTOP | FORM_PHONE | FORM_TABLET => form,
+        _ if platform == PLATFORM_ANDROID => FORM_PHONE,
+        _ => FORM_UNKNOWN,
+    }
+}
+
+pub fn form_word(form: u8) -> &'static str {
+    match form {
+        FORM_DESKTOP => "desktop",
+        FORM_LAPTOP => "laptop",
+        FORM_PHONE => "phone",
+        FORM_TABLET => "tablet",
+        _ => "",
+    }
+}
+
+pub fn form_from_word(w: &str) -> u8 {
+    match w.trim() {
+        "desktop" => FORM_DESKTOP,
+        "laptop" => FORM_LAPTOP,
+        "phone" => FORM_PHONE,
+        "tablet" => FORM_TABLET,
+        _ => FORM_UNKNOWN,
+    }
+}
 
 struct R<'a>(&'a [u8]);
 
@@ -722,15 +767,21 @@ impl Msg {
             Msg::Desktop { name } => {
                 w.str(name);
             }
-            Msg::MeetHi { name, home, token, event, platform } => {
+            Msg::MeetHi { name, home, token, event, platform, form } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
                 w.u8(*platform);
+                if *form != FORM_UNKNOWN {
+                    w.u8(*form);
+                }
             }
-            Msg::MeetWelcome { name, home, event, platform } => {
+            Msg::MeetWelcome { name, home, event, platform, form } => {
                 w.str(name).long_str(home).u8(*event).u8(*platform);
+                if *form != FORM_UNKNOWN {
+                    w.u8(*form);
+                }
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
@@ -915,9 +966,15 @@ impl Msg {
             60 => {
                 let (name, home, event) = (r.str()?, r.long_str()?, r.u8()?);
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
-                Msg::MeetHi { name, home, token, event, platform: r.u8()? }
+                let platform = r.u8()?;
+                let form = r.u8().unwrap_or(FORM_UNKNOWN);
+                Msg::MeetHi { name, home, token, event, platform, form }
             }
-            61 => Msg::MeetWelcome { name: r.str()?, home: r.long_str()?, event: r.u8()?, platform: r.u8()? },
+            61 => {
+                let (name, home, event, platform) = (r.str()?, r.long_str()?, r.u8()?, r.u8()?);
+                let form = r.u8().unwrap_or(FORM_UNKNOWN);
+                Msg::MeetWelcome { name, home, event, platform, form }
+            }
             62 => Msg::MeetRefuse { reason: r.u8()? },
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
@@ -1045,13 +1102,13 @@ mod tests {
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
-            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC },
-            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID },
-            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC },
-            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC },
-            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC },
-            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID },
-            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN },
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
@@ -1121,9 +1178,42 @@ mod tests {
 
     #[test]
     fn long_names_are_cut_on_a_character_boundary() {
-        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC }.encode();
-        let Msg::MeetWelcome { name, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP }.encode();
+        let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
+        assert_eq!(form, FORM_DESKTOP);
+    }
+
+    #[test]
+    fn meet_decodes_legacy_packets_without_form_byte() {
+        // Legacy wire format had no trailing `form` byte (same encoding as form = FORM_UNKNOWN).
+        let legacy_hi = Msg::MeetHi {
+            name: "old-pc".into(),
+            home: String::new(),
+            token: None,
+            event: 0,
+            platform: PLATFORM_PC,
+            form: FORM_UNKNOWN,
+        }.encode();
+        let with_form = Msg::MeetHi {
+            name: "old-pc".into(),
+            home: String::new(),
+            token: None,
+            event: 0,
+            platform: PLATFORM_PC,
+            form: FORM_LAPTOP,
+        }.encode();
+        assert_eq!(with_form.len(), legacy_hi.len() + 1);
+        assert_eq!(&with_form[4..with_form.len() - 1], &legacy_hi[4..]);
+        assert_eq!(*with_form.last().unwrap(), FORM_LAPTOP);
+        // Decoding legacy bytes yields FORM_UNKNOWN cleanly.
+        let Msg::MeetHi { form, platform, .. } = Msg::decode(&legacy_hi[4..]).unwrap() else { panic!() };
+        assert_eq!(platform, PLATFORM_PC);
+        assert_eq!(form, FORM_UNKNOWN);
+        assert!(!is_mobile(PLATFORM_PC, FORM_LAPTOP));
+        assert!(is_mobile(PLATFORM_ANDROID, FORM_TABLET));
+        assert_eq!(normalize_form(PLATFORM_ANDROID, FORM_UNKNOWN), FORM_PHONE);
+        assert_eq!(normalize_form(PLATFORM_PC, FORM_LAPTOP), FORM_LAPTOP);
     }
 
     #[test]

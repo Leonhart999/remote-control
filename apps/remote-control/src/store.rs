@@ -27,14 +27,15 @@ pub struct Device {
     pub forgotten: bool,
     /// Added here, the other side not told yet.
     pub tell: bool,
-    /// It said it is a phone (in its meet hello or welcome); false for a
-    /// computer, and for any device from before this was kept.
+    /// It said it is a mobile device (phone or tablet); false for a computer.
     pub phone: bool,
+    /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
+    pub form: u8,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0 }
     }
 }
 
@@ -121,6 +122,17 @@ impl Store {
                 let flags = f.get(1).copied().unwrap_or("");
                 let name = f.get(2).map_or(String::new(), |n| clean(n));
                 let d = if v2 {
+                    let form = if flags.contains('T') {
+                        rc_proto::proto::FORM_TABLET
+                    } else if flags.contains('P') {
+                        rc_proto::proto::FORM_PHONE
+                    } else if flags.contains('l') {
+                        rc_proto::proto::FORM_LAPTOP
+                    } else if flags.contains('d') {
+                        rc_proto::proto::FORM_DESKTOP
+                    } else {
+                        rc_proto::proto::FORM_UNKNOWN
+                    };
                     Device {
                         id,
                         name,
@@ -129,7 +141,8 @@ impl Store {
                         addrs: addrs(f.get(4).copied()),
                         forgotten: flags.contains('f'),
                         tell: flags.contains('t'),
-                        phone: flags.contains('p'),
+                        phone: flags.contains('p') || matches!(form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET),
+                        form,
                     }
                 } else {
                     if flags.contains('s') {
@@ -153,12 +166,20 @@ impl Store {
     pub fn save(&self) -> Result<()> {
         let mut text = format!("{HEADER}\n");
         for d in &self.devices {
+            let form_flag = match d.form {
+                rc_proto::proto::FORM_DESKTOP => "d",
+                rc_proto::proto::FORM_LAPTOP => "l",
+                rc_proto::proto::FORM_PHONE => "P",
+                rc_proto::proto::FORM_TABLET => "T",
+                _ => "",
+            };
+            let is_mobile = d.phone || matches!(d.form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET);
             let flags = format!(
-                "{}{}{}{}",
+                "{}{}{}{}{form_flag}",
                 if d.auto_accept { "a" } else { "" },
                 if d.forgotten { "f" } else { "" },
                 if d.tell { "t" } else { "" },
-                if d.phone { "p" } else { "" }
+                if is_mobile { "p" } else { "" },
             );
             let addrs: Vec<String> = d.addrs.iter().map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
