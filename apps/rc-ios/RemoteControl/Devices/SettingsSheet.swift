@@ -7,6 +7,8 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var saved = false
+    @State private var showAddRelay = false
+    @State private var relayToRemove: OwnRelay?
     @FocusState private var nameFocused: Bool
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
 
@@ -65,9 +67,7 @@ struct SettingsSheet: View {
                     Text(connectionFooter)
                 }
 
-                if !model.ownRelays.isEmpty {
-                    primaryRelaySection
-                }
+                ownRelaysSection
 
                 NetworkCheckSection(model: model)
 
@@ -112,6 +112,28 @@ struct SettingsSheet: View {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !Task.isCancelled { saved = false }
             }
+            .sheet(isPresented: $showAddRelay) {
+                AddDeviceSheet(model: model).modifier(AppAppearanceModifier())
+            }
+            .confirmationDialog(
+                "移除自建中转",
+                isPresented: Binding(
+                    get: { relayToRemove != nil },
+                    set: { if !$0 { relayToRemove = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: relayToRemove
+            ) { relay in
+                Button("移除 \(relayDisplayName(relay))", role: .destructive) {
+                    model.removeOwnRelay(relay.url)
+                    relayToRemove = nil
+                }
+                Button("取消", role: .cancel) {
+                    relayToRemove = nil
+                }
+            } message: { _ in
+                Text("移除后将不再通过这台中转服务器连接，可随时重新粘贴中转码添加。")
+            }
         }
         // Swiping the sheet away or tapping outside it saves too, as Android commits on blur.
         .onDisappear(perform: save)
@@ -122,43 +144,77 @@ struct SettingsSheet: View {
         return model.ownRelayCount > 0 ? "只走中转：跳过直连，只经自建中转连接。" + touch : touch
     }
 
-    /// One row per self-hosted relay plus 不设首选; the checked row is the current choice.
-    private var primaryRelaySection: some View {
-        let none = !model.ownRelays.contains { $0.primary }
+    /// Configured self-hosted relays: toggle primary, remove a relay, or add a new relay code.
+    private var ownRelaysSection: some View {
+        let hasPrimary = model.ownRelays.contains { $0.primary }
         return Section {
-            choiceRow("不设首选（自动）", selected: none) {
-                if !none { model.setPrimaryRelay("") }
-            }
             ForEach(model.ownRelays) { relay in
-                choiceRow(relay.host.isEmpty ? relay.url : relay.host, selected: relay.primary) {
-                    if !relay.primary { model.setPrimaryRelay(relay.url) }
-                }
+                ownRelayRow(relay)
+            }
+            Button {
+                showAddRelay = true
+            } label: {
+                Label("添加中转服务器", systemImage: "plus")
             }
         } header: {
-            Text("首选中转")
+            Text("自建中转")
         } footer: {
-            Text(none ? "走中转时自动选最快的自建中转，线路变慢时中途切换" : "走中转时固定走首选；它不可用时自动换到别的中转，恢复稳定后再换回。和「只走中转」一起用可锁定这台中转测试")
+            Text(ownRelaysFooter(hasPrimary: hasPrimary))
         }
     }
 
-    private func choiceRow(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
+    private func ownRelaysFooter(hasPrimary: Bool) -> String {
+        if model.ownRelays.isEmpty {
+            return "直连受阻时走自建中转；粘贴 rcr1… 中转码即可添加"
+        }
+        if hasPrimary {
+            return "走中转时固定走首选；它不可用时自动换到别的中转，恢复稳定后再换回。和「只走中转」一起用可锁定这台中转测试"
+        }
+        return "直连受阻时走中转；未设首选时每次连接自动选最快的自建中转，线路变慢时中途切换"
+    }
+
+    private func relayDisplayName(_ relay: OwnRelay) -> String {
+        relay.host.isEmpty ? relay.url : relay.host
+    }
+
+    private func ownRelayRow(_ relay: OwnRelay) -> some View {
+        let title = relayDisplayName(relay)
+        return HStack(spacing: Theme.Spacing.s) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
+                    .font(.system(.subheadline, design: .monospaced))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Spacer()
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .accessibilityHidden(true)
-                }
+                Text(relay.primary ? "首选" : "自动择优")
+                    .font(.footnote)
+                    .foregroundStyle(relay.primary ? Color.accentColor : .secondary)
             }
-            .contentShape(Rectangle())
+            Spacer(minLength: Theme.Spacing.s)
+            Button(relay.primary ? "取消首选" : "设为首选") {
+                model.setPrimaryRelay(relay.primary ? "" : relay.url)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityLabel(relay.primary ? "取消首选 \(title)" : "将 \(title) 设为首选")
+
+            Button(role: .destructive) {
+                relayToRemove = relay
+            } label: {
+                Image(systemName: "trash")
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("删除中转 \(title)")
         }
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                relayToRemove = relay
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
     }
 
     /// Saves the name; "已保存" shows only when it really changed.

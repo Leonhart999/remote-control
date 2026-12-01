@@ -216,6 +216,28 @@ impl Store {
         self.save();
     }
 
+    /// Removes the self-hosted relay group matching `url`, clearing `primary_relay` if it matched.
+    /// Returns whether any relay was removed.
+    pub fn remove_own_relay(&mut self, url: &str) -> bool {
+        let before = self.data.own_relays.len();
+        let removed_primary = self
+            .data
+            .own_relays
+            .iter()
+            .any(|g| Self::group_matches(g, url) && self.is_primary_group(g));
+        self.data
+            .own_relays
+            .retain(|g| !Self::group_matches(g, url));
+        if self.data.own_relays.len() == before {
+            return false;
+        }
+        if removed_primary {
+            self.data.primary_relay = None;
+        }
+        self.save();
+        true
+    }
+
     pub fn upsert_device(
         &mut self,
         id: &EndpointId,
@@ -340,6 +362,41 @@ mod tests {
         let (_, saved) = Store::load(&dir, |_| panic!("unexpected recovery")).unwrap();
         assert_eq!(saved.data.forgotten, ["one"]);
         assert_eq!(fs::read(&bad).unwrap(), [0xff]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_own_relay_deletes_matching_group_and_clears_primary() {
+        let dir = std::env::temp_dir().join(format!("rc-store-relay-{}", SecretKey::generate().public()));
+        fs::create_dir(&dir).unwrap();
+        let (_, mut store) = Store::load(&dir, |_| panic!("unexpected recovery")).unwrap();
+        let a: RelayUrl = "https://relay-a.example.com:7843/".parse().unwrap();
+        let a_alt: RelayUrl = "https://198.51.100.10:7843/".parse().unwrap();
+        let b: RelayUrl = "https://relay-b.example.com:7843/".parse().unwrap();
+        store.add_own_relay(&[a.clone(), a_alt.clone()]);
+        store.add_own_relay(&[b.clone()]);
+        assert!(store.set_primary(Some(a.as_str())));
+        assert!(store.primary_group().is_some());
+
+        // Non-existent relay is a no-op.
+        assert!(!store.remove_own_relay("https://missing.example.com:7843/"));
+        assert_eq!(store.data.own_relays.len(), 2);
+
+        // Removing via an alternate URL in the primary group deletes the group and clears primary.
+        assert!(store.remove_own_relay(a_alt.as_str()));
+        assert_eq!(store.data.own_relays.len(), 1);
+        assert!(store.data.primary_relay.is_none());
+        assert!(store.primary_group().is_none());
+
+        // Persisted to disk.
+        let (_, reloaded) = Store::load(&dir, |_| panic!("unexpected recovery")).unwrap();
+        assert_eq!(reloaded.data.own_relays.len(), 1);
+        assert_eq!(reloaded.data.own_relays[0], vec![b.to_string()]);
+        assert!(reloaded.data.primary_relay.is_none());
+
+        // Removing the remaining relay leaves the list empty.
+        assert!(store.remove_own_relay(b.as_str()));
+        assert!(store.data.own_relays.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

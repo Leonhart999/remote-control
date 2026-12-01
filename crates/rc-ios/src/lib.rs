@@ -353,6 +353,20 @@ pub unsafe extern "C" fn rc_set_primary_relay(url: *const c_char) {
     })
 }
 
+/// Removes a self-hosted relay by one of its URLs (from `own_relays[].url` in the devices JSON).
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_remove_own_relay(url: *const c_char) {
+    ffi(|| (), || {
+        let url = unsafe { rstr(url) };
+        if let Some(eng) = get_engine() {
+            eng.remove_own_relay(url.trim());
+        }
+    })
+}
+
 /// The default network changed (Wi-Fi / cellular / VPN / new addresses). Call it debounced from
 /// an `NWPathMonitor` update.
 #[unsafe(no_mangle)]

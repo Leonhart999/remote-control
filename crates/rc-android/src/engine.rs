@@ -575,6 +575,34 @@ impl Engine {
         emit_devices(&self.inner);
     }
 
+    /// Removes a self-hosted relay by any of its URLs (from `own_relays[].url`),
+    /// updates the primary relay selector, and rebuilds the lobby endpoint.
+    pub fn remove_own_relay(&self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (removed, primary_group) = {
+            let mut st = self.inner.store.lock().unwrap();
+            let removed = st.remove_own_relay(trimmed);
+            (removed, st.primary_group())
+        };
+        if !removed {
+            return;
+        }
+        tracing::info!("removed own relay: {trimmed}");
+        rc_proto::select::set_primary(primary_group.unwrap_or_default());
+        emit_devices(&self.inner);
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            if let Err(err) = rebuild_endpoint(&inner).await {
+                tracing::warn!("rebuild endpoint after removing own relay failed: {err:#}");
+            }
+            inner.guests_wake.notify_one();
+            emit_devices(&inner);
+        });
+    }
+
     /// The phone's default network changed (Wi-Fi ⇄ mobile data, VPN on/off,
     /// new addresses). Android gives native code no such signal, so the app
     /// calls this from a `ConnectivityManager` callback.

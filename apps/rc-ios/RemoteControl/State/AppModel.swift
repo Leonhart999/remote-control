@@ -367,6 +367,11 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.setPrimaryRelay(url) }
     }
 
+    /// Removes a configured self-hosted relay by its URL.
+    func removeOwnRelay(_ url: String) {
+        io.async { self.bridge.removeOwnRelay(url) }
+    }
+
     // MARK: - Network check
 
     @MainActor
@@ -780,6 +785,11 @@ final class AppModel: ObservableObject {
         localDeviceId = payload.deviceId
         ownRelayCount = payload.ownRelayCount
         ownRelays = payload.ownRelays
+        if ownRelayCount == 0 && relayOnly {
+            relayOnly = false
+            defaults.set(false, forKey: "relay_only")
+            io.async { self.bridge.setRelayOnly(false) }
+        }
         // Refusal reasons come from the shared engine, which says 手机.
         devices = payload.devices.map { d in
             var d = d

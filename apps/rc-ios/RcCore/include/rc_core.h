@@ -60,6 +60,8 @@ void rc_set_device_name(const char *name);
 void rc_trigger_scan(void);
 /// Sets the primary self-hosted relay by one of its URLs; "" clears it (best relay per connection).
 void rc_set_primary_relay(const char *url);
+/// Removes a self-hosted relay by one of its URLs (from `own_relays[].url`).
+void rc_remove_own_relay(const char *url);
 /// The default network changed; call debounced.
 void rc_network_changed(void);
 /// The app came to the foreground: redial now, resume the picture with a key frame.

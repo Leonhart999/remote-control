@@ -116,6 +116,7 @@ final class RcBridge {
     func setDeviceName(_ name: String) { rc_set_device_name(name) }
     func triggerScan() { rc_trigger_scan() }
     func setPrimaryRelay(_ url: String) { rc_set_primary_relay(url) }
+    func removeOwnRelay(_ url: String) { rc_remove_own_relay(url) }
     func networkChanged() { rc_network_changed() }
     func onForeground() { rc_on_foreground() }
     func onBackground() { rc_on_background() }
