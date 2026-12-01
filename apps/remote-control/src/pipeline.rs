@@ -204,16 +204,6 @@ fn refine_done(bytes: usize, budget: usize) -> bool {
     bytes < (budget / 10).max(250)
 }
 
-/// A refine frame of at least a quarter of its budget and within 10% of the
-/// one before: the encoder fills its rate with padding (Intel QSV H.264 under
-/// CBR put out ~49 KB per still frame on ROG, 2026-12-01) instead of adding detail.
-fn refine_flat(bytes: usize, prev: usize, budget: usize) -> bool {
-    prev > 0 && bytes >= budget / 4 && bytes.abs_diff(prev) * 10 <= prev
-}
-
-/// That many such frames in a row end the refining.
-const REFINE_FLAT_RUN: u32 = 8;
-
 /// How long one frame may take in the encoder. 100 ms failed a single slow
 /// frame of Intel UHD (Tiger Lake) HEVC at 2560x1440 and dropped HEVC for the
 /// session (ROG, 2026-12-01).
@@ -1234,10 +1224,6 @@ fn stream(
     let mut refining = false;
     // Earliest start of the next still-picture refine (a frame interval apart).
     let mut refine_next: Option<Instant> = None;
-    // Refine frames in a row that came out large and about the same size: an
-    // encoder padding its frames to the rate (CBR) rather than converging.
-    let mut flat_run = 0u32;
-    let mut last_refine_bytes = 0usize;
     // This round of refining so far: frames, bytes, since when (for the log).
     let mut refined = (0u32, 0usize, Instant::now());
     let mut due: Option<Instant> = None;
@@ -1552,7 +1538,11 @@ fn stream(
                 pending = Some(shown_at);
                 continue;
             }
-            Err(err) if changed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) => {
+            // Not QSV: it takes rate changes in place (a failed reset keeps the
+            // old rate), so its errors, such as one slow frame's sync timeout,
+            // say nothing about rate changes. Marking it would rebuild it, with
+            // a key frame, on every later change.
+            Err(err) if !enc.is_qsv() && changed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) => {
                 log!("encoder died after a bitrate change ({err:#}); changing the bitrate by rebuilding it from now on");
                 quirks.dies = true;
                 changed_at = None;
@@ -1584,14 +1574,8 @@ fn stream(
             tiny_run = if refine_done(e.data.len(), budget) { tiny_run + 1 } else { 0 };
             refined.0 += 1;
             refined.1 += e.data.len();
-            let len = e.data.len();
-            flat_run = if refine_flat(len, last_refine_bytes, budget) { flat_run + 1 } else { 0 };
-            last_refine_bytes = len;
             if tiny_run >= refine_tiny_run(fps) {
                 log_refined(&refined, "nothing left to add");
-                refine_until = None;
-            } else if flat_run >= REFINE_FLAT_RUN {
-                log_refined(&refined, "the encoder pads instead of converging");
                 refine_until = None;
             }
         } else if !refine_done(e.data.len(), budget) {
@@ -1602,8 +1586,6 @@ fn stream(
             }
             refine_until = Some(Instant::now() + REFINE);
             tiny_run = 0;
-            flat_run = 0;
-            last_refine_bytes = 0;
         }
         let mut payload = Vec::with_capacity(e.data.len() + crate::proto::FRAME_HDR);
         let hevc = enc.format == Codec::Hevc;
@@ -1824,15 +1806,6 @@ mod tests {
         assert!(pace.next(None, now) - now < Duration::from_millis(9));
         let gap = pace.next_refine(now) - now;
         assert!(gap > Duration::from_millis(16) && gap < Duration::from_millis(17));
-    }
-
-    #[test]
-    fn padded_refines_stop() {
-        let budget = 74_000;
-        assert!(super::refine_flat(49_000, 48_000, budget), "CBR padding: big and flat");
-        assert!(!super::refine_flat(49_000, 0, budget), "nothing to compare with yet");
-        assert!(!super::refine_flat(30_000, 48_000, budget), "still shrinking");
-        assert!(!super::refine_flat(9_000, 9_100, budget), "small frames end by refine_done");
     }
 
     #[test]

@@ -572,6 +572,11 @@ impl Encoder {
         }
     }
 
+    /// Intel oneVPL (QSV) rather than a Media Foundation encoder.
+    pub fn is_qsv(&self) -> bool {
+        matches!(self.backend, Backend::Qsv(_))
+    }
+
     /// Encodes one NV12 (AYUV if `yuv444`) frame and waits up to `timeout` for the result.
     /// `None` means the encoder has not produced it yet; it comes with a later call.
     /// `qp`: the quantiser for this frame, in QP-control mode.
