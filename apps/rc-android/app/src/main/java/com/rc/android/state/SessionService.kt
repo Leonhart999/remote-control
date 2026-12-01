@@ -59,6 +59,13 @@ class SessionService : Service() {
             Log.w(TAG, "startForeground failed: ${e.message}")
             stopSelf()
         }
+        if (!startedHere) {
+            // Android brought the service back in a new process after killing the app (ColorOS
+            // does this when a locked card is swiped away): no session lives here. Stopping only
+            // after startForeground, as a start that asked for one must get it first.
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 
@@ -106,7 +113,12 @@ class SessionService : Service() {
         @Volatile
         var onDisconnect: (() -> Unit)? = null
 
+        /** Whether this process started a session; false in a process Android started for the service alone. */
+        @Volatile
+        private var startedHere = false
+
         fun start(context: Context, name: String) {
+            startedHere = true
             val i = Intent(context, SessionService::class.java).putExtra(EXTRA_NAME, name)
             try {
                 context.startForegroundService(i)
