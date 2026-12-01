@@ -109,7 +109,7 @@ struct HubView: View {
     @ViewBuilder
     private func windowList(layout: HubLayoutResult) -> some View {
         if model.windows.isEmpty {
-            Text(layout.sideBySide ? "等待同步运行中的窗口（点左侧画面直接进入桌面）" : "等待同步运行中的窗口（点上方画面直接进入桌面）")
+            Text(emptyWindowsText(sideBySide: layout.sideBySide))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -146,6 +146,12 @@ struct HubView: View {
                 }
             }
         }
+    }
+
+    /// Only a live session can open the desktop by tapping the picture.
+    private func emptyWindowsText(sideBySide: Bool) -> String {
+        guard model.phase == .connected else { return "连接后显示电脑上运行的窗口" }
+        return sideBySide ? "等待同步运行中的窗口（点左侧画面直接进入桌面）" : "等待同步运行中的窗口（点上方画面直接进入桌面）"
     }
 
     private func gridColumns(_ n: Int) -> [GridItem] {
@@ -213,7 +219,11 @@ struct HubTopBar: View {
         switch model.phase {
         case .idle, .disconnected, .error, .waitingConsent:
             leavesAtOnce = true
-        case .connecting, .connected, .paused:
+        case .connecting:
+            // The first dial leaves at once, as on Android; a redial of a live session (the
+            // picture was already up) keeps the double-tap guard.
+            leavesAtOnce = !model.hasFirstFrame
+        case .connected, .paused:
             leavesAtOnce = false
         }
         if leavesAtOnce {
@@ -274,13 +284,19 @@ struct MonitorPill: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
+        // Segments while they fit; a menu when many monitors would overflow the width.
+        ViewThatFits(in: .horizontal) {
+            picker.pickerStyle(.segmented).fixedSize()
+            picker.pickerStyle(.menu)
+        }
+    }
+
+    private var picker: some View {
         Picker("显示器", selection: selection) {
             ForEach(model.monitors) { m in
                 Text(m.shortRes.isEmpty ? m.title : "\(m.title) \(m.shortRes)").tag(m.index)
             }
         }
-        .pickerStyle(.segmented)
-        .fixedSize()
     }
 
     private var selection: Binding<Int> {
@@ -299,10 +315,9 @@ struct HubDesktopTile: View {
         ZStack {
             HubPreview(model: model, streamSize: model.streamSize, active: model.layer == .hub)
                 .accessibilityHidden(true)
-            // Taps land on a SwiftUI layer above the UIKit preview.
+            // VoiceOver's element for the picture; taps are handled on the whole tile below.
             Color.clear
                 .contentShape(Rectangle())
-                .onTapGesture { if isLive { model.enterFullscreen() } }
                 .accessibilityElement()
                 .accessibilityLabel("电脑桌面预览")
                 .accessibilityHint("进入全屏控制整个桌面")
@@ -315,6 +330,10 @@ struct HubDesktopTile: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        // On the whole tile, so the status overlay does not swallow the tap (its own buttons
+        // still win); as on Android, a live session opens fullscreen while the picture loads.
+        .contentShape(Rectangle())
+        .onTapGesture { if isLive { model.enterFullscreen() } }
         .overlay(alignment: .topTrailing) {
             if isLive && model.hasFirstFrame {
                 Button(action: model.enterFullscreen) {
@@ -396,28 +415,36 @@ struct RememberRequestBanner: View {
     let onAgree: () -> Void
     let onRefuse: () -> Void
 
+    private var message: String { "「\(device.displayName)」想记住这台设备" }
+
     var body: some View {
         HStack(spacing: Theme.Spacing.s) {
-            Text("「\(device.displayName)」想记住这台设备")
+            Text(message)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button("拒绝", action: onRefuse)
-                .font(.caption.weight(.medium))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            Button(action: onRefuse) {
+                Text("拒绝").frame(minHeight: Theme.Size.hit)
+            }
+            .font(.subheadline.weight(.medium))
+            .buttonStyle(.bordered)
 
-            Button("同意", action: onAgree)
-                .font(.caption.weight(.medium))
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            Button(action: onAgree) {
+                Text("同意").frame(minHeight: Theme.Size.hit)
+            }
+            .font(.subheadline.weight(.medium))
+            .buttonStyle(.borderedProminent)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 460)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 520)
         .floatingGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .contain)
+        .onAppear {
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
     }
 }

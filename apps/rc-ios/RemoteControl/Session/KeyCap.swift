@@ -6,6 +6,8 @@ struct KeyCap: View {
     let key: KeyBar.Key
     let state: ModifierState
     let action: () -> Void
+    /// Locks a modifier key at once; offered as the accessibility action 锁定.
+    var onLock: () -> Void = {}
 
     /// Key cap corner radius; reads concentric inside the panel's inner radius.
     static let radius: CGFloat = 10
@@ -25,6 +27,7 @@ struct KeyCap: View {
         .accessibilityHint(key.mod ? KeyCap.modifierHint : "")
         .accessibilityValue(key.mod ? KeyCap.stateName(state) : "")
         .accessibilityAddTraits(state != .off ? AccessibilityTraits.isSelected : AccessibilityTraits())
+        .modifier(KeyCap.LockAction(enabled: key.mod && state != .locked, lock: onLock))
     }
 
     @ViewBuilder
@@ -60,7 +63,24 @@ struct KeyCap: View {
         }
     }
 
-    static let modifierHint = "轻点一次只对下一个键或点击生效，快速连点两次锁定，再点一次松开"
+    /// Hints are read by VoiceOver, where a timed double tap cannot work: it names the
+    /// 锁定 action instead.
+    static let modifierHint = "轻点一次只对下一个键或点击生效；在操作菜单中选择“锁定”可一直按住，再点一次松开"
+
+    /// The accessibility action 锁定 on a modifier key that is not locked yet.
+    struct LockAction: ViewModifier {
+        let enabled: Bool
+        let lock: () -> Void
+
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if enabled {
+                content.accessibilityAction(named: Text("锁定"), lock)
+            } else {
+                content
+            }
+        }
+    }
 
     static func stateName(_ state: ModifierState) -> String {
         switch state {

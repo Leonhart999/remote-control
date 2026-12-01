@@ -3,7 +3,8 @@ name: iOS
 on:
   push:
     branches: ["**"]
-    paths:
+    tags: ["ios-v*"]
+    paths: &ios_paths
       - "apps/rc-ios/**"
       - "crates/**"
       - "apps/rc-relay/**"
@@ -12,48 +13,89 @@ on:
       - "Cargo.lock"
       - ".github/workflows/ios.yml"
   pull_request:
-    paths:
-      - "apps/rc-ios/**"
-      - "crates/**"
-      - ".github/workflows/ios.yml"
+    paths: *ios_paths
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner label
+        type: string
+        default: macos-26-intel
+        required: true
 
 jobs:
   ios:
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      XCODEGEN_VERSION: 2.42.0
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,x86_64-apple-ios
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        run: |
+          version=$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0]).fetch("settings").fetch("base").fetch("MARKETING_VERSION")' apps/rc-ios/project.yml)
+          if [[ "$GITHUB_REF_NAME" != "ios-v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME differs from MARKETING_VERSION $version"
+            exit 1
+          fi
+
+      - name: Select newest installed Xcode
+        run: |
+          developer=$(python3 - <<'PY'
+          from pathlib import Path
+          import plistlib, re
+
+          installs = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              contents = app.resolve() / "Contents"
+              if not (contents / "Developer/usr/bin/xcodebuild").is_file():
+                  continue
+              with (contents / "version.plist").open("rb") as f:
+                  info = plistlib.load(f)
+              version = tuple(map(int, re.findall(r"\d+", info["CFBundleShortVersionString"])))
+              build = re.split(r"(\d+)", info.get("ProductBuildVersion", ""))
+              installs.append((version, tuple(int(s) if s.isdigit() else s for s in build), contents))
+          if not installs:
+              raise SystemExit("No Xcode installation found in /Applications")
+          print(max(installs)[2] / "Developer")
+          PY
+          )
+          export DEVELOPER_DIR="$developer"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          echo "Using $DEVELOPER_DIR"
+          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ios
           cache-on-failure: true
 
-      - name: Rust tests (C interface)
-        run: cargo test -p rc-ios
-
-      - name: Build RcCore.xcframework (Rust engine)
-        env:
-          IOS_SIM_TARGET: x86_64-apple-ios
-        run: bash apps/rc-ios/scripts/build-core.sh
+      - name: Rust tests
+        run: |
+          cargo test --locked -p rc-proto -p rc-stream -p rc-ios
+          cargo check --locked -p rc-android
+          cargo test --locked -p rc-android --lib
 
       - name: Generate Xcode project
         run: |
-          brew install xcodegen
-          cd apps/rc-ios && xcodegen generate
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd apps/rc-ios
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
 
       - name: Logic tests (simulator)
         id: simulator_tests
         timeout-minutes: 20
         run: |
           cd apps/rc-ios
-          SIM=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPad")))')
+          SIM=$(python3 scripts/select-simulator.py)
           xcrun simctl bootstatus "$SIM" -b
-          xcodebuild test -project RemoteControl.xcodeproj -scheme RemoteControl \
+          xcodebuild test -project RemoteControl.xcodeproj -scheme RemoteControlLogicTests \
             -destination "id=$SIM" -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/LogicTests.xcresult" \
             -only-testing:RemoteControlTests -quiet
@@ -67,22 +109,28 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      - name: Build RcCore.xcframework (Rust engine)
+        run: bash apps/rc-ios/scripts/build-core.sh
+
       - name: Build unsigned IPA
-        env:
-          RC_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/ios-v') && github.ref_name || '' }}
         run: |
           cd apps/rc-ios
-          VERSION="${RC_BUILD_VERSION#ios-v}"
           xcodebuild build -project RemoteControl.xcodeproj -scheme RemoteControl \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build/dd \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            ${VERSION:+MARKETING_VERSION=$VERSION} CURRENT_PROJECT_VERSION=${{ github.run_number }} -quiet
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" -quiet
           APP=build/dd/Build/Products/Release-iphoneos/RemoteControl.app
           mkdir -p build/ipa/Payload
           cp -R "$APP" build/ipa/Payload/
           (cd build/ipa && zip -qry ../remote-control.ipa Payload)
-          ls -l build/remote-control.ipa
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import plistlib, zipfile
+          with zipfile.ZipFile("build/remote-control.ipa") as ipa:
+              info = plistlib.loads(ipa.read("Payload/RemoteControl.app/Info.plist"))
+          for field in ("DTSDKName", "DTXcode", "CFBundleShortVersionString", "CFBundleVersion"):
+              print(f"- {field} = {info[field]}")
+          PY
 
       - uses: actions/upload-artifact@v4
         with:

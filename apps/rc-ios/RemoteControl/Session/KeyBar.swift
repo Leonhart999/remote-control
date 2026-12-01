@@ -12,11 +12,15 @@ struct KeyBar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var modifiers: KeyModifiers
     let onClose: () -> Void
+    /// The draft field gave up the keyboard: the remote screen must take the hardware
+    /// keyboard back, or its keys go nowhere.
+    var onReleaseFocus: () -> Void = {}
 
     @State private var draft = ""
     @State private var pcKeyboardOpen = false
     @State private var focused = false
     @State private var isComposing = false
+    @State private var draftHandle = DraftFieldHandle()
 
     struct Key: Identifiable {
         let label: String
@@ -80,6 +84,8 @@ struct KeyBar: View {
     private static let sendLabelMinHeight: CGFloat = 30
     /// Height of the hairline between key clusters, a little shorter than a key cap.
     private static let separatorHeight: CGFloat = 24
+    /// The draft field keeps at least this width; buttons give way first in a narrow window.
+    private static let draftMinWidth: CGFloat = 96
 
     var body: some View {
         VStack(spacing: Theme.Spacing.s) {
@@ -108,6 +114,9 @@ struct KeyBar: View {
         .frame(maxWidth: Theme.Size.panelMaxWidth)
         .floatingGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .animation(Theme.Motion.quick, value: pcKeyboardOpen)
+        // Rows and icon buttons stop growing here; the icon buttons offer the large content
+        // viewer for the larger accessibility sizes.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .onDisappear { focused = false }
     }
 
@@ -120,12 +129,17 @@ struct KeyBar: View {
             modifierActive: { modifiers.anyActive },
             onModifierText: { sendAsKeys($0) },
             onEmptyBackspace: { tapKey(Scan.backspace) },
-            onSubmit: { submitFromKeyboard() }
+            onSubmit: { submitFromKeyboard() },
+            onForwardKey: { tapKey($0) },
+            onFocusReleased: { onReleaseFocus() },
+            handle: draftHandle
         )
         .accessibilityLabel("文字输入框")
         .accessibilityHint("输入后点发送；为空时退格直接发给电脑；按住修饰键时输入的字符直接作为组合键发出")
+        // The field's own height follows the text size; it is padded to at least 44 pt.
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, Theme.Spacing.m)
-        .frame(height: Theme.Size.hit)
+        .frame(minWidth: Self.draftMinWidth, minHeight: Theme.Size.hit)
         .background(
             Theme.Colors.onGlassFill,
             in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
@@ -136,33 +150,47 @@ struct KeyBar: View {
         }
     }
 
+    /// 发送 and the Return button. In a narrow window 发送 gives way (the system keyboard's
+    /// Send key does the same), so the draft field keeps its width.
     private var sendButtons: some View {
-        HStack(spacing: Theme.Spacing.s) {
-            Button(action: sendTyped) {
-                Text("发送")
-                    .bold()
-                    .frame(minHeight: Self.sendLabelMinHeight)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Spacing.s) {
+                sendButton
+                returnButton
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.roundedRectangle(radius: Theme.Radius.inner))
-            .disabled(draft.isEmpty || isComposing)
-            .accessibilityHint("只发文字，不按回车")
-
-            Button(action: sendWithEnter) {
-                Label(draft.isEmpty ? "发送回车" : "发送并回车", systemImage: "return")
-                    .labelStyle(.iconOnly)
-                    .font(Font.body.bold())
-                    .frame(width: Theme.Size.hit, height: Theme.Size.hit)
-                    .background(
-                        Theme.Colors.onGlassFill,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isComposing)
-            .accessibilityHint(draft.isEmpty ? "直接向电脑发送回车键" : "发送输入框里的文字，再按回车")
+            .fixedSize(horizontal: true, vertical: false)
+            returnButton
         }
+    }
+
+    private var sendButton: some View {
+        Button(action: sendTyped) {
+            Text("发送")
+                .bold()
+                .frame(minHeight: Self.sendLabelMinHeight)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.roundedRectangle(radius: Theme.Radius.inner))
+        .disabled(draft.isEmpty || isComposing)
+        .accessibilityHint("只发文字，不按回车")
+    }
+
+    private var returnButton: some View {
+        Button(action: sendWithEnter) {
+            Label(draft.isEmpty ? "发送回车" : "发送并回车", systemImage: "return")
+                .labelStyle(.iconOnly)
+                .font(Font.body.bold())
+                .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+                .background(
+                    Theme.Colors.onGlassFill,
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isComposing)
+        .accessibilityShowsLargeContentViewer()
+        .accessibilityHint(draft.isEmpty ? "直接向电脑发送回车键" : "发送输入框里的文字，再按回车")
     }
 
     private var toggleButtons: some View {
@@ -179,11 +207,12 @@ struct KeyBar: View {
                 Label("关闭键盘栏", systemImage: "xmark")
                     .labelStyle(.iconOnly)
                     .font(Font.body.bold())
-                    .frame(width: Theme.Size.hit, height: Theme.Size.hit)
+                    .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
                     .background(Theme.Colors.onGlassFill, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityShowsLargeContentViewer()
             .accessibilityHint("收起整个键盘栏，松开按住的修饰键")
         }
     }
@@ -191,14 +220,18 @@ struct KeyBar: View {
     /// Named, not just an arrow, so the full keyboard is easy to find; the name drops in narrow windows.
     private var pcKeyboardButton: some View {
         Button(action: togglePcKeyboard) {
+            // Each label keeps its ideal width, so a window too narrow for the full name falls
+            // back to PC instead of truncating it.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {
                     Text("电脑键盘")
                     Image(systemName: pcKeyboardOpen ? "chevron.up" : "chevron.down")
                 }
                 .padding(.horizontal, Theme.Spacing.m)
+                .fixedSize()
                 Text("PC")
                     .padding(.horizontal, Theme.Spacing.s)
+                    .fixedSize()
             }
             .font(Font.subheadline.weight(.semibold))
             .foregroundStyle(pcKeyboardOpen ? Color.accentColor : Color.primary)
@@ -210,7 +243,7 @@ struct KeyBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .fixedSize()
+        .accessibilityShowsLargeContentViewer()
         .accessibilityLabel("电脑键盘")
         .accessibilityValue(pcKeyboardOpen ? "已展开" : "已收起")
         .accessibilityHint(pcKeyboardOpen ? "收起电脑键盘，回到输入框" : "展开完整电脑键盘，含字母、F 键和修饰键")
@@ -229,7 +262,7 @@ struct KeyBar: View {
                 .labelStyle(.iconOnly)
                 .font(Font.body.weight(.semibold))
                 .foregroundStyle(on ? Color.accentColor : Color.primary)
-                .frame(width: Theme.Size.hit, height: Theme.Size.hit)
+                .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
                 .background(
                     on ? Color.accentColor.opacity(0.25) : Theme.Colors.onGlassFill,
                     in: RoundedRectangle(cornerRadius: Theme.Radius.inner, style: .continuous)
@@ -237,6 +270,7 @@ struct KeyBar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityShowsLargeContentViewer()
         .accessibilityValue(on ? "已弹出" : "已收起")
         .accessibilityHint(hint)
         .accessibilityAddTraits(on ? .isSelected : [])
@@ -251,8 +285,13 @@ struct KeyBar: View {
                     }
                     HStack(spacing: Theme.Spacing.xs) {
                         ForEach(Self.clusters[index]) { key in
-                            KeyCap(key: key, state: key.mod ? modifiers.state(key.scan) : .off) { tap(key) }
-                                .disabled(key.scan == Scan.backspace && isComposing)
+                            KeyCap(
+                                key: key,
+                                state: key.mod ? modifiers.state(key.scan) : .off,
+                                action: { tap(key) },
+                                onLock: { modifiers.lock(key.scan) }
+                            )
+                            .disabled(key.scan == Scan.backspace && isComposing)
                         }
                     }
                 }
@@ -274,6 +313,7 @@ struct KeyBar: View {
     private func togglePhoneKeyboard() {
         if focused && !pcKeyboardOpen {
             focused = false
+            onReleaseFocus()
         } else {
             pcKeyboardOpen = false
             focused = true
@@ -282,7 +322,11 @@ struct KeyBar: View {
 
     private func togglePcKeyboard() {
         pcKeyboardOpen.toggle()
-        if pcKeyboardOpen { focused = false }
+        if pcKeyboardOpen {
+            focused = false
+            // PC keyboard keys go out directly; the hardware keyboard goes back to the screen.
+            onReleaseFocus()
+        }
     }
 
     private func close() {
@@ -297,8 +341,10 @@ struct KeyBar: View {
         }
         if k.scan == Scan.backspace {
             guard !isComposing else { return }
-            if !draft.isEmpty {
-                draft.removeLast()
+            // Under the open PC keyboard the draft is hidden: Backspace is the computer's.
+            if !pcKeyboardOpen && !draft.isEmpty {
+                // Delete at the caret through the field; without focus the caret is at the end.
+                if draftHandle.deleteBackward?() != true { draft.removeLast() }
                 return
             }
         }

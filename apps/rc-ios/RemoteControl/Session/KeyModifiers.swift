@@ -19,6 +19,13 @@ final class KeyModifiers: ObservableObject {
         send(events)
     }
 
+    /// Locks a modifier down at once (accessibility action), without the timed double tap.
+    func lock(_ scan: Int) {
+        guard latch.state(scan) != .locked else { return }
+        beforeChange()
+        send(latch.lock(scan))
+    }
+
     /// After a key or click went out: armed modifiers come up, locked ones stay.
     func releaseArmed() {
         guard latch.anyActive else { return }

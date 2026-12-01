@@ -22,7 +22,7 @@ use rc_android::{
 };
 
 /// Callback table filled in by the app. `ctx` is handed back unchanged to every function.
-/// All function pointers must be non-null.
+/// All function pointers except the optional audio callback must be non-null.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RcCallbacks {
@@ -76,7 +76,12 @@ pub struct RcCallbacks {
         data: *const u8,
         len: usize,
     ),
+    pub on_audio_pcm: Option<extern "C" fn(
+        ctx: *mut c_void, sample_rate: u32, channels: u8, pcm: *const i16, frames: usize,
+    )>,
 }
+
+const _: () = assert!(size_of::<RcCallbacks>() == 20 * size_of::<usize>());
 
 struct CCallback(RcCallbacks);
 
@@ -192,6 +197,12 @@ impl Callback for CCallback {
     fn on_video_frame(&self, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]) {
         (self.0.on_video_frame)(self.0.ctx, codec, key, width, height, host_us, data.as_ptr(), data.len());
     }
+
+    fn on_audio_pcm(&self, sample_rate: u32, channels: u8, pcm: &[i16]) {
+        if let Some(callback) = self.0.on_audio_pcm {
+            callback(self.0.ctx, sample_rate, channels, pcm.as_ptr(), pcm.len() / usize::from(channels));
+        }
+    }
 }
 
 static ENGINE: OnceLock<Mutex<Option<Arc<Engine>>>> = OnceLock::new();
@@ -201,7 +212,20 @@ fn engine_slot() -> &'static Mutex<Option<Arc<Engine>>> {
 }
 
 fn get_engine() -> Option<Arc<Engine>> {
-    engine_slot().lock().unwrap().clone()
+    engine_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Run the whole exported call inside the unwind boundary, including argument conversion.
+#[track_caller]
+fn ffi<T>(fallback: impl FnOnce() -> T, call: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(value) => value,
+        Err(_) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "rc-ios: panic at FFI entry {}", std::panic::Location::caller());
+            fallback()
+        }
+    }
 }
 
 /// Borrowed C string to an owned Rust string; null becomes empty.
@@ -234,9 +258,11 @@ fn i16c(v: i32) -> i16 {
 /// `s` must be null or a pointer returned by this library that was not freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_string_free(s: *mut c_char) {
-    if !s.is_null() {
-        drop(unsafe { CString::from_raw(s) });
-    }
+    ffi(|| (), || {
+        if !s.is_null() {
+            drop(unsafe { CString::from_raw(s) });
+        }
+    })
 }
 
 /// Starts the engine (or swaps the callbacks of the running one). Returns an empty string on
@@ -250,23 +276,25 @@ pub unsafe extern "C" fn rc_init(
     device_name: *const c_char,
     callbacks: RcCallbacks,
 ) -> *mut c_char {
-    let dir = PathBuf::from(unsafe { rstr(files_dir) });
-    let name = unsafe { rstr(device_name) };
-    let cb = Arc::new(CCallback(callbacks));
+    ffi(|| out("Engine initialization panicked"), || {
+        let dir = PathBuf::from(unsafe { rstr(files_dir) });
+        let name = unsafe { rstr(device_name) };
+        let cb = Arc::new(CCallback(callbacks));
 
-    let mut slot = engine_slot().lock().unwrap();
-    if let Some(eng) = slot.clone() {
-        drop(slot);
-        eng.replace_callback(cb);
-        return out("");
-    }
-    match Engine::start(dir, name, cb) {
-        Ok(eng) => {
-            *slot = Some(Arc::new(eng));
-            out("")
+        let mut slot = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(eng) = slot.clone() {
+            drop(slot);
+            eng.replace_callback(cb);
+            return out("");
         }
-        Err(e) => out(&format!("{e:#}")),
-    }
+        match Engine::start(dir, name, cb) {
+            Ok(eng) => {
+                *slot = Some(Arc::new(eng));
+                out("")
+            }
+            Err(e) => out(&format!("{e:#}")),
+        }
+    })
 }
 
 /// Extra LAN discovery targets, comma or space separated IPv4 addresses. Without the iOS
@@ -276,32 +304,38 @@ pub unsafe extern "C" fn rc_init(
 /// `csv` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_set_broadcasts(csv: *const c_char) {
-    let raw = unsafe { rstr(csv) };
-    let addrs: Vec<Ipv4Addr> = raw
-        .split([',', ' '])
-        .map(str::trim)
-        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
-        .collect();
-    if let Some(eng) = get_engine() {
-        eng.set_broadcast_addrs(addrs);
-    }
+    ffi(|| (), || {
+        let raw = unsafe { rstr(csv) };
+        let addrs: Vec<Ipv4Addr> = raw
+            .split([',', ' '])
+            .map(str::trim)
+            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+            .collect();
+        if let Some(eng) = get_engine() {
+            eng.set_broadcast_addrs(addrs);
+        }
+    })
 }
 
 /// # Safety
 /// `name` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_set_device_name(name: *const c_char) {
-    let name = unsafe { rstr(name) };
-    if let Some(eng) = get_engine() {
-        eng.set_device_name(&name);
-    }
+    ffi(|| (), || {
+        let name = unsafe { rstr(name) };
+        if let Some(eng) = get_engine() {
+            eng.set_device_name(&name);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_trigger_scan() {
-    if let Some(eng) = get_engine() {
-        eng.trigger_scan();
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.trigger_scan();
+        }
+    })
 }
 
 /// Sets the primary self-hosted relay by one of its URLs (from `own_relays[].url` in the devices
@@ -311,36 +345,44 @@ pub extern "C" fn rc_trigger_scan() {
 /// `url` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_set_primary_relay(url: *const c_char) {
-    let url = unsafe { rstr(url) };
-    if let Some(eng) = get_engine() {
-        eng.set_primary_relay(url.trim());
-    }
+    ffi(|| (), || {
+        let url = unsafe { rstr(url) };
+        if let Some(eng) = get_engine() {
+            eng.set_primary_relay(url.trim());
+        }
+    })
 }
 
 /// The default network changed (Wi-Fi / cellular / VPN / new addresses). Call it debounced from
 /// an `NWPathMonitor` update.
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_network_changed() {
-    if let Some(eng) = get_engine() {
-        eng.network_changed();
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.network_changed();
+        }
+    })
 }
 
 /// The app came back to the foreground: redial now and resume the picture with a key frame.
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_on_foreground() {
-    if let Some(eng) = get_engine() {
-        eng.on_foreground();
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.on_foreground();
+        }
+    })
 }
 
 /// The app went to the background: the host pauses the picture; after 3 minutes the engine
 /// ends the session.
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_on_background() {
-    if let Some(eng) = get_engine() {
-        eng.on_background();
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.on_background();
+        }
+    })
 }
 
 /// The shared report is written for Android; name the platform the app really runs on.
@@ -376,26 +418,28 @@ fn retitle_report(mut report: DoctorReport, platform: &str) -> DoctorReport {
 /// Both arguments must be valid NUL-terminated strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_diagnose_network(net_info_json: *const c_char, platform: *const c_char) -> *mut c_char {
-    let raw = unsafe { rstr(net_info_json) };
-    let mut platform = unsafe { rstr(platform) };
-    if platform.is_empty() {
-        platform = "iOS".into();
-    }
-    let info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
-    let report = match get_engine() {
-        Some(eng) => retitle_report(eng.diagnose_network(info), &platform),
-        None => DoctorReport {
-            ok: false,
-            level: Level::Error,
-            summary: "引擎尚未初始化".into(),
-            elapsed_ms: 0,
-            checks: Vec::new(),
-            plain_text: format!("Remote Control {platform} 网络检测失败：引擎尚未初始化\n"),
-        },
-    };
-    out(&serde_json::to_string(&report).unwrap_or_else(|_| {
-        r#"{"ok":false,"level":"error","summary":"序列化失败","elapsed_ms":0,"checks":[],"plain_text":""}"#.into()
-    }))
+    ffi(|| out(r#"{"ok":false,"level":"error","summary":"Engine panicked","elapsed_ms":0,"checks":[],"plain_text":""}"#), || {
+        let raw = unsafe { rstr(net_info_json) };
+        let mut platform = unsafe { rstr(platform) };
+        if platform.is_empty() {
+            platform = "iOS".into();
+        }
+        let info: AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
+        let report = match get_engine() {
+            Some(eng) => retitle_report(eng.diagnose_network(info), &platform),
+            None => DoctorReport {
+                ok: false,
+                level: Level::Error,
+                summary: "引擎尚未初始化".into(),
+                elapsed_ms: 0,
+                checks: Vec::new(),
+                plain_text: format!("Remote Control {platform} 网络检测失败：引擎尚未初始化\n"),
+            },
+        };
+        out(&serde_json::to_string(&report).unwrap_or_else(|_| {
+            r#"{"ok":false,"level":"error","summary":"序列化失败","elapsed_ms":0,"checks":[],"plain_text":""}"#.into()
+        }))
+    })
 }
 
 /// Adds a computer (`rc1…`) or a self-hosted relay (`rcr1…`). Returns JSON
@@ -405,17 +449,19 @@ pub unsafe extern "C" fn rc_diagnose_network(net_info_json: *const c_char, platf
 /// `text` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_paste_code(text: *const c_char) -> *mut c_char {
-    let code = unsafe { rstr(text) };
-    let res = match get_engine() {
-        Some(eng) => eng.paste_code(&code),
-        None => PasteResult {
-            ok: false,
-            kind: "none".into(),
-            message: "引擎尚未初始化".into(),
-            device_id: None,
-        },
-    };
-    out(&serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":false}"#.into()))
+    ffi(|| out(r#"{"ok":false,"kind":"none","message":"Engine panicked","device_id":null}"#), || {
+        let code = unsafe { rstr(text) };
+        let res = match get_engine() {
+            Some(eng) => eng.paste_code(&code),
+            None => PasteResult {
+                ok: false,
+                kind: "none".into(),
+                message: "引擎尚未初始化".into(),
+                device_id: None,
+            },
+        };
+        out(&serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":false}"#.into()))
+    })
 }
 
 /// Returns an empty string on success, otherwise the error text.
@@ -430,57 +476,89 @@ pub unsafe extern "C" fn rc_connect(
     fps: i32,
     relay_only: bool,
 ) -> *mut c_char {
-    let id = unsafe { rstr(id_hex) };
-    let res = match get_engine() {
-        Some(eng) => eng.connect(&id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only),
-        None => Err(anyhow::anyhow!("引擎尚未初始化")),
-    };
-    match res {
-        Ok(()) => out(""),
-        Err(e) => out(&format!("{e:#}")),
-    }
+    ffi(|| out("Engine connection panicked"), || {
+        let id = unsafe { rstr(id_hex) };
+        let res = match get_engine() {
+            Some(eng) => eng.connect(&id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only),
+            None => Err(anyhow::anyhow!("引擎尚未初始化")),
+        };
+        match res {
+            Ok(()) => out(""),
+            Err(e) => out(&format!("{e:#}")),
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_set_relay_only(relay_only: bool) {
-    if let Some(eng) = get_engine() {
-        eng.set_relay_only(relay_only);
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.set_relay_only(relay_only);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_disconnect() {
-    if let Some(eng) = get_engine() {
-        eng.disconnect();
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.disconnect();
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_select_monitor(index: i32) {
-    if let Some(eng) = get_engine() {
-        eng.select_monitor(index.clamp(0, 255) as u8);
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.select_monitor(index.clamp(0, 255) as u8);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_set_audio_enabled(enabled: bool) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.set_audio_enabled(enabled);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_set_watch_windows(mode: u8) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.set_watch_windows(mode);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_focus_window(hwnd: u64, view_width: i32, view_height: i32) {
-    if let Some(eng) = get_engine() {
-        eng.focus_window(hwnd, u16c(view_width), u16c(view_height));
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.focus_window(hwnd, u16c(view_width), u16c(view_height));
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_set_virtual_display(active: bool, width: i32, height: i32, dpi_percent: i32) {
-    if let Some(eng) = get_engine() {
-        eng.set_virtual_display(active, u16c(width), u16c(height), u16c(dpi_percent));
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.set_virtual_display(active, u16c(width), u16c(height), u16c(dpi_percent));
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_request_keyframe() {
-    if let Some(eng) = get_engine() {
-        eng.request_keyframe();
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.request_keyframe();
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -493,105 +571,127 @@ pub extern "C" fn rc_set_quality(
     yuv444: bool,
     auto_fps: bool,
 ) {
-    if let Some(eng) = get_engine() {
-        eng.set_quality(
-            u16c(fit_w),
-            u16c(fit_h),
-            u16c(short_side),
-            fps.clamp(0, u8::MAX as i32) as u8,
-            kbps.max(0) as u32,
-            yuv444,
-            auto_fps,
-        );
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.set_quality(
+                u16c(fit_w),
+                u16c(fit_h),
+                u16c(short_side),
+                fps.clamp(0, u8::MAX as i32) as u8,
+                kbps.max(0) as u32,
+                yuv444,
+                auto_fps,
+            );
+        }
+    })
 }
 
 /// `x`, `y`: 0..=65535 across the streamed monitor.
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_mouse_move(x: i32, y: i32) {
-    if let Some(eng) = get_engine() {
-        eng.send_mouse_move(u16c(x), u16c(y));
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_mouse_move(u16c(x), u16c(y));
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_mouse_delta(dx: i32, dy: i32) {
-    if let Some(eng) = get_engine() {
-        eng.send_mouse_delta(i16c(dx), i16c(dy));
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_mouse_delta(i16c(dx), i16c(dy));
+        }
+    })
 }
 
 /// `button`: 0 left, 1 right (0..=4 accepted, as on Android).
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_mouse_button(button: i32, down: bool) {
-    if let Some(eng) = get_engine() {
-        eng.send_mouse_button(button.clamp(0, 4) as u8, down);
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_mouse_button(button.clamp(0, 4) as u8, down);
+        }
+    })
 }
 
 /// `phase`: 0 down, 1 move, 2 up, 3 cancel. `x`, `y`: 0..=65535.
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_touch(id: i32, phase: i32, x: i32, y: i32) {
-    if let Some(eng) = get_engine() {
-        eng.send_touch(id.clamp(0, 9) as u8, phase.clamp(0, 3) as u8, u16c(x), u16c(y));
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_touch(id.clamp(0, 9) as u8, phase.clamp(0, 3) as u8, u16c(x), u16c(y));
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_touchpad(phase: i32, dx: i32, dy: i32, scale_milli: i32) {
-    if let Some(eng) = get_engine() {
-        eng.send_touchpad(phase.clamp(0, 5) as u8, i16c(dx), i16c(dy), u16c(scale_milli));
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_touchpad(phase.clamp(0, 5) as u8, i16c(dx), i16c(dy), u16c(scale_milli));
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_pen(phase: i32, x: i32, y: i32, pressure: i32, tilt_x: i32, tilt_y: i32, flags: i32) {
-    if let Some(eng) = get_engine() {
-        eng.send_pen(
-            phase.clamp(0, 4) as u8,
-            u16c(x),
-            u16c(y),
-            pressure.clamp(0, 1024) as u16,
-            tilt_x.clamp(-90, 90) as i8,
-            tilt_y.clamp(-90, 90) as i8,
-            flags.clamp(0, 255) as u8,
-        );
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_pen(
+                phase.clamp(0, 4) as u8,
+                u16c(x),
+                u16c(y),
+                pressure.clamp(0, 1024) as u16,
+                tilt_x.clamp(-90, 90) as i8,
+                tilt_y.clamp(-90, 90) as i8,
+                flags.clamp(0, 255) as u8,
+            );
+        }
+    })
 }
 
 /// `delta`: 120 per notch; positive scrolls up (or right when `horizontal`).
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_wheel(delta: i32, horizontal: bool) {
-    if let Some(eng) = get_engine() {
-        eng.send_wheel(i16c(delta), horizontal);
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_wheel(i16c(delta), horizontal);
+        }
+    })
 }
 
 /// `scan`: PC set 1 scan code, `0xE0xx` for extended keys.
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_key(scan: i32, down: bool) {
-    if let Some(eng) = get_engine() {
-        eng.send_key(scan.clamp(0, 0xFFFF) as u16, down);
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_key(scan.clamp(0, 0xFFFF) as u16, down);
+        }
+    })
 }
 
 /// # Safety
 /// `text` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_send_text(text: *const c_char) {
-    let s = unsafe { rstr(text) };
-    if !s.is_empty()
-        && let Some(eng) = get_engine()
-    {
-        eng.send_text(&s);
-    }
+    ffi(|| (), || {
+        let s = unsafe { rstr(text) };
+        if !s.is_empty()
+            && let Some(eng) = get_engine()
+        {
+            eng.send_text(&s);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_release_all() {
-    if let Some(eng) = get_engine() {
-        eng.send_release_all();
-    }
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_release_all();
+        }
+    })
 }
 
 macro_rules! id_call {
@@ -602,10 +702,12 @@ macro_rules! id_call {
         /// `id_hex` must be a valid NUL-terminated string.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(id_hex: *const c_char) {
-            let id = unsafe { rstr(id_hex) };
-            if let Some(eng) = get_engine() {
-                eng.$method(&id);
-            }
+            ffi(|| (), || {
+                let id = unsafe { rstr(id_hex) };
+                if let Some(eng) = get_engine() {
+                    eng.$method(&id);
+                }
+            })
         }
     };
 }
@@ -620,6 +722,41 @@ id_call!(rc_retry_device => retry_device);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callbacks_follow_c_header_order() {
+        use std::mem::offset_of;
+        let offsets = [
+            offset_of!(RcCallbacks, ctx),
+            offset_of!(RcCallbacks, on_devices_updated),
+            offset_of!(RcCallbacks, on_session_state),
+            offset_of!(RcCallbacks, on_stream_info),
+            offset_of!(RcCallbacks, on_monitors),
+            offset_of!(RcCallbacks, on_windows),
+            offset_of!(RcCallbacks, on_app_icon),
+            offset_of!(RcCallbacks, on_window_thumb),
+            offset_of!(RcCallbacks, on_stats),
+            offset_of!(RcCallbacks, on_hint),
+            offset_of!(RcCallbacks, on_notice),
+            offset_of!(RcCallbacks, on_cursor_shape),
+            offset_of!(RcCallbacks, on_cursor_use),
+            offset_of!(RcCallbacks, on_cursor_hidden),
+            offset_of!(RcCallbacks, on_cursor_meta),
+            offset_of!(RcCallbacks, on_text_focus),
+            offset_of!(RcCallbacks, on_virtual_display),
+            offset_of!(RcCallbacks, on_route_changed),
+            offset_of!(RcCallbacks, on_video_frame),
+            offset_of!(RcCallbacks, on_audio_pcm),
+        ];
+        for (index, offset) in offsets.into_iter().enumerate() {
+            assert_eq!(offset, index * size_of::<usize>());
+        }
+    }
+
+    #[test]
+    fn ffi_returns_the_callers_fallback_after_a_panic() {
+        assert_eq!(ffi(|| "error", || panic!("test unwind")), "error");
+    }
 
     #[test]
     fn report_names_the_real_platform() {

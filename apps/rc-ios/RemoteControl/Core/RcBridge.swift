@@ -8,6 +8,9 @@ final class RcBridge {
     static let shared = RcBridge()
 
     let video = VideoPipeline()
+    typealias AudioPCMHandler = (UInt32, UInt8, UnsafeBufferPointer<Int16>) -> Void
+    private let audioLock = NSLock()
+    private var audioHandler: AudioPCMHandler?
     /// Set once by the app model; read from engine threads.
     weak var model: AppModel?
 
@@ -42,13 +45,14 @@ final class RcBridge {
             RcBridge.main(ctx) { $0.onWindows(s) }
         }
         cb.on_app_icon = { ctx, key, png, len in
-            // Decode off the main queue; icons and thumbnails arrive in bursts.
-            guard let png, len > 0, let image = UIImage(data: Data(bytes: png, count: len)) else { return }
+            // Decode off the main queue; icons and thumbnails arrive in bursts. UIImage(data:)
+            // only parses the header, so force the pixel decode here.
+            guard let png, len > 0, let image = RcBridge.decodedImage(Data(bytes: png, count: len)) else { return }
             let k = RcBridge.str(key)
             RcBridge.main(ctx) { $0.onAppIcon(k, image: image) }
         }
         cb.on_window_thumb = { ctx, hwnd, png, len in
-            guard let png, len > 0, let image = UIImage(data: Data(bytes: png, count: len)) else { return }
+            guard let png, len > 0, let image = RcBridge.decodedImage(Data(bytes: png, count: len)) else { return }
             RcBridge.main(ctx) { $0.onWindowThumb(hwnd, image: image) }
         }
         cb.on_stats = { ctx, fps, kbps, rtt, pathKind in
@@ -78,8 +82,13 @@ final class RcBridge {
         }
         cb.on_cursor_use = { ctx, id in RcBridge.main(ctx) { $0.onCursorUse(Int(id)) } }
         cb.on_cursor_hidden = { ctx in RcBridge.main(ctx) { $0.onCursorHidden() } }
-        cb.on_cursor_meta = { ctx, kind in RcBridge.main(ctx) { $0.cursorMetaKind = Int(kind) } }
-        cb.on_text_focus = { ctx, editable in RcBridge.main(ctx) { $0.remoteEditable = editable } }
+        // Unchanged values are not written: every @Published write redraws the session views.
+        cb.on_cursor_meta = { ctx, kind in
+            RcBridge.main(ctx) { m in if m.cursorMetaKind != Int(kind) { m.cursorMetaKind = Int(kind) } }
+        }
+        cb.on_text_focus = { ctx, editable in
+            RcBridge.main(ctx) { m in if m.remoteEditable != editable { m.remoteEditable = editable } }
+        }
         cb.on_virtual_display = { ctx, active, w, h, dpi in
             RcBridge.main(ctx) {
                 $0.onVirtualDisplay(active: active, width: Int(w), height: Int(h), dpiPercent: Int(dpi))
@@ -90,6 +99,14 @@ final class RcBridge {
             guard let ctx, let data, len > 0 else { return }
             let bridge = Unmanaged<RcBridge>.fromOpaque(ctx).takeUnretainedValue()
             bridge.video.submit(hevc: codec == 1, key: key, width: Int(w), height: Int(h), data: Data(bytes: data, count: len))
+        }
+        cb.on_audio_pcm = { ctx, rate, channels, pcm, frames in
+            guard let ctx, let pcm else { return }
+            let bridge = Unmanaged<RcBridge>.fromOpaque(ctx).takeUnretainedValue()
+            bridge.audioLock.lock()
+            let handler = bridge.audioHandler
+            bridge.audioLock.unlock()
+            handler?(rate, channels, UnsafeBufferPointer(start: pcm, count: frames * Int(channels)))
         }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
@@ -122,6 +139,15 @@ final class RcBridge {
     func setRelayOnly(_ on: Bool) { rc_set_relay_only(on) }
     func disconnect() { rc_disconnect() }
     func selectMonitor(_ index: Int) { rc_select_monitor(Int32(index)) }
+    func setWatchWindows(_ mode: UInt8) { rc_set_watch_windows(mode) }
+    func setAudioEnabled(_ enabled: Bool) { rc_set_audio_enabled(enabled) }
+
+    /// Runs on the audio thread. Copy samples before returning if playback is asynchronous.
+    func setAudioPCMHandler(_ handler: AudioPCMHandler?) {
+        audioLock.lock()
+        audioHandler = handler
+        audioLock.unlock()
+    }
 
     /// `hwnd` 0 goes back to the whole desktop. The view size (pixels) lets the host size a
     /// virtual display for the window.
@@ -195,5 +221,11 @@ final class RcBridge {
         DispatchQueue.main.async {
             if let m = bridge.model { body(m) }
         }
+    }
+
+    /// A PNG decoded to pixels now, on the calling thread (falls back to the lazy image).
+    static func decodedImage(_ data: Data) -> UIImage? {
+        guard let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
     }
 }

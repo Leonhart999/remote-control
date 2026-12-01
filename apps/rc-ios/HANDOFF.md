@@ -4,14 +4,14 @@
 
 ## 一句话现状
 
-0.3.0 在上游 v0.5.5 的引擎上，把 Android 端的功能都移植过来了：导播台（桌面预览、窗口卡片、Dock）、窗口聚焦、虚拟显示器状态（和 Android 一样只跟随电脑端，两端都没有开启它的按钮）、画质档位、完整电脑键盘、首选中转、网络检测，以及 v0.5.5 新的手势状态机。CI 能编译、跑 Rust 和 Swift 单元测试并产出未签名 IPA。**0.2.0 和 0.3.0 都还没在 iPad 上测过**（0.1.0 测过）。Android 本身不播放电脑的声音，所以 iOS 也没有声音。
+0.4.4 在 v0.5.6 共享引擎基础上完成了全量代码审查的集中修复与加固：修了只走中转回前台触发 Tokio panic 闪退、多项输入卡键（paused 修饰键、ScrollWheel 取消、Cmd→Win、草稿失焦、拼音修饰键组合、Pencil 手掌防误触、硬件键连发与中侧键映射）、0.4.3 浅色外观残留、窗口卡片跳位与进入全屏自动缩放、视频恢复背压与重试、本地网络权限检测与引导、设备列表 toast 与设置保存；后端按兼容 v0.5.6 主机的原则移植了上游帧队列恢复、传输层修复、Monitors 双格式兼容、WatchWindows、原子写入 `store.json` 以及可选的电脑声音播放（48 kHz Opus→PCM16，通过 `AVAudioEngine` 播放）。CI 固定了 Rust / XcodeGen 版本、分离逻辑测试 scheme 并产出未签名 IPA。
 
 | 项目 | 位置 |
 |---|---|
-| 分支 | `ios-v0.5.5`（`feat/ios` 合并上游 `ddb5538` 后继续开发），只推到了 `Leonhart999/remote-control` |
-| 上游 PR | PR #2（`feat/ios` → upstream main）仍开着；`ios-v0.5.5` 快进进 `feat/ios` 后 PR 会一起更新 |
+| 分支 | `ios-v0.4.4`（基于 0.4.3 `c840ee8`），推到 `Leonhart999/remote-control-ios` |
+| 上游状态 | PR #2 已合入上游 `ios` 分支；`upstream/main` 已进入未发布的后续版本（新增虚拟屏驱动管理与主机音量滑杆等），iOS 保持与已发布 v0.5.6 主机线协议兼容，同时兼容新版 Monitors 格式 |
 | 本地工作目录 | `D:\AI\github\remote-control-ios`（`D:\AI\github\remote-control` 的 git worktree） |
-| IPA | 每次 CI 都会上传名为 `remote-control-ios-unsigned` 的 artifact |
+| IPA | 每次 CI 上传名为 `remote-control-ios-unsigned` 的 artifact，本地下载归档在 `D:\AI\scratch\rc-ios-ipa` |
 
 > `D:\AI\github\remote-control` 主目录里有和 iOS 无关的 Android 二维码改动，还没提交，不要动。
 
@@ -24,26 +24,26 @@ apps/rc-ios/project.yml           XcodeGen 工程描述（工程文件不进 git
 apps/rc-ios/scripts/build-core.sh Rust 编出 build/RcCore.xcframework（真机和模拟器两个目标）
 apps/rc-ios/RemoteControl/
   App/        入口；三层界面（设备列表 / 导播台 / 全屏）；只在 .background 暂停画面
-  Core/       RcBridge（C 回调先转主线程，视频帧不经主线程）、LanTargets、NetworkMonitor（网络切换、检测用的本机信息）
-  State/      AppModel：会话、导播台、画质、前后台、方向锁
+  Core/       RcBridge（C 回调转主线程，视频帧和音频 PCM 走独立线程）、AudioPlayer、LanTargets、LocalNetworkProbe、NetworkMonitor、UpdateChecker
+  State/      AppModel：会话、导播台、画质、音频开关、前后台、方向锁
   Video/      VideoPipeline：Annex B → AVSampleBufferDisplayLayer（导播台预览和全屏共用一个层，谁显示谁接过去）
   Hub/        导播台：HubView、窗口卡片和 Dock、预览
   Session/    RemoteScreenView（全部输入）、SessionView、工具栏、KeyBar、电脑键盘、粘滞修饰键、两个轮盘
-  Devices/    设备列表、添加连接码、设置（首选中转、网络检测）
-  Logic/      纯逻辑，单元测试也编译这一层：手势状态机、导播台布局、修饰键、键盘布局、画质、JSON 模型
-apps/rc-ios/RemoteControlTests/   单元测试，不需要宿主 App，也不需要 Rust 库
+  Devices/    设备列表、本地网络权限提示、添加连接码、设置（外观、首选中转、网络检测、更新检查）
+  Logic/      纯逻辑，单元测试也编译这一层：手势状态机、导播台布局、修饰键、键盘布局、画质、JSON 模型、更新版本比较
+apps/rc-ios/RemoteControlTests/   单元测试（RemoteControlLogicTests scheme，不需要宿主 App 和 Rust 库）
 vendor/netdev/                    补丁版 netdev（见 PATCHES.md）
-.github/workflows/ios.yml         iOS 的 CI（先跑 cargo test -p rc-ios）
+.github/workflows/ios.yml         iOS 的 CI（默认 macos-26-intel，可手动选 runner；固定 Rust 1.100.1 / XcodeGen 2.42.0）
 ```
 
-**改接口时要同步改三处**：`crates/rc-ios/src/lib.rs`、`rc_core.h`、`RcBridge.swift`。Rust 和 C 之间的结构体是按字段顺序对上的（`#[repr(C)]`），编译器不会检查两边是否一致，三处的字段顺序必须完全相同。
+**改接口时要同步改三处**：`crates/rc-ios/src/lib.rs`、`rc_core.h`、`RcBridge.swift`。`RcCallbacks` 在 Rust 和 C 两侧已有编译期大小断言，Rust 侧还有字段偏移单元测试，但新增或调整字段顺序时三处仍需保持一致。
 
 ## 怎么构建
 
-**有 Mac 的话：**
+**有 Mac 的话（需 Xcode 26 SDK，部署目标仍为 iOS 16）：**
 
 ```sh
-apps/rc-ios/scripts/build-core.sh              # 正式构建要几分钟；PROFILE=dev 会快一些
+apps/rc-ios/scripts/build-core.sh              # 正式构建要几分钟；自动按本机架构选模拟器切片，PROFILE=dev 会快一些
 cd apps/rc-ios && xcodegen generate
 open RemoteControl.xcodeproj                   # 在 Signing 里选你的 Team，然后运行
 ```
@@ -52,10 +52,8 @@ open RemoteControl.xcodeproj                   # 在 Signing 里选你的 Team�
 
 ## 下一步该做什么
 
-1. **iPad 真机验证 0.3.0**：导播台（预览、窗口卡片、Dock、点两次进全屏）、新手势（双击、点按后拖动、长按右键、双指滚动）、电脑键盘和修饰键锁定、画质档位、首选中转、网络检测、切到后台 30 秒内和 3 分钟后回来、横竖屏锁定、虚拟显示器下的多指触控。
-2. 根据真机结果修 bug。
-3. 把 `ios-v0.5.5` 快进进 `feat/ios`，更新上游 PR #2；PR 描述里说明 libc 锁定、`vendor/netdev`、`rc-android` 里 `engine`/`session`/`doctor` 三个模块改成 `pub`。
-4. 声音：Android 端也没有（`session.rs` 发 `AudioCfg::default()` 并丢掉音频包）。要做的话得先在共享引擎里加音频回调，再用 AudioToolbox 解 Opus。
+1. **iPad 真机验证 0.4.4**：重点测只走中转回前台、浅色/深色外观切换（含从深色切回跟随系统）、外接键盘 Cmd+Tab/Space、草稿框拼音+修饰键、Pencil 手掌防误触、声音播放开关、窗口卡片双击进全屏自动缩放、以及 0.4.3 审查报告中标注需真机确认的 5 条运行时行为。
+2. 根据真机结果继续打磨；如需与 `upstream/main` 新一轮协议（虚拟屏驱动、主机音量滑杆、CursorPos）对齐，待主机端正式发版后再同步引擎。
 
 ## 需要知道的坑
 

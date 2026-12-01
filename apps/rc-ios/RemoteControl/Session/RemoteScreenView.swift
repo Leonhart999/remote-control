@@ -117,8 +117,42 @@ final class RemoteScreenView: UIView {
     // Apple Pencil and iPad trackpad / mouse.
     private var penTouch: UITouch?
     private var pointerTouch: UITouch?
-    private var pointerButton = 0
+    /// Further pointer touches UIKit may start for a second button while one is held.
+    private var extraPointerTouches: [UITouch] = []
+    /// Host mouse buttons (0 left, 1 right, 2 middle, 3 X1, 4 X2) held by the iPad pointer.
+    private var pointerButtons = Set<Int>()
     private var scrollRemainder = CGPoint.zero
+    /// Last iPad pointer position in the view, for panning at the edges while zoomed.
+    private var pointerPos = CGPoint.zero
+    private var pointerEdgeTimer: Timer?
+    private var pointerInteraction: UIPointerInteraction?
+    /// The iPad's own pointer is hidden while the host cursor is drawn (trackpad mode).
+    private var systemPointerHidden = false
+
+    // Fallback arrow while the host has sent no cursor shape (Android's CursorAndRippleOverlay).
+    private let fallbackCursorLayer = CALayer()
+    private let fallbackCursorOutline = CAShapeLayer()
+    private let fallbackCursorFill = CAShapeLayer()
+    private var fallbackCursorSide: CGFloat = 0
+
+    // Hardware keyboard.
+    /// Scan codes whose key down went to the computer from the hardware keyboard.
+    private var heldKeys = Set<Int>()
+    /// Cmd (sent as Win) is held back: iPadOS keeps Cmd+Tab, Cmd+Space, Cmd+H for itself, so
+    /// Win goes down only with the next key, or as one tap when Cmd is let go on its own.
+    private var pendingWin: Int?
+    /// Something else happened while Cmd was held back: letting it go is then not a Win tap.
+    private var pendingWinUsed = false
+    private var keyRepeatTimer: Timer?
+    private var repeatingScan = 0
+
+    // Framing the window the session was opened on (Android's applyInitialWindowFocus).
+    private var windowTarget: WindowFocusTarget?
+    private var focusMonitor = 0
+    /// Set once the person touches the screen or moves the view; window updates then no
+    /// longer re-frame it. Reset when the window or the monitor changes.
+    private var userAdjustedViewport = false
+    private var lastFocusInputs: FocusInputs?
 
     private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
     private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
@@ -139,11 +173,34 @@ final class RemoteScreenView: UIView {
         cursorLayer.shadowOffset = .zero
         layer.addSublayer(cursorLayer)
 
+        fallbackCursorOutline.fillColor = nil
+        fallbackCursorOutline.strokeColor = UIColor(red: 0x0D / 255, green: 0x0D / 255, blue: 0x12 / 255, alpha: 0xCC / 255).cgColor
+        fallbackCursorOutline.lineWidth = 2.6
+        fallbackCursorOutline.lineJoin = .round
+        fallbackCursorFill.fillColor = UIColor.white.cgColor
+        fallbackCursorFill.strokeColor = nil
+        fallbackCursorLayer.addSublayer(fallbackCursorOutline)
+        fallbackCursorLayer.addSublayer(fallbackCursorFill)
+        fallbackCursorLayer.isHidden = true
+        layer.addSublayer(fallbackCursorLayer)
+
+        // The remote desktop is one element that takes touches directly under VoiceOver, and
+        // video (not UI) under Smart Invert.
+        isAccessibilityElement = true
+        accessibilityLabel = "远程桌面"
+        accessibilityTraits.insert(.allowsDirectInteraction)
+        accessibilityIgnoresInvertColors = true
+
         NotificationCenter.default.addObserver(
             self, selector: #selector(appWillLeave), name: UIApplication.didEnterBackgroundNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil
+        )
 
+        // Trackpad and mouse only: an Apple Pencil hovering above the screen is not the mouse.
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(onHover(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         addGestureRecognizer(hover)
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(onScroll(_:)))
         scroll.allowedScrollTypesMask = .all
@@ -153,6 +210,10 @@ final class RemoteScreenView: UIView {
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = self
         addInteraction(pencilInteraction)
+
+        let pointer = UIPointerInteraction(delegate: self)
+        addInteraction(pointer)
+        pointerInteraction = pointer
     }
 
     @available(*, unavailable)
@@ -164,6 +225,14 @@ final class RemoteScreenView: UIView {
         trackpad.cancelPendingTap()
         pendingTapTimer?.invalidate()
         pendingTapTimer = nil
+        releasePointer()
+        releaseHardwareKeys()
+    }
+
+    /// Spotlight, the app switcher, a system alert: UIKit may never end the presses that were
+    /// down, so the computer gets their key ups now (a held-back Cmd is dropped).
+    @objc private func appWillResignActive() {
+        releaseHardwareKeys()
     }
 
     deinit {
@@ -171,12 +240,15 @@ final class RemoteScreenView: UIView {
         longPressTimer?.invalidate()
         pendingTapTimer?.invalidate()
         edgeTimer?.invalidate()
+        pointerEdgeTimer?.invalidate()
+        keyRepeatTimer?.invalidate()
     }
 
     // MARK: - Layout
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        applyWindowFocusIfNeeded()
         relayout()
     }
 
@@ -226,8 +298,82 @@ final class RemoteScreenView: UIView {
     }
 
     func resetZoom() {
+        userAdjustedViewport = true
         zoom = 1
         pan = .zero
+        relayout()
+    }
+
+    // MARK: - Window framing
+
+    /// The window the session shows, from AppModel.activeWindow.
+    struct WindowFocusTarget: Equatable {
+        var hwnd: UInt64
+        /// Bounds on its monitor as fractions 0…1.
+        var bounds: CGRect
+        var monitor: Int
+        /// The monitor's size in pixels, when known.
+        var monitorSize: CGSize?
+    }
+
+    private struct FocusInputs: Equatable {
+        var target: WindowFocusTarget?
+        var currentMonitor: Int
+        var virtualDisplay: Bool
+        var container: CGSize
+        var stream: CGSize
+    }
+
+    /// Entering fullscreen from a window card zooms and pans to that window and puts the cursor
+    /// in its middle; window updates re-frame it until the screen is touched (as on Android).
+    func setWindowFocus(_ target: WindowFocusTarget?, currentMonitor: Int) {
+        if target?.hwnd != windowTarget?.hwnd || currentMonitor != focusMonitor {
+            userAdjustedViewport = false
+        }
+        if target?.hwnd != windowTarget?.hwnd {
+            if let t = target, Self.hasBounds(t.bounds) {
+                cursorNorm = CGPoint(x: ViewMapping.clamp01(t.bounds.midX), y: ViewMapping.clamp01(t.bounds.midY))
+            } else {
+                cursorNorm = CGPoint(x: 0.5, y: 0.5)
+            }
+            updateCursor()
+        }
+        windowTarget = target
+        focusMonitor = currentMonitor
+        applyWindowFocusIfNeeded()
+    }
+
+    private static func hasBounds(_ r: CGRect) -> Bool { r.width > 0.02 && r.height > 0.02 }
+
+    private func applyWindowFocusIfNeeded() {
+        guard container.width > 0, container.height > 0 else { return }
+        let inputs = FocusInputs(
+            target: windowTarget,
+            currentMonitor: focusMonitor,
+            virtualDisplay: virtualDisplayActive,
+            container: container,
+            stream: streamSize
+        )
+        guard inputs != lastFocusInputs else { return }
+        lastFocusInputs = inputs
+        guard !userAdjustedViewport else { return }
+        // No window, a window without bounds, on another monitor, or a virtual display (whose
+        // picture is not the window's monitor): the whole picture.
+        guard let win = windowTarget, Self.hasBounds(win.bounds), win.monitor == focusMonitor, !virtualDisplayActive else {
+            if zoom != 1 || pan != .zero {
+                zoom = 1
+                pan = .zero
+                relayout()
+            }
+            return
+        }
+        // The monitor's own size frames the window before the new monitor's first frame.
+        var frameSize = streamSize
+        if let m = win.monitorSize, m.width > 0, m.height > 0 { frameSize = m }
+        guard let focus = ViewMapping.windowAutoFocus(window: win.bounds, container: container, stream: frameSize) else { return }
+        zoom = focus.scale
+        pan = focus.pan
+        cursorNorm = CGPoint(x: ViewMapping.clamp01(win.bounds.midX), y: ViewMapping.clamp01(win.bounds.midY))
         relayout()
     }
 
@@ -247,13 +393,25 @@ final class RemoteScreenView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        guard touchMode == .trackpad, cursorVisible, let g = cursorGlyph, let pos = toScreen(cursorNorm) else {
+        let drawn = touchMode == .trackpad && cursorVisible
+        if drawn != systemPointerHidden {
+            systemPointerHidden = drawn
+            pointerInteraction?.invalidate()
+        }
+        guard drawn, let pos = toScreen(cursorNorm) else {
             cursorLayer.isHidden = true
+            fallbackCursorLayer.isHidden = true
             return
         }
         // The host draws the cursor at its display size (bigger than the bitmap on high-DPI
         // monitors); drawn at that size times view points per host pixel, it is as large as on the PC.
         var s = ViewMapping.hostToScreenScale(container: container, stream: streamSize, monitor: monitorSize, zoom: zoom)
+        guard let g = cursorGlyph else {
+            cursorLayer.isHidden = true
+            showFallbackCursor(at: pos, hostScale: s)
+            return
+        }
+        fallbackCursorLayer.isHidden = true
         let longest = CGFloat(max(g.displayWidth, g.displayHeight)) * s
         if longest < 16 { s *= 16 / max(longest, 0.01) }
         let drawW = CGFloat(g.displayWidth) * s
@@ -268,6 +426,34 @@ final class RemoteScreenView: UIView {
             height: drawH
         )
         cursorLayer.isHidden = false
+    }
+
+    /// No shape from the host yet: a white Windows arrow with a dark rim, about 17 host pixels
+    /// tall (the path is 1.12 × side), never smaller than 60 % of a 16 pt cursor box.
+    private func showFallbackCursor(at pos: CGPoint, hostScale: CGFloat) {
+        let side = max(17 * hostScale, 16 * 0.6) / 1.12
+        if abs(side - fallbackCursorSide) > 0.01 {
+            fallbackCursorSide = side
+            let path = Self.arrowPath(side: side)
+            fallbackCursorOutline.path = path
+            fallbackCursorFill.path = path
+        }
+        // A zero-size layer at the hotspot; the arrow paths start at its origin.
+        fallbackCursorLayer.frame = CGRect(origin: pos, size: .zero)
+        fallbackCursorLayer.isHidden = false
+    }
+
+    private static func arrowPath(side s: CGFloat) -> CGPath {
+        let p = CGMutablePath()
+        p.move(to: .zero)
+        p.addLine(to: CGPoint(x: 0, y: s))
+        p.addLine(to: CGPoint(x: s * 0.28, y: s * 0.74))
+        p.addLine(to: CGPoint(x: s * 0.50, y: s * 1.12))
+        p.addLine(to: CGPoint(x: s * 0.66, y: s * 1.04))
+        p.addLine(to: CGPoint(x: s * 0.44, y: s * 0.66))
+        p.addLine(to: CGPoint(x: s * 0.76, y: s * 0.62))
+        p.closeSubpath()
+        return p
     }
 
     /// White = left click, yellow = right click or long press reached (as on Android).
@@ -355,6 +541,7 @@ final class RemoteScreenView: UIView {
     }
 
     private func applyPinchPan(centroid: CGPoint, prev: CGPoint?, span: CGFloat, prevSpan: CGFloat, recenterCursor: Bool) {
+        userAdjustedViewport = true
         let ratio = prevSpan > 1 ? min(max(span / prevSpan, 0.75), 1.35) : 1
         let newScale = min(max(zoom * ratio, 1), 6)
         let dx = prev.map { centroid.x - $0.x } ?? 0
@@ -384,11 +571,10 @@ final class RemoteScreenView: UIView {
         }
     }
 
-    /// Direct-mode drag near an edge slides the zoomed picture that way. True when it moved.
-    private func edgeAutoPan(_ pos: CGPoint) -> Bool {
+    /// A direct-mode drag (or the iPad pointer) near an edge slides the zoomed picture that
+    /// way, faster the closer it is. True when it moved.
+    private func edgeAutoPan(_ pos: CGPoint, margin: CGFloat = 48, maxStep: CGFloat = 14) -> Bool {
         guard zoom > 1.02, container.width > 0, container.height > 0 else { return false }
-        let margin: CGFloat = 48
-        let maxStep: CGFloat = 14
         func step(_ v: CGFloat, _ size: CGFloat) -> CGFloat {
             if v < margin { return maxStep * (1 - max(v, 0) / margin) }
             if v > size - margin { return -maxStep * (1 - max(size - v, 0) / margin) }
@@ -398,6 +584,7 @@ final class RemoteScreenView: UIView {
         guard d != .zero else { return false }
         let next = ViewMapping.clampPan(CGPoint(x: pan.x + d.x, y: pan.y + d.y), scale: zoom, container: container, stream: streamSize)
         guard next != pan else { return false }
+        userAdjustedViewport = true
         pan = next
         relayout()
         return true
@@ -416,6 +603,7 @@ final class RemoteScreenView: UIView {
     /// it moves across the desktop by the same amount (Android's VirtualPanJoystick).
     func panByWheel(nx: CGFloat, ny: CGFloat, dt: CGFloat) {
         guard zoom > 1.02, container.width > 0, container.height > 0 else { return }
+        userAdjustedViewport = true
         let maxSpeed = max(container.width, container.height) * 0.92
         let dx = -nx * maxSpeed * dt
         let dy = -ny * maxSpeed * dt
@@ -448,15 +636,22 @@ final class RemoteScreenView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         onScreenInteraction()
+        // From now on window updates leave the view where the person puts it.
+        userAdjustedViewport = true
+        if pendingWin != nil { pendingWinUsed = true }
+        // Apple Pencil first: when it lands together with fingers it owns the gesture.
+        for t in touches where t.type == .pencil {
+            penBegan(t)
+        }
         var added: [UITouch] = []
-        for t in touches {
-            switch t.type {
-            case .pencil: penBegan(t)
-            case .indirectPointer: pointerBegan(t, event: event)
-            default:
+        for t in touches where t.type != .pencil {
+            if t.type == .indirectPointer {
+                pointerBegan(t, event: event)
+            } else if penTouch == nil {
                 active.append(t)
                 added.append(t)
             }
+            // While the pen is down a palm or finger is ignored, as on Android.
         }
         guard !added.isEmpty else { return }
         if route == .none {
@@ -473,27 +668,37 @@ final class RemoteScreenView: UIView {
         onScreenInteraction()
         var moved: [UITouch] = []
         for t in touches {
-            if t === penTouch { penMoved(t) }
-            else if t === pointerTouch { pointerMoved(t) }
-            else if active.contains(where: { $0 === t }) { moved.append(t) }
+            if t === penTouch {
+                // Apple Pencil samples at up to 240 Hz; send every sample, not one per frame.
+                let samples = event?.coalescedTouches(for: t) ?? []
+                if samples.isEmpty {
+                    penMoved(t)
+                } else {
+                    for sample in samples { penMoved(sample) }
+                }
+            } else if isPointerTouch(t) {
+                pointerMoved(t, event: event)
+            } else if active.contains(where: { $0 === t }) {
+                moved.append(t)
+            }
         }
         if !moved.isEmpty && route != .none { update(changed: moved) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        lifted(touches, cancelled: false)
+        lifted(touches, event: event, cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        lifted(touches, cancelled: true)
+        lifted(touches, event: event, cancelled: true)
     }
 
-    private func lifted(_ touches: Set<UITouch>, cancelled: Bool) {
+    private func lifted(_ touches: Set<UITouch>, event: UIEvent?, cancelled: Bool) {
         onScreenInteraction()
         var gone: [UITouch] = []
         for t in touches {
-            if t === penTouch { penEnded(t) }
-            else if t === pointerTouch { pointerEnded() }
+            if t === penTouch { penEnded(t, cancelled: cancelled) }
+            else if isPointerTouch(t) { pointerLifted(t, event: event) }
             else if let i = active.firstIndex(where: { $0 === t }) {
                 active.remove(at: i)
                 gone.append(t)
@@ -573,10 +778,15 @@ final class RemoteScreenView: UIView {
         trackpad.flushPendingTap()
     }
 
+    /// The picture changes or the view goes away: every gesture, pen stroke, pointer button and
+    /// hardware key in progress ends.
     func cancelInput() {
         cancelGesture()
         trackpad.cancelPendingTap()
-        finishPenStroke(at: lastPenNorm, tilt: (0, 0))
+        finishPenStroke(at: lastPenNorm, tilt: (0, 0), cancelled: true)
+        releasePointer()
+        stopPointerEdgeTimer()
+        releaseHardwareKeys()
     }
 
     private func cancelGesture() {
@@ -726,6 +936,9 @@ final class RemoteScreenView: UIView {
     private func penBegan(_ t: UITouch) {
         guard penTouch == nil, let n = toStream(t.location(in: self)) else { return }
         trackpad.flushPendingTap()
+        // The pen owns the screen, as on Android: a finger gesture in progress ends (buttons
+        // come up, native contacts are cancelled) and fingers are ignored until the pen lifts.
+        if route != .none { cancelGesture() }
         penTouch = t
         lastPenNorm = n
         // Windows consumes the eraser flag on the whole contact, from down through up.
@@ -741,50 +954,147 @@ final class RemoteScreenView: UIView {
         bridge.pen(phase: 2, n.x, n.y, pressure: penPressure(t), tiltX: tilt.x, tiltY: tilt.y, flags: pencilStrokeFlags)
     }
 
-    private func penEnded(_ t: UITouch) {
-        finishPenStroke(at: toStream(t.location(in: self)) ?? lastPenNorm, tilt: penTilt(t))
+    private func penEnded(_ t: UITouch, cancelled: Bool) {
+        finishPenStroke(at: toStream(t.location(in: self)) ?? lastPenNorm, tilt: penTilt(t), cancelled: cancelled)
     }
 
-    private func finishPenStroke(at n: CGPoint, tilt: (x: Int, y: Int)) {
+    /// Phase 3 lifts the pen. Phase 4 cancels the contact (the system took the touch, the
+    /// picture changed), so Windows Ink drops the stroke instead of committing it.
+    private func finishPenStroke(at n: CGPoint, tilt: (x: Int, y: Int), cancelled: Bool) {
         guard penTouch != nil else { return }
-        bridge.pen(phase: 3, n.x, n.y, pressure: 0, tiltX: tilt.x, tiltY: tilt.y, flags: pencilStrokeFlags)
+        bridge.pen(phase: cancelled ? 4 : 3, n.x, n.y, pressure: 0, tiltX: tilt.x, tiltY: tilt.y, flags: pencilStrokeFlags)
         penTouch = nil
     }
 
     // MARK: - iPad trackpad / mouse (absolute pointer, real buttons, wheel)
 
+    private func isPointerTouch(_ t: UITouch) -> Bool {
+        t === pointerTouch || extraPointerTouches.contains(where: { $0 === t })
+    }
+
+    /// UIKit buttons to host buttons: primary = left (0), secondary = right (1), the third
+    /// button = middle (2), the fourth and fifth = X1 / X2 (3, 4: back and forward).
+    private static func hostButtons(_ mask: UIEvent.ButtonMask) -> Set<Int> {
+        var buttons = Set<Int>()
+        for n in 1...5 where mask.contains(.button(n)) {
+            buttons.insert(n - 1)
+        }
+        return buttons
+    }
+
+    /// Presses and releases host buttons so that exactly `target` is held.
+    private func setPointerButtons(_ target: Set<Int>) {
+        for b in pointerButtons.subtracting(target).sorted() {
+            bridge.mouseButton(b, down: false)
+        }
+        for b in target.subtracting(pointerButtons).sorted() {
+            bridge.mouseButton(b, down: true)
+        }
+        pointerButtons = target
+    }
+
     private func pointerAt(_ p: CGPoint) {
+        pointerPos = p
         guard let n = toStream(p) else { return }
         cursorNorm = n
         mouseMoveThrottled(n)
         updateCursor()
+        updatePointerEdgePan()
     }
 
     private func pointerBegan(_ t: UITouch, event: UIEvent?) {
-        guard pointerTouch == nil else { return }
+        let buttons = Self.hostButtons(event?.buttonMask ?? [])
+        guard pointerTouch == nil else {
+            // A second button while one is held can arrive as a touch of its own.
+            extraPointerTouches.append(t)
+            if !buttons.isEmpty { setPointerButtons(pointerButtons.union(buttons)) }
+            return
+        }
         trackpad.flushPendingTap()
         pointerTouch = t
         let p = t.location(in: self)
+        pointerPos = p
         if let n = toStream(p) {
             cursorNorm = n
             bridge.mouseMove(n.x, n.y)
+            lastMouseSentMs = Self.nowMs()
             if touchMode == .direct { lastTapNorm = n }
         }
-        pointerButton = event?.buttonMask.contains(.secondary) == true ? 1 : 0
-        bridge.mouseButton(pointerButton, down: true)
+        // A click that reports no button is a left click.
+        setPointerButtons(buttons.isEmpty ? [0] : buttons)
         updateCursor()
     }
 
-    private func pointerMoved(_ t: UITouch) {
+    private func pointerMoved(_ t: UITouch, event: UIEvent?) {
         pointerAt(t.location(in: self))
+        // A button pressed or let go during the press. An empty mask while a touch is still
+        // down carries no information.
+        let buttons = Self.hostButtons(event?.buttonMask ?? [])
+        if !buttons.isEmpty && buttons != pointerButtons { setPointerButtons(buttons) }
+    }
+
+    private func pointerLifted(_ t: UITouch, event: UIEvent?) {
+        if let i = extraPointerTouches.firstIndex(where: { $0 === t }) {
+            extraPointerTouches.remove(at: i)
+        } else if t === pointerTouch && !extraPointerTouches.isEmpty {
+            // Another button is still down: its touch carries on as the pointer.
+            pointerTouch = extraPointerTouches.removeFirst()
+        } else {
+            pointerEnded()
+            return
+        }
+        let buttons = Self.hostButtons(event?.buttonMask ?? [])
+        if !buttons.isEmpty && buttons != pointerButtons { setPointerButtons(buttons) }
     }
 
     private func pointerEnded() {
         mouseMoveThrottled(cursorNorm, force: true)
-        bridge.mouseButton(pointerButton, down: false)
+        setPointerButtons([])
         pointerTouch = nil
+        extraPointerTouches.removeAll()
         releaseModifiersHandler()
         if hasTypingOverlay { relayout() }
+    }
+
+    /// Lets go of every iPad pointer button (the app leaves, the picture changes).
+    private func releasePointer() {
+        setPointerButtons([])
+        pointerTouch = nil
+        extraPointerTouches.removeAll()
+    }
+
+    /// While zoomed in, the iPad pointer at an edge slides the picture, so the whole desktop
+    /// stays in reach (in trackpad mode fingers get the same from autoPanForCursor).
+    private func updatePointerEdgePan() {
+        let m = autoPanMargin
+        let nearEdge = pointerPos.x < m || pointerPos.y < m ||
+            pointerPos.x > container.width - m || pointerPos.y > container.height - m
+        if zoom > 1.02 && nearEdge {
+            if pointerEdgeTimer == nil {
+                pointerEdgeTimer = Timer.scheduledTimer(
+                    timeInterval: 0.016, target: self, selector: #selector(pointerEdgeTick), userInfo: nil, repeats: true
+                )
+            }
+        } else {
+            stopPointerEdgeTimer()
+        }
+    }
+
+    private func stopPointerEdgeTimer() {
+        pointerEdgeTimer?.invalidate()
+        pointerEdgeTimer = nil
+    }
+
+    @objc private func pointerEdgeTick() {
+        guard edgeAutoPan(pointerPos, margin: autoPanMargin) else {
+            stopPointerEdgeTimer()
+            return
+        }
+        // The pointer stays put on this screen while the desktop slides under it.
+        guard let n = toStream(pointerPos) else { return }
+        cursorNorm = n
+        mouseMoveThrottled(n)
+        updateCursor()
     }
 
     @objc private func onHover(_ g: UIHoverGestureRecognizer) {
@@ -792,7 +1102,9 @@ final class RemoteScreenView: UIView {
         case .began, .changed:
             onScreenInteraction()
             pointerAt(g.location(in: self))
-        default: break
+        default:
+            // The pointer left the screen view (onto a control, or away).
+            stopPointerEdgeTimer()
         }
     }
 
@@ -800,8 +1112,17 @@ final class RemoteScreenView: UIView {
         switch g.state {
         case .began:
             onScreenInteraction()
+            if pendingWin != nil { pendingWinUsed = true }
             scrollRemainder = .zero
-            prepareWheel()
+            // A trackpad or mouse wheel scrolls the pane under the pointer, so the host cursor
+            // goes there first (the on-screen wheel uses the last tap: prepareWheel).
+            pointerPos = g.location(in: self)
+            if let n = toStream(pointerPos) {
+                cursorNorm = n
+                bridge.mouseMove(n.x, n.y)
+                lastMouseSentMs = Self.nowMs()
+                updateCursor()
+            }
         case .changed:
             onScreenInteraction()
             let t = g.translation(in: self)
@@ -828,8 +1149,19 @@ final class RemoteScreenView: UIView {
 
     override var canBecomeFirstResponder: Bool { true }
 
+    // Three fingers toggle the key bar; they are not UIKit's undo / copy / paste gestures.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
     /// Ctrl, Shift, Alt, Win on either side.
     private static let modifierScans: Set<Int> = [0x1D, 0xE01D, 0x2A, 0x36, 0x38, 0xE038, 0xE05B, 0xE05C]
+    /// Left and right Win (Cmd on an iPad keyboard).
+    private static let winScans: Set<Int> = [0xE05B, 0xE05C]
+    /// Caps Lock, Num Lock and Scroll Lock toggle on every key down, so they never repeat.
+    private static let toggleScans: Set<Int> = [0x3A, 0x45, 0x46]
+    /// A held key repeats after 500 ms, then every 33 ms: Windows does not auto-repeat
+    /// injected keys (Android forwards the system's repeated key downs instead).
+    private static let keyRepeatDelay: TimeInterval = 0.5
+    private static let keyRepeatInterval: TimeInterval = 0.033
 
     private static func scan(_ p: UIPress) -> Int {
         guard let k = p.key else { return 0 }
@@ -854,15 +1186,28 @@ final class RemoteScreenView: UIView {
         }
     }
 
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        // The draft field (or anything else) takes the keyboard: nothing stays held down.
+        if resigned { releaseHardwareKeys() }
+        return resigned
+    }
+
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var unhandled = Set<UIPress>()
+        var flushed = false
         for p in presses {
             let s = Self.scan(p)
-            if s != 0 {
-                if !latchedModifier(s) { bridge.key(s, down: true) }
-            } else {
+            guard s != 0 else {
                 unhandled.insert(p)
+                continue
             }
+            if !flushed {
+                // A trackpad tap held back for a double tap reaches the computer first.
+                trackpad.flushPendingTap()
+                flushed = true
+            }
+            hardwareKeyDown(s)
         }
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
@@ -878,19 +1223,121 @@ final class RemoteScreenView: UIView {
     private func keysUp(_ presses: Set<UIPress>, event: UIPressesEvent?, cancelled: Bool) {
         var unhandled = Set<UIPress>()
         var keyUp = false
+        var flushed = false
         for p in presses {
             let s = Self.scan(p)
-            if s != 0 {
-                if !latchedModifier(s) { bridge.key(s, down: false) }
-                if !Self.modifierScans.contains(s) { keyUp = true }
-            } else {
+            guard s != 0 else {
                 unhandled.insert(p)
+                continue
             }
+            if !flushed {
+                trackpad.flushPendingTap()
+                flushed = true
+            }
+            if hardwareKeyUp(s, cancelled: cancelled) { keyUp = true }
         }
         // A hardware key is "the next key" for armed key bar modifiers too.
         if keyUp && !cancelled { releaseModifiersHandler() }
         if unhandled.isEmpty { return }
         if cancelled { super.pressesCancelled(unhandled, with: event) } else { super.pressesEnded(unhandled, with: event) }
+    }
+
+    private func hardwareKeyDown(_ s: Int) {
+        // The key bar already holds this modifier down on the computer.
+        if latchedModifier(s) { return }
+        if Self.winScans.contains(s) {
+            if pendingWin == nil && !heldKeys.contains(s) {
+                pendingWin = s
+                pendingWinUsed = false
+            }
+            return
+        }
+        if Self.modifierScans.contains(s) {
+            if pendingWin != nil { pendingWinUsed = true }
+        } else {
+            // Cmd + key arrives as Win + key.
+            sendPendingWin()
+        }
+        bridge.key(s, down: true)
+        heldKeys.insert(s)
+        if !Self.modifierScans.contains(s) && !Self.toggleScans.contains(s) {
+            startKeyRepeat(s)
+        }
+    }
+
+    /// True when a non-modifier key came up.
+    private func hardwareKeyUp(_ s: Int, cancelled: Bool) -> Bool {
+        if s == repeatingScan { stopKeyRepeat() }
+        if s == pendingWin {
+            pendingWin = nil
+            // Cmd pressed and let go on its own is a Win tap (the Start menu). A cancelled
+            // press, or one used with another modifier, a click or a scroll, is dropped.
+            if !cancelled && !pendingWinUsed && !latchedModifier(s) {
+                bridge.key(s, down: true)
+                bridge.key(s, down: false)
+            }
+            return false
+        }
+        guard heldKeys.remove(s) != nil else { return false }
+        if !latchedModifier(s) { bridge.key(s, down: false) }
+        return !Self.modifierScans.contains(s)
+    }
+
+    private func sendPendingWin() {
+        guard let w = pendingWin else { return }
+        pendingWin = nil
+        bridge.key(w, down: true)
+        heldKeys.insert(w)
+    }
+
+    /// Lifts every hardware key the computer still holds and drops a held-back Cmd: UIKit may
+    /// never end the presses that were down when the app or the screen lost the keyboard.
+    private func releaseHardwareKeys() {
+        stopKeyRepeat()
+        pendingWin = nil
+        pendingWinUsed = false
+        guard !heldKeys.isEmpty else { return }
+        let held = heldKeys
+        heldKeys.removeAll()
+        // Ordinary keys first, then the modifiers, as fingers would let go.
+        let keys = held.filter { !Self.modifierScans.contains($0) }.sorted()
+        let mods = held.filter { Self.modifierScans.contains($0) }.sorted()
+        for s in keys {
+            bridge.key(s, down: false)
+        }
+        for s in mods where !latchedModifier(s) {
+            bridge.key(s, down: false)
+        }
+    }
+
+    private func startKeyRepeat(_ s: Int) {
+        stopKeyRepeat()
+        repeatingScan = s
+        keyRepeatTimer = Timer.scheduledTimer(
+            timeInterval: Self.keyRepeatDelay, target: self, selector: #selector(keyRepeatBegin), userInfo: nil, repeats: false
+        )
+    }
+
+    private func stopKeyRepeat() {
+        keyRepeatTimer?.invalidate()
+        keyRepeatTimer = nil
+        repeatingScan = 0
+    }
+
+    @objc private func keyRepeatBegin() {
+        keyRepeatTimer = Timer.scheduledTimer(
+            timeInterval: Self.keyRepeatInterval, target: self, selector: #selector(keyRepeatTick), userInfo: nil, repeats: true
+        )
+        keyRepeatTick()
+    }
+
+    /// Another key down without an up: Windows treats it as the key's auto-repeat.
+    @objc private func keyRepeatTick() {
+        guard repeatingScan != 0, heldKeys.contains(repeatingScan) else {
+            stopKeyRepeat()
+            return
+        }
+        bridge.key(repeatingScan, down: true)
     }
 }
 
@@ -1002,6 +1449,14 @@ extension RemoteScreenView: UIPencilInteractionDelegate {
     }
 }
 
+extension RemoteScreenView: UIPointerInteractionDelegate {
+    /// In trackpad mode the host cursor is drawn on the picture: the iPad's own pointer hides,
+    /// so there is one cursor, not two. Direct mode keeps the system pointer.
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        systemPointerHidden ? UIPointerStyle.hidden() : nil
+    }
+}
+
 /// SwiftUI host for [RemoteScreenView].
 struct RemoteScreen: UIViewRepresentable {
     @ObservedObject var model: AppModel
@@ -1050,6 +1505,23 @@ struct RemoteScreen: UIViewRepresentable {
         if v.cursorGlyph?.image !== model.cursor?.image {
             v.cursorGlyph = model.cursor
         }
+        // Last, so the sizes above are current when the window is framed.
+        v.setWindowFocus(Self.windowFocusTarget(model), currentMonitor: model.currentMonitor)
+    }
+
+    /// The active window (fullscreen opened from a window card) with its monitor's size.
+    private static func windowFocusTarget(_ model: AppModel) -> RemoteScreenView.WindowFocusTarget? {
+        guard let w = model.activeWindow else { return nil }
+        var size: CGSize?
+        if let m = model.monitors.first(where: { $0.index == w.monitor }), m.width > 0, m.height > 0 {
+            size = CGSize(width: m.width, height: m.height)
+        }
+        return RemoteScreenView.WindowFocusTarget(
+            hwnd: w.hwnd,
+            bounds: CGRect(x: w.rx, y: w.ry, width: w.rw, height: w.rh),
+            monitor: w.monitor,
+            monitorSize: size
+        )
     }
 
     static func dismantleUIView(_ v: RemoteScreenView, coordinator: ()) {

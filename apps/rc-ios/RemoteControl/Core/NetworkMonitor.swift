@@ -52,19 +52,28 @@ final class NetworkMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
     }
 
-    /// What the engine cares about: reachability, interface kinds and the device's addresses.
+    /// What the engine cares about: reachability, the default interface and its addresses.
+    /// Only the path in use counts, as on Android (the default network): while on Wi-Fi a
+    /// cellular bearer coming and going is not a network change.
     private static func key(_ path: NWPath) -> String {
-        let kinds = path.availableInterfaces.map { "\($0.type)-\($0.name)" }.sorted().joined(separator: ",")
+        let primary = path.availableInterfaces.first.map { "\($0.type)-\($0.name)" } ?? "-"
         let active = NetEnvCollector.transportName(for: path)
         let vpn = path.status == .satisfied && NetEnvCollector.vpnActive()
-        let addrs = LocalAddresses.read()
-        return "\(path.status)|\(active)|\(vpn)|\(kinds)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
+        let prefixes: [String]
+        switch active {
+        case "cellular": prefixes = ["pdp_ip"]
+        case "wifi", "ethernet": prefixes = ["en"]
+        default: prefixes = ["en", "pdp_ip"]
+        }
+        let addrs = LocalAddresses.read(prefixes: prefixes)
+        return "\(path.status)|\(active)|\(vpn)|\(primary)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
     }
 }
 
 /// Global unicast addresses of this device, for the network check and change detection.
 enum LocalAddresses {
-    static func read() -> (v4: [String], v6: [String]) {
+    /// `prefixes`: interface name prefixes to include (en* = Wi-Fi / wired, pdp_ip* = cellular).
+    static func read(prefixes: [String] = ["en", "pdp_ip"]) -> (v4: [String], v6: [String]) {
         var v4: [String] = []
         var v6: [String] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -77,7 +86,7 @@ enum LocalAddresses {
             guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let addr = ifa.pointee.ifa_addr else { continue }
             let name = String(cString: ifa.pointee.ifa_name)
             // Wi-Fi / wired (en*) and cellular (pdp_ip*); tunnels and AWDL are not the device's own network.
-            guard name.hasPrefix("en") || name.hasPrefix("pdp_ip") else { continue }
+            guard prefixes.contains(where: { name.hasPrefix($0) }) else { continue }
             let family = Int32(addr.pointee.sa_family)
             if family == AF_INET {
                 let ip = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }

@@ -22,15 +22,16 @@ struct PanWheel: View {
             let size = min(geo.size.width, geo.size.height)
             let travel = (size - size * Self.knobRatio) / 2
             ZStack {
+                // Primary label colour, so ring and knob read on light and dark glass.
                 Circle()
-                    .stroke(Color.white.opacity(0.3), lineWidth: 1)
+                    .stroke(Color.primary.opacity(0.3), lineWidth: 1)
                 Circle()
-                    .fill(Color.white.opacity(0.85))
+                    .fill(Color.primary.opacity(0.85))
                     .frame(width: size * Self.knobRatio, height: size * Self.knobRatio)
                     .offset(knob)
                 if showButtonShapes {
                     Circle()
-                        .strokeBorder(Color.white.opacity(0.6), lineWidth: 1)
+                        .strokeBorder(Color.primary.opacity(0.6), lineWidth: 1)
                         .accessibilityHidden(true)
                 }
             }

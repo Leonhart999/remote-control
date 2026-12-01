@@ -172,6 +172,10 @@ impl Callback for DynamicCallback {
         self.current().on_route_changed(relay_only);
     }
 
+    fn on_audio_pcm(&self, rate: u32, channels: u8, pcm: &[i16]) {
+        self.current().on_audio_pcm(rate, channels, pcm);
+    }
+
     fn on_video_frame(
         &self,
         codec: i32,
@@ -447,6 +451,7 @@ struct Inner {
 pub struct Engine {
     rt: Runtime,
     inner: Arc<Inner>,
+    audio_enabled: tokio::sync::watch::Sender<bool>,
 }
 
 fn refusal_text(reason: u8) -> String {
@@ -467,7 +472,7 @@ impl Engine {
             .thread_name("rc-android-rt")
             .build()?;
 
-        let (secret, store) = Store::load(&files_dir)?;
+        let (secret, store) = Store::load(&files_dir, |message| cb.on_notice(message))?;
         let me = secret.public();
         let own_relays = store.own_relay_map_urls();
         rc_proto::select::set_primary(store.primary_group().unwrap_or_default());
@@ -536,7 +541,7 @@ impl Engine {
 
         emit_devices(&inner);
 
-        Ok(Self { rt, inner })
+        Ok(Self { rt, inner, audio_enabled: tokio::sync::watch::Sender::new(false) })
     }
 
     pub fn replace_callback(&self, cb: Arc<dyn Callback>) {
@@ -605,6 +610,8 @@ impl Engine {
     /// service), so the relays have been failing and backing off up to 16 s;
     /// they retry at once too, and the DNS resolver forgets its timeouts.
     pub fn on_foreground(&self) {
+        // The app calls from a native queue; relay-only sessions spawn an endpoint check.
+        let _guard = self.rt.enter();
         let was_background = self.inner.in_background.swap(false, Ordering::SeqCst);
         self.inner.background_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
@@ -852,7 +859,7 @@ impl Engine {
         // Weak: the session lives in `inner`.
         let weak = Arc::downgrade(&self.inner);
         let lobby: LobbyEndpoint = Arc::new(move || weak.upgrade().and_then(|i| i.endpoint.lock().unwrap().clone()));
-        let sess = ActiveSession::start(
+        let sess = ActiveSession::start_with_audio(
             self.inner.secret.clone(),
             target,
             addrs,
@@ -864,6 +871,7 @@ impl Engine {
             relay_only,
             lobby,
             self.inner.cb.clone(),
+            self.audio_enabled.subscribe(),
         );
         *self.inner.session.lock().unwrap() = Some(sess);
         Ok(())
@@ -893,6 +901,20 @@ impl Engine {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::SelectMonitor { index });
         }
+    }
+
+    pub fn set_watch_windows(&self, mode: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::WatchWindows { mode });
+        }
+    }
+
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        self.audio_enabled.send_if_modified(|current| {
+            let changed = *current != enabled;
+            *current = enabled;
+            changed
+        });
     }
 
     pub fn focus_window(&self, hwnd: u64, vw: u16, vh: u16) {

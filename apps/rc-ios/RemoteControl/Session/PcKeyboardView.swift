@@ -33,7 +33,8 @@ private struct PcKeyRow: View {
                         key: key,
                         shifted: modifiers.shiftActive,
                         state: key.modifier ? modifiers.state(key.scan) : .off,
-                        onPress: { press(key) }
+                        onPress: { press(key) },
+                        onLock: { modifiers.lock(key.scan) }
                     )
                     .frame(width: width(of: key, total: geo.size.width))
                 }
@@ -67,6 +68,8 @@ private struct PcKeyCap: View {
     let shifted: Bool
     let state: ModifierState
     let onPress: () -> Void
+    /// Locks a modifier key at once (accessibility action 锁定).
+    let onLock: () -> Void
 
     @State private var pressed = false
     @State private var repeater: KeyRepeater?
@@ -109,6 +112,7 @@ private struct PcKeyCap: View {
             .accessibilityHint(key.modifier ? KeyCap.modifierHint : "")
             .accessibilityAddTraits(state != .off ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { onPress() }
+            .modifier(KeyCap.LockAction(enabled: key.modifier && state != .locked, lock: onLock))
     }
 
     private func release() {

@@ -3928,6 +3928,7 @@ dependencies = [
  "rc-relay",
  "rc-stream",
  "reqwest",
+ "rusty-opus",
  "serde",
  "serde_json",
  "tokio",
@@ -3945,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ios"
-version = "0.5.0"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "libc",
@@ -3960,6 +3961,7 @@ dependencies = [
  "anyhow",
  "iroh",
  "iroh-base",
+ "noq-proto",
  "rc-stream",
  "tokio",
 ]

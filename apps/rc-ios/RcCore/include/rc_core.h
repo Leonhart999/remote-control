@@ -41,7 +41,15 @@ typedef struct RcCallbacks {
     /// codec: 0 = H.264, 1 = HEVC. data is one Annex B access unit.
     void (*on_video_frame)(void *ctx, int32_t codec, bool key, int32_t width, int32_t height, int64_t host_us,
                            const uint8_t *data, size_t len);
+    /// Optional. Interleaved signed PCM16, frames * channels samples, borrowed for the call.
+    void (*on_audio_pcm)(void *ctx, uint32_t sample_rate, uint8_t channels, const int16_t *pcm, size_t frames);
 } RcCallbacks;
+
+#ifdef __cplusplus
+static_assert(sizeof(RcCallbacks) == 20 * sizeof(void *), "Unexpected RcCallbacks layout");
+#else
+_Static_assert(sizeof(RcCallbacks) == 20 * sizeof(void *), "Unexpected RcCallbacks layout");
+#endif
 
 void rc_string_free(char *s);
 
@@ -70,6 +78,10 @@ char *rc_connect(const char *id_hex, int32_t fit_w, int32_t fit_h, int32_t fps, 
 void rc_set_relay_only(bool relay_only);
 void rc_disconnect(void);
 void rc_select_monitor(int32_t index);
+/// Window updates: 0 off, 1 list and icons, 2 list, icons and thumbnails (default).
+void rc_set_watch_windows(uint8_t mode);
+/// After initialization, enable audio for current and future connections (default false).
+void rc_set_audio_enabled(bool enabled);
 void rc_focus_window(uint64_t hwnd, int32_t view_width, int32_t view_height);
 void rc_set_virtual_display(bool active, int32_t width, int32_t height, int32_t dpi_percent);
 void rc_request_keyframe(void);

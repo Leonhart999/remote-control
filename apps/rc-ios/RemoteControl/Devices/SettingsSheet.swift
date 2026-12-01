@@ -7,6 +7,7 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var saved = false
+    @FocusState private var nameFocused: Bool
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
 
     private var relayOnlyBinding: Binding<Bool> {
@@ -24,6 +25,7 @@ struct SettingsSheet: View {
                     LabeledContent {
                         TextField(model.modelName, text: $name)
                             .multilineTextAlignment(.trailing)
+                            .focused($nameFocused)
                             .onSubmit(save)
                             .submitLabel(.done)
                             .accessibilityLabel("设备名称")
@@ -32,7 +34,7 @@ struct SettingsSheet: View {
                         Label("设备名称", systemImage: "ipad.and.iphone")
                     }
                 } footer: {
-                    Text(saved ? "已保存设备名称" : "电脑上看到的这台设备的名称，留空则使用设备型号")
+                    Text(saved ? "已保存设备名称" : "电脑上看到的这台设备的名称，最多 \(AppModel.maxNameLength) 个字，留空则使用设备型号")
                 }
 
                 Section("外观") {
@@ -95,7 +97,24 @@ struct SettingsSheet: View {
                 }
             }
             .onAppear { name = model.customName }
+            // One-parameter onChange: the iOS 17 variants are unavailable on the iOS 16 target.
+            .onChange(of: name) { value in
+                if value.count > AppModel.maxNameLength {
+                    name = String(value.prefix(AppModel.maxNameLength))
+                }
+                saved = false
+            }
+            .onChange(of: nameFocused) { focused in
+                if !focused { save() }
+            }
+            .task(id: saved) {
+                guard saved else { return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if !Task.isCancelled { saved = false }
+            }
         }
+        // Swiping the sheet away or tapping outside it saves too, as Android commits on blur.
+        .onDisappear(perform: save)
     }
 
     private var connectionFooter: String {
@@ -142,9 +161,15 @@ struct SettingsSheet: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    /// Saves the name; "已保存" shows only when it really changed.
     private func save() {
+        let before = model.customName
         model.setDeviceName(name)
-        saved = true
+        if model.customName != before { saved = true }
+        // Show what was stored (trimmed, tabs removed, cut to the limit).
+        if name != model.customName && !(model.customName.isEmpty && name == model.modelName) {
+            name = model.customName
+        }
     }
 
     private func saveAndClose() {
@@ -186,6 +211,9 @@ struct NetworkCheckSection: View {
                 Spacer(minLength: 0)
                 actions
             }
+            if model.localNetworkDenied {
+                localNetworkRow
+            }
             if case .done(let report) = model.networkCheck, !collapsed {
                 ForEach(report.checks) { item in
                     checkRow(item)
@@ -202,7 +230,7 @@ struct NetworkCheckSection: View {
         } header: {
             Text("网络")
         } footer: {
-            Text("仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制报告排查")
+            Text("仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制诊断报告排查")
         }
         .onChange(of: model.networkCheck) { phase in
             if case .running = phase {
@@ -266,7 +294,27 @@ struct NetworkCheckSection: View {
     private func copyReport() {
         model.copyNetworkReport()
         copied = true
-        UIAccessibility.post(notification: .announcement, argument: "已复制检测报告")
+        UIAccessibility.post(notification: .announcement, argument: "已复制诊断报告")
+    }
+
+    /// iOS-only check: Local Network access (the shared engine cannot see it).
+    private var localNetworkRow: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: Self.symbol(.warn))
+                    .foregroundStyle(Self.color(.warn))
+                    .accessibilityLabel(Self.levelName(.warn))
+                Text("本地网络权限")
+                Spacer(minLength: Theme.Spacing.s)
+                Text("未开启")
+                    .foregroundStyle(.secondary)
+            }
+            Text("局域网发现和同一网络下的直连都会失败。请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Button("前往设置", action: model.openAppSettings)
+                .buttonStyle(.bordered)
+        }
     }
 
     private var statusColor: Color {

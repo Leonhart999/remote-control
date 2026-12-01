@@ -4,13 +4,14 @@
 name: RemoteControl
 options:
   bundleIdPrefix: com.rc
+  developmentLanguage: zh-Hans
   deploymentTarget:
     iOS: "16.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.3"
+    MARKETING_VERSION: "0.4.4"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
@@ -23,6 +24,9 @@ targets:
       path: RemoteControl/Info.plist
       properties:
         CFBundleDisplayName: Remote Control
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
@@ -77,6 +81,13 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: com.rc.ios.tests
 schemes:
+  RemoteControlLogicTests:
+    build:
+      targets:
+        RemoteControlTests: [test]
+    test:
+      targets:
+        - RemoteControlTests
   RemoteControl:
     build:
       targets:

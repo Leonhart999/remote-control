@@ -20,6 +20,7 @@ struct SessionView: View {
     @State private var lastToolbarWake: TimeInterval = 0
     @State private var keyboardFrame: CGRect?
     @State private var topControlsBottom: CGFloat = 0
+    @State private var hooksOwner = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
 
@@ -36,7 +37,7 @@ struct SessionView: View {
                     keyboardFrame: keyBarOpen ? keyboardFrame : nil,
                     onToggleKeyboard: { toggleKeyBar() },
                     onReleaseModifiers: { modifiers.releaseArmed() },
-                    onScreenInteraction: { wakeToolbar() },
+                    onScreenInteraction: { dimToolbar() },
                     latchedModifier: { scan in modifiers.state(scan) != .off }
                 )
                 .onAppear { model.updateViewport(geo.size, scale: displayScale) }
@@ -66,7 +67,7 @@ struct SessionView: View {
                             onKeyboard: { toggleKeyBar() }
                         )
                         if keyBarOpen {
-                            KeyBar(model: model, modifiers: modifiers) { closeKeyBar() }
+                            KeyBar(model: model, modifiers: modifiers, onClose: { closeKeyBar() }, onReleaseFocus: { screen.focusScreen() })
                                 .glassMaterializeTransition(fallback: keyBarFallbackTransition)
                         }
                     }
@@ -93,7 +94,7 @@ struct SessionView: View {
                 wheels
             }
 
-            SessionToast(message: model.toast, clearsWheel: isStreaming)
+            SessionToast(message: model.toast, clearsWheel: isStreaming, bottomObstruction: keyboardObstruction)
         }
         .ignoresSafeArea(.keyboard)
         .statusBarHidden(true)
@@ -101,8 +102,11 @@ struct SessionView: View {
         .defersSystemGestures(on: .all)
         .onAppear {
             modifiers.model = model
-            model.onReleasedAll = { [weak m = modifiers] in m?.forget() }
-            model.onPictureChange = { [weak s = screen] in s?.cancelInput() }
+            model.installInputHooks(
+                owner: hooksOwner,
+                releasedAll: { [weak m = modifiers] in m?.forget() },
+                pictureChange: { [weak s = screen] in s?.cancelInput() }
+            )
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
             wakeToolbar()
         }
@@ -110,8 +114,7 @@ struct SessionView: View {
             dimWork?.cancel()
             dimWork = nil
             modifiers.releaseAll()
-            model.onReleasedAll = {}
-            model.onPictureChange = {}
+            model.removeInputHooks(owner: hooksOwner)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard keyBarOpen, isKeyboardNotificationForScreen(note) else { return }
@@ -129,7 +132,7 @@ struct SessionView: View {
             if screen.zoomed {
                 PanWheel(
                     onPan: { nx, ny, dt in
-                        wakeToolbar()
+                        dimToolbar()
                         screen.panStep(nx: nx, ny: ny, dt: dt)
                     },
                     onEnd: { screen.panEnded() }
@@ -140,11 +143,11 @@ struct SessionView: View {
             Spacer(minLength: 0)
             ScrollWheel(
                 onStart: {
-                    wakeToolbar()
+                    dimToolbar()
                     screen.prepareWheel()
                 },
                 onStep: { delta, horizontal in
-                    wakeToolbar()
+                    dimToolbar()
                     model.bridge.wheel(delta, horizontal: horizontal)
                 }
             )
@@ -208,6 +211,23 @@ struct SessionView: View {
         }
         dimWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    /// Working on the picture tucks the toolbar away at once, as on Android; only the toolbar
+    /// itself, the key bar and the options wake it.
+    private func dimToolbar() {
+        guard !keyBarOpen else { return }
+        dimWork?.cancel()
+        dimWork = nil
+        if !toolbarDimmed { toolbarDimmed = true }
+    }
+
+    /// Height of the software keyboard over the bottom of the screen (0 when floating or hidden).
+    private var keyboardObstruction: CGFloat {
+        guard let kb = keyboardFrame, let screenBounds = screen.view?.window?.screen.bounds else { return 0 }
+        // A floating or undocked keyboard does not reach the bottom edge.
+        guard kb.maxY >= screenBounds.maxY - 1 else { return 0 }
+        return max(0, screenBounds.maxY - kb.minY)
     }
 
     private func isKeyboardNotificationForScreen(_ note: Notification) -> Bool {

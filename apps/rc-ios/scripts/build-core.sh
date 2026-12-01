@@ -13,7 +13,12 @@ OUT_DIR="$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE")"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
 
 LOCKED="${CARGO_LOCKED:---locked}"
-SIM_TARGET="${IOS_SIM_TARGET:-aarch64-apple-ios-sim}"
+case "${IOS_SIM_TARGET:-$(uname -m)}" in
+  arm64) SIM_TARGET=aarch64-apple-ios-sim ;;
+  x86_64) SIM_TARGET=x86_64-apple-ios ;;
+  *) SIM_TARGET="${IOS_SIM_TARGET:?Unsupported simulator architecture}" ;;
+esac
+echo "Building the simulator slice for $SIM_TARGET"
 cd "$ROOT"
 for target in aarch64-apple-ios "$SIM_TARGET"; do
   rustup target add "$target" >/dev/null

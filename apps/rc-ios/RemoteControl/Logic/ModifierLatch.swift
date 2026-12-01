@@ -66,6 +66,15 @@ struct ModifierLatch {
         }
     }
 
+    /// Locks a modifier down in one step (the accessibility action 锁定, where a double tap
+    /// within `lockWindowMs` is not possible). Presses it first when it was up.
+    mutating func lock(_ scan: Int) -> [KeyEvent] {
+        let prev = state(scan)
+        states[scan] = .locked
+        lastTapMs[scan] = nil
+        return prev == .off ? [KeyEvent(scan: scan, down: true)] : []
+    }
+
     /// After a key went out: armed modifiers come up, locked ones stay down.
     mutating func releaseArmed() -> [KeyEvent] {
         let armed = states.filter { $0.value == .armed }.map(\.key).sorted()

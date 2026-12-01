@@ -58,6 +58,7 @@ struct WindowCard: View {
                         .resizable()
                         .scaledToFill()
                         .opacity(window.minimized ? 0.62 : 1)
+                        .accessibilityIgnoresInvertColors()
                 }
                 .clipped()
                 .accessibilityHidden(true)

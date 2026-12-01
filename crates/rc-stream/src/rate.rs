@@ -93,6 +93,10 @@ const FIRST_PROBE: f64 = 4e6;
 const STARTUP_GAIN: f64 = 2.0;
 /// A probe that delivered this share of what was sent got everything through.
 const PROBE_FULL: f64 = 0.9;
+/// Highest uncongested random loss rate compensated in `on_probe` (matches `cc::MAX_COMPENSATED_LOSS`).
+const MAX_PROBE_LOSS_COMP: f64 = 0.30;
+/// Above this loss rate, treat even flat-RTT loss as a policed bottleneck rather than random loss.
+const MAX_RANDOM_LOSS: f64 = 0.35;
 /// Time between probes; after a probe that got everything through, or read
 /// well under the link before (a burst on a phone hotspot can), the next one
 /// comes after `PROBE_AGAIN`. A probe that fills the link queues at most
@@ -255,11 +259,11 @@ impl RateController {
         if r.shards_expected > 0 {
             self.loss = 0.7 * self.loss + 0.3 * r.shard_loss();
         }
-        if r.frames_failed > 0 {
-            self.burst_pct = (self.burst_pct + BURST_STEP * r.frames_failed as f64).min(BURST_MAX);
-        }
         let queueing = self.queue_ms >= RUN_QUEUE_MS || self.backlog || self.last_update < self.hold_until;
         if !queueing {
+            if r.frames_failed > 0 {
+                self.burst_pct = (self.burst_pct + BURST_STEP * r.frames_failed as f64).min(BURST_MAX);
+            }
             self.run = self.run.max((r.max_run as f64).min(RUN_MAX));
         }
     }
@@ -277,6 +281,10 @@ impl RateController {
         self.before_drop = None;
         self.slots.clear();
         self.first_ack = None;
+        self.loss = 0.0;
+        self.burst_pct = 0.0;
+        self.run = 0.0;
+        self.unanswered = 0;
     }
 
     /// A new highest rate (the viewer chose another picture). A higher one is
@@ -360,7 +368,17 @@ impl RateController {
         // More arriving than was sent is a queue draining (a phone hotspot
         // catching up after a hiccup read 22 Mbps on a 0.7 Mbps probe):
         // the probe shows only what it sent.
-        let got = got.min(sent);
+        // Under uncongested flat-RTT random loss (e.g. cross-border UDP with
+        // 10-30% drop), a probe at `sent` delivers `sent * (1 - loss)` even
+        // when the link has plenty of headroom; normalize by `1 - loss` so
+        // probes above 10% random loss do not freeze or decay the bitrate.
+        let queueing = self.queue_ms >= RUN_QUEUE_MS || self.backlog;
+        let loss_comp = if !queueing && !own_limited && self.loss > 0.0 && self.loss <= MAX_RANDOM_LOSS {
+            self.loss.min(MAX_PROBE_LOSS_COMP)
+        } else {
+            0.0
+        };
+        let got = (got / (1.0 - loss_comp)).min(sent);
         let full = got >= PROBE_FULL * sent;
         let capped = bps >= 0.999 * self.cfg.max_bps / HEADROOM;
         let before = self.link;
@@ -1300,5 +1318,123 @@ mod tests {
                 assert!(r.skipped < 0.01 && r.worst_wait_ms < 60.0, "{content} at {cap}: {r:?}");
             }
         }
+    }
+
+    #[test]
+    fn probe_climbs_and_tracks_capacity_under_20_and_25_pct_random_loss() {
+        for loss_frac in [0.20_f64, 0.25_f64] {
+            let mut t = Instant::now();
+            let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 30.0 * MBPS), t);
+            // Warm up with flat RTT and uncongested random shard loss reports.
+            for _ in 0..12 {
+                t += Duration::from_millis(100);
+                c.on_report(&Report {
+                    shards_expected: 100,
+                    shards_received: ((1.0 - loss_frac) * 100.0).round() as u32,
+                    frames_ok: 6,
+                    frames_failed: 0,
+                    frames_recovered: 6,
+                    max_run: 1,
+                });
+                let bytes = (c.bitrate() / 8.0 / 60.0) as u64;
+                for _ in 0..6 {
+                    c.on_frame_offered(bytes);
+                    c.on_frame_acked(40.0, bytes);
+                }
+                c.update(t);
+            }
+            // Simulate probes on a 50 Mbps link suffering `loss_frac` random drop.
+            for _ in 0..120 {
+                t += Duration::from_millis(100);
+                c.on_report(&Report {
+                    shards_expected: 100,
+                    shards_received: ((1.0 - loss_frac) * 100.0).round() as u32,
+                    frames_ok: 6,
+                    frames_failed: 0,
+                    frames_recovered: 6,
+                    max_run: 1,
+                });
+                let bytes = (c.bitrate() / 8.0 / 60.0) as u64;
+                for _ in 0..6 {
+                    c.on_frame_offered(bytes);
+                    c.on_frame_acked(40.0, bytes);
+                }
+                c.update(t);
+                if let Some(p) = c.probe(t) {
+                    let delivered = p.bps.min(50.0 * MBPS) * (1.0 - loss_frac);
+                    c.on_probe(t, p.id, p.bps, delivered, false);
+                }
+            }
+            assert!(
+                c.bitrate() > 25.0 * MBPS,
+                "at {:.0}% uncongested random loss bitrate should climb near 30 Mbps, got {:.2} Mbps",
+                loss_frac * 100.0,
+                c.bitrate() / MBPS
+            );
+        }
+
+        // Same 20% random loss on a true 10 Mbps bottleneck must converge near 10 Mbps, not overshoot.
+        let mut t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 30.0 * MBPS), t);
+        for _ in 0..140 {
+            t += Duration::from_millis(100);
+            c.on_report(&Report {
+                shards_expected: 100,
+                shards_received: 80,
+                frames_ok: 6,
+                frames_failed: 0,
+                frames_recovered: 6,
+                max_run: 1,
+            });
+            let bytes = (c.bitrate() / 8.0 / 60.0) as u64;
+            for _ in 0..6 {
+                c.on_frame_offered(bytes);
+                c.on_frame_acked(40.0, bytes);
+            }
+            c.update(t);
+            if let Some(p) = c.probe(t) {
+                let delivered = p.bps.min(10.0 * MBPS) * 0.80;
+                c.on_probe(t, p.id, p.bps, delivered, false);
+            }
+        }
+        let link = c.link().unwrap_or(0.0) / MBPS;
+        assert!((8.5..=11.5).contains(&link), "10 Mbps bottleneck under 20% random loss read {link:.2} Mbps");
+    }
+
+    #[test]
+    fn burst_pct_ignored_while_queueing_and_new_path_resets_fec() {
+        let mut t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 30.0 * MBPS), t);
+        // Simulate standing queue / backlog: failed frames must not inflate burst_pct.
+        c.on_backlog();
+        c.on_report(&Report {
+            shards_expected: 100,
+            shards_received: 80,
+            frames_ok: 4,
+            frames_failed: 3,
+            frames_recovered: 0,
+            max_run: 6,
+        });
+        assert_eq!(c.burst_pct, 0.0);
+        assert_eq!(c.run, 0.0);
+
+        // Clear backlog, feed uncongested loss, then switch paths: loss/FEC state must clear.
+        t += Duration::from_millis(100);
+        c.update(t);
+        c.on_report(&Report {
+            shards_expected: 100,
+            shards_received: 80,
+            frames_ok: 4,
+            frames_failed: 2,
+            frames_recovered: 2,
+            max_run: 5,
+        });
+        assert!(c.burst_pct > 0.0);
+        assert!(c.loss > 0.0);
+        c.new_path();
+        assert_eq!(c.loss, 0.0);
+        assert_eq!(c.burst_pct, 0.0);
+        assert_eq!(c.run, 0.0);
+        assert_eq!(c.unanswered, 0);
     }
 }

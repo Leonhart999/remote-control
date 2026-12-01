@@ -16,6 +16,8 @@ final class HubPreviewView: UIView {
         backgroundColor = UIColor(red: 0.067, green: 0.071, blue: 0.082, alpha: 1)
         layer.masksToBounds = true
         isUserInteractionEnabled = false
+        // Smart Invert must not turn the remote desktop into a negative.
+        accessibilityIgnoresInvertColors = true
     }
 
     @available(*, unavailable)
@@ -166,6 +168,7 @@ struct AppIconTile: View {
                 .scaledToFit()
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .accessibilityIgnoresInvertColors()
                 .accessibilityHidden(true)
         } else {
             let v = AppVisual.of(appKey)

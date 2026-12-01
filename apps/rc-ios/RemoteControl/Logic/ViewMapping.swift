@@ -71,7 +71,36 @@ enum ViewMapping {
         return max(base.width * zoom / desktopW, 0.01)
     }
 
+    /// Zoom and pan that frame one window, as Android's computeWindowAutoFocus: the window
+    /// (`window` = its bounds on the monitor as fractions 0…1) fills the view with a 2 % margin,
+    /// at most `maxZoom`, centred as far as the picture edges allow. `stream` is the monitor's
+    /// pixel size (or the picture size). nil when the window is too small to have bounds.
+    static func windowAutoFocus(
+        window: CGRect,
+        container: CGSize,
+        stream: CGSize,
+        maxZoom: CGFloat = 6
+    ) -> WindowFocus? {
+        guard window.width > 0.02, window.height > 0.02,
+              let base = fittedSize(container: container, stream: stream),
+              base.width > 0, base.height > 0 else { return nil }
+        let fitX = container.width / (window.width * base.width)
+        let fitY = container.height / (window.height * base.height)
+        let scale = min(max(min(fitX, fitY) * 0.98, 1), maxZoom)
+        let cx = clamp01(window.minX + window.width * 0.5)
+        let cy = clamp01(window.minY + window.height * 0.5)
+        let raw = CGPoint(x: (0.5 - cx) * base.width * scale, y: (0.5 - cy) * base.height * scale)
+        let pan = clampPan(raw, scale: scale, container: container, stream: stream)
+        return WindowFocus(scale: scale, pan: pan)
+    }
+
     static func clamp01(_ v: CGFloat) -> CGFloat { min(max(v, 0), 1) }
+}
+
+/// Local zoom and pan for `ViewMapping.windowAutoFocus`.
+struct WindowFocus: Equatable {
+    var scale: CGFloat
+    var pan: CGPoint
 }
 
 /// Pointer acceleration for trackpad mode (same curve as Android): slow moves are precise

@@ -1,5 +1,6 @@
 //! JNI entrypoints for the Android controller app (`com.rc.android.nativebridge.RcNative`).
 
+mod audio;
 pub mod doctor;
 pub mod engine;
 mod net_util;

@@ -28,6 +28,20 @@ struct SessionToolbar: View {
         }
         // The controls have fixed 44 pt frames, so cap the glyph size at large text sizes.
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        // Outside the cap: the options form follows the user's full text size.
+        .sheet(isPresented: $showingOptions, onDismiss: optionsDismissed) {
+            NavigationStack {
+                optionsForm
+                    .navigationTitle("更多选项")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showingOptions = false }
+                        }
+                    }
+            }
+            .modifier(AppAppearanceModifier())
+        }
         .opacity(dimmed && !keyBarOpen ? 0.36 : 1)
         .scaleEffect(dimmed && !keyBarOpen && !reduceMotion ? 0.94 : 1)
         .animation(Theme.Motion.quick, value: screen.zoomed)
@@ -98,7 +112,7 @@ struct SessionToolbar: View {
             onTouch()
             model.returnToHub()
         } label: {
-            iconLabel("返回导播台", systemImage: "chevron.left")
+            iconLabel("返回桌面预览", systemImage: "chevron.left")
         }
         .buttonStyle(.plain)
         .accessibilityHint("保持连接，回到桌面预览和窗口列表")
@@ -161,19 +175,6 @@ struct SessionToolbar: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("连接信息、画质、显示器、只走中转和断开连接")
-        .sheet(isPresented: $showingOptions, onDismiss: optionsDismissed) {
-            NavigationStack {
-                optionsForm
-                    .navigationTitle("主控选项")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { showingOptions = false }
-                        }
-                    }
-            }
-            .modifier(AppAppearanceModifier())
-        }
     }
 
     private var optionsForm: some View {
@@ -212,6 +213,7 @@ struct SessionToolbar: View {
                 if showRouteOption {
                     Toggle("只走中转", isOn: relayOnlyBinding)
                 }
+                Toggle("播放电脑声音", isOn: audioEnabledBinding)
                 Toggle("显示帧率与延迟", isOn: statsHudBinding)
                 Button {
                     rotateAfterDismiss = true
@@ -334,6 +336,13 @@ struct SessionToolbar: View {
         Binding(get: { model.relayOnly }, set: {
             onTouch()
             model.setRelayOnly($0)
+        })
+    }
+
+    private var audioEnabledBinding: Binding<Bool> {
+        Binding(get: { model.audioEnabled }, set: {
+            onTouch()
+            model.setAudioEnabled($0)
         })
     }
 

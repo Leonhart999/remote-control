@@ -71,15 +71,19 @@ final class AppModel: ObservableObject {
     @Published var initError: String?
     @Published var customName = ""
     @Published var relayOnly = false
+    @Published var audioEnabled = false
     @Published var showStatsHud = false
     @Published var quality = QualityPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
     @Published var updatePhase: AppUpdatePhase = .idle
+    /// The user denied Local Network access: LAN discovery and same-network direct paths fail.
+    @Published var localNetworkDenied = false
     /// Interface orientations the app allows right now (the ⟳ button locks one).
     @Published private(set) var orientationLock: UIInterfaceOrientationMask = .all
 
     let modelName: String
     let bridge = RcBridge.shared
+    private let audioPlayer = AudioPlayer()
 
     /// The touch mode chosen for the physical desktop, and the one for a virtual display (which
     /// shows one window sized for this device, where direct touch fits better).
@@ -88,13 +92,24 @@ final class AppModel: ObservableObject {
     /// Size of the remote screen view in pixels; the host sizes a virtual display from it.
     private var viewportPixels = CGSize(width: 2048, height: 1536)
     private var cursorGlyphs: [Int: CursorGlyph] = [:]
+    /// Cursor ids, least recently used first. The host keeps 256 shapes by recent use and
+    /// only sends an id for a shape it sent before, so the client must keep at least as many.
     private var cursorOrder: [Int] = []
+    private static let cursorCacheSize = 256
     private var currentCursorId = 0
+    /// Window cards keep the order they first appeared in. The host sends its list in Z order,
+    /// so focusing a window would otherwise move its card to the front under the user's finger.
+    private var windowOrder: [UInt64: Int] = [:]
+    private var nextWindowRank = 0
     private var started = false
     private var toastWork: DispatchWorkItem?
     private let io = DispatchQueue(label: "rc.io", qos: .userInitiated)
     /// The network check blocks for seconds; it must never hold up input on `io`.
     private let checkQueue = DispatchQueue(label: "rc.netcheck", qos: .userInitiated)
+    /// Pasting a code blocks for up to tens of seconds (claims, relay registration): never on `io`.
+    private let pasteQueue = DispatchQueue(label: "rc.paste", qos: .userInitiated)
+    /// Bumped by every paste and every new Add sheet: a late result from an older one is dropped.
+    private var pasteSeq = 0
     private let defaults = UserDefaults.standard
     private let networkMonitor: NetworkMonitor
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -110,6 +125,7 @@ final class AppModel: ObservableObject {
         modelName = UIDevice.current.model // "iPad" / "iPhone"
         customName = defaults.string(forKey: "device_name") ?? ""
         relayOnly = defaults.bool(forKey: "relay_only")
+        audioEnabled = defaults.bool(forKey: "audio_enabled")
         showStatsHud = defaults.bool(forKey: "show_stats_hud")
         if let raw = defaults.string(forKey: "touch_mode") {
             physicalTouchMode = raw == "direct" ? .direct : .trackpad
@@ -121,8 +137,12 @@ final class AppModel: ObservableObject {
             mbpsPreset: defaults.integer(forKey: "quality_mbps")
         ).sanitized()
         bridge.model = self
+        bridge.setAudioPCMHandler { [weak self] rate, channels, samples in
+            self?.audioPlayer.enqueue(sampleRate: rate, channels: channels, samples: samples)
+        }
         bridge.video.onFirstFrame = { [weak self] in self?.hasFirstFrame = true }
         bridge.video.onSizeChange = { [weak self] size in self?.streamSize = size }
+        bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
     }
 
@@ -157,7 +177,30 @@ final class AppModel: ObservableObject {
             }
             self.bridge.setLanTargets(LanTargets.csv())
             self.bridge.triggerScan()
+            if self.audioEnabled {
+                self.bridge.setAudioEnabled(true)
+            }
         }
+        checkLocalNetwork()
+    }
+
+    /// Probes Local Network access on a LAN address (nothing to probe off Wi-Fi / Ethernet).
+    @MainActor
+    func checkLocalNetwork() {
+        guard let host = LanTargets.csv().split(separator: ",").first.map(String.init) else { return }
+        LocalNetworkProbe.probe(host: host) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .denied: self.localNetworkDenied = true
+            case .allowed: self.localNetworkDenied = false
+            case .unknown: break
+            }
+        }
+    }
+
+    func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     func refreshLan() {
@@ -176,6 +219,7 @@ final class AppModel: ObservableObject {
             self.bridge.setLanTargets(lan)
             self.bridge.networkChanged()
         }
+        checkLocalNetwork()
     }
 
     /// The app left the screen. The host pauses the picture at once. iOS has no foreground
@@ -184,7 +228,10 @@ final class AppModel: ObservableObject {
     func didEnterBackground() {
         let live = inSession
         // Release everything before the background notice, in input order.
-        if live { bridge.releaseAll() }
+        if live {
+            bridge.releaseAll()
+            audioPlayer.stop()
+        }
         onReleasedAll()
         io.async { self.bridge.onBackground() }
         guard live else { return }
@@ -196,12 +243,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    @MainActor
     func didBecomeActive() {
         endBackgroundTask()
+        // .active also follows a mere .inactive (Control Center, Notification Center), where
+        // the host never paused the picture: only a real trip to the background needs recovery.
+        let wasBackground = backgroundSince != nil
+        // Wall-clock time on purpose: the monotonic clocks stop while the iPad sleeps.
         let away = backgroundSince.map { Date().timeIntervalSince($0) } ?? 0
         backgroundSince = nil
-        // The engine's timer may not have run while iOS had the app suspended.
-        if inSession && away > Self.backgroundLimit {
+        // The engine's timer may not have run while iOS had the app suspended. A session that
+        // already ended keeps its own message.
+        if inSession && sessionIsAlive && away > Self.backgroundLimit {
             endSessionAfterBackground()
         }
         let lan = LanTargets.csv()
@@ -209,7 +262,20 @@ final class AppModel: ObservableObject {
             self.bridge.setLanTargets(lan)
             self.bridge.onForeground()
         }
-        if inSession { bridge.video.recover() }
+        if inSession && wasBackground {
+            bridge.video.recover()
+            if audioEnabled && sessionIsAlive { audioPlayer.start() }
+        }
+        // The user may be back from Settings with Local Network access changed.
+        checkLocalNetwork()
+    }
+
+    /// Dialing, waiting for consent, live or paused: the engine still has the session.
+    private var sessionIsAlive: Bool {
+        switch phase {
+        case .connecting, .waitingConsent, .connected, .paused: return true
+        case .idle, .disconnected, .error: return false
+        }
     }
 
     private func endBackgroundTask() {
@@ -219,6 +285,7 @@ final class AppModel: ObservableObject {
     }
 
     private func endSessionAfterBackground() {
+        audioPlayer.stop()
         io.async { self.bridge.disconnect() }
         layer = .hub
         activeWindow = nil
@@ -233,8 +300,14 @@ final class AppModel: ObservableObject {
         let fm = FileManager.default
         let base = (try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
             ?? fm.temporaryDirectory
-        let dir = base.appendingPathComponent("rc", isDirectory: true)
+        var dir = base.appendingPathComponent("rc", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        // The engine keeps this device's private identity key here (device.key). Like Android's
+        // allowBackup="false", it must not travel to iCloud or computer backups: a restored copy
+        // would be a second device with the same identity.
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         return dir.path
     }
 
@@ -246,16 +319,28 @@ final class AppModel: ObservableObject {
             pasteFeedback = Feedback(ok: false, message: "请先粘贴连接码或自建中转码")
             return
         }
+        pasteSeq += 1
+        let seq = pasteSeq
         pasteBusy = true
         pasteFeedback = nil
-        io.async {
+        pasteQueue.async {
             let res = self.bridge.pasteCode(text)
             DispatchQueue.main.async {
+                // A newer paste or a reopened Add sheet owns the feedback now.
+                guard seq == self.pasteSeq else { return }
                 self.pasteBusy = false
                 let text = res?.message ?? "连接码解析失败，请检查后重试"
                 self.pasteFeedback = Feedback(ok: res?.ok ?? false, message: Self.forThisDevice(text))
             }
         }
+    }
+
+    /// A fresh Add sheet: forget the feedback and busy state of earlier pastes. An earlier paste
+    /// still finishes in the engine; only its result is not shown here.
+    func beginPasteSession() {
+        pasteSeq += 1
+        pasteBusy = false
+        pasteFeedback = nil
     }
 
     func setDeviceName(_ raw: String) {
@@ -293,7 +378,8 @@ final class AppModel: ObservableObject {
         checkQueue.async {
             let json = (try? JSONEncoder().encode(env)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             let raw = self.bridge.diagnoseNetwork(netInfoJson: json, platform: platform)
-            let report = try? JSONDecoder().decode(NetworkCheckReport.self, from: Data(raw.utf8))
+            let report = (try? JSONDecoder().decode(NetworkCheckReport.self, from: Data(raw.utf8)))
+                .map(Self.adaptDoctorReport)
             DispatchQueue.main.async {
                 if let report {
                     self.networkCheck = .done(report)
@@ -302,6 +388,38 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// The check is shared with Android: say 设备 instead of 手机, and replace the per-app
+    /// VPN bypass advice, which iOS proxy apps cannot do, with rules they do support.
+    static func adaptDoctorText(_ text: String) -> String {
+        let advice = "在代理 App 中为电脑地址和中转域名添加直连（DIRECT）规则，或暂时关闭 VPN 后重测"
+        let androidAdvice = [
+            "将本应用加入分应用白名单后重试",
+            "将本应用加入代理分应用白名单后通常可恢复 IPv4 直连",
+            "将本应用加入分应用白名单（绕过代理）",
+            "将本应用加入代理分应用白名单",
+            "将本应用加入分应用白名单",
+        ]
+        var out = text
+        for phrase in androidAdvice {
+            out = out.replacingOccurrences(of: phrase, with: advice)
+        }
+        return forThisDevice(out)
+    }
+
+    private static func adaptDoctorReport(_ report: NetworkCheckReport) -> NetworkCheckReport {
+        var r = report
+        r.summary = adaptDoctorText(r.summary)
+        r.plainText = adaptDoctorText(r.plainText)
+        r.checks = r.checks.map { item in
+            var item = item
+            item.title = adaptDoctorText(item.title)
+            item.value = adaptDoctorText(item.value)
+            item.detail = adaptDoctorText(item.detail)
+            return item
+        }
+        return r
     }
 
     func copyNetworkReport() {
@@ -326,15 +444,19 @@ final class AppModel: ObservableObject {
 
     // MARK: - Session
 
-    func connect(_ device: DeviceItem) {
+    /// `keepFullscreen`: a reconnect started from fullscreen stays there (the connecting card
+    /// covers the screen until the picture is back) instead of dropping to the hub.
+    func connect(_ device: DeviceItem, keepFullscreen: Bool = false) {
         bridge.video.reset()
-        layer = .hub
+        if !(keepFullscreen && layer == .fullscreen) { layer = .hub }
         activeDevice = device
         phase = .connecting
         sessionMessage = "正在连接 \(device.displayName)…"
         monitors = []
         currentMonitor = 0
         windows = []
+        windowOrder = [:]
+        nextWindowRank = 0
         activeWindow = nil
         virtualDisplay = VirtualDisplayState()
         appIcons = [:]
@@ -352,15 +474,21 @@ final class AppModel: ObservableObject {
         remoteEditable = false
         UIApplication.shared.isIdleTimerDisabled = true
         let relay = relayOnly
+        let wantAudio = audioEnabled
+        let watchMode: UInt8 = layer == .fullscreen ? 0 : 2
+        if wantAudio { audioPlayer.start() } else { audioPlayer.stop() }
         io.async {
+            self.bridge.setAudioEnabled(wantAudio)
             // Start at native resolution up to 4K: people zoom in to read desktop text, and the
             // host can still step down on slow links because fit_w / fit_h are set.
             if let err = self.bridge.connect(id: device.id, fitW: 3840, fitH: 2160, fps: 60, relayOnly: relay) {
                 DispatchQueue.main.async {
+                    self.audioPlayer.stop()
                     self.phase = .error
                     self.sessionMessage = err
                 }
             } else {
+                self.bridge.setWatchWindows(watchMode)
                 // Before the handshake goes out: the hub preview starts at its low preset.
                 DispatchQueue.main.async { self.syncHostQuality() }
             }
@@ -368,12 +496,13 @@ final class AppModel: ObservableObject {
     }
 
     func reconnect() {
-        if let d = activeDevice { connect(d) }
+        if let d = activeDevice { connect(d, keepFullscreen: true) }
     }
 
     /// Ends the session and goes back to the devices list.
     func disconnect() {
         bridge.video.reset()
+        audioPlayer.stop()
         io.async {
             self.bridge.releaseAll()
             self.bridge.disconnect()
@@ -403,6 +532,7 @@ final class AppModel: ObservableObject {
         layer = .fullscreen
         activeWindow = nil
         touchMode = physicalTouchMode
+        io.async { self.bridge.setWatchWindows(0) }
         syncHostQuality()
     }
 
@@ -419,6 +549,7 @@ final class AppModel: ObservableObject {
         activeWindow = nil
         virtualDisplay = VirtualDisplayState()
         touchMode = physicalTouchMode
+        io.async { self.bridge.setWatchWindows(2) }
         syncHostQuality()
     }
 
@@ -437,6 +568,7 @@ final class AppModel: ObservableObject {
         touchMode = physicalTouchMode
         if alreadyPreviewing && phase == .connected {
             layer = .fullscreen
+            io.async { self.bridge.setWatchWindows(0) }
         }
         syncHostQuality()
     }
@@ -478,6 +610,18 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.setRelayOnly(on) }
     }
 
+    func setAudioEnabled(_ on: Bool) {
+        guard on != audioEnabled else { return }
+        audioEnabled = on
+        defaults.set(on, forKey: "audio_enabled")
+        if on && inSession && sessionIsAlive {
+            audioPlayer.start()
+        } else {
+            audioPlayer.stop()
+        }
+        io.async { self.bridge.setAudioEnabled(on) }
+    }
+
     func setShowStatsHud(_ on: Bool) {
         showStatsHud = on
         defaults.set(on, forKey: "show_stats_hud")
@@ -512,8 +656,18 @@ final class AppModel: ObservableObject {
     /// ⟳: lock the other orientation; the system rotates right away.
     func toggleOrientation(in scene: UIWindowScene?) {
         guard let scene else { return }
+        // A resizable window (iPadOS 26 windowing, Stage Manager) follows the device and
+        // ignores orientation requests: say so instead of locking nothing.
+        if Self.isWindowed(scene) {
+            showToast("窗口化显示时无法切换方向，请先将 App 全屏")
+            return
+        }
         let previous = OrientationLock.mask
-        let requested: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscape
+        // Both portrait orientations on iPad, as Android's SENSOR_PORTRAIT; the iPhone build
+        // does not support upside-down portrait.
+        let portrait: UIInterfaceOrientationMask =
+            UIDevice.current.userInterfaceIdiom == .pad ? [.portrait, .portraitUpsideDown] : .portrait
+        let requested: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? portrait : .landscape
         let controller = scene.keyWindow?.rootViewController
         orientationLock = requested
         OrientationLock.mask = requested
@@ -534,6 +688,15 @@ final class AppModel: ObservableObject {
         OrientationLock.mask = .all
         let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
         scene?.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+
+    /// True when the scene does not fill its screen, so the window can be resized.
+    static func isWindowed(_ scene: UIWindowScene) -> Bool {
+        let window = scene.coordinateSpace.bounds.size
+        let screen = scene.screen.bounds.size
+        let fills = (abs(window.width - screen.width) < 1 && abs(window.height - screen.height) < 1)
+            || (abs(window.width - screen.height) < 1 && abs(window.height - screen.width) < 1)
+        return !fills
     }
 
     // MARK: - Input helpers
@@ -576,6 +739,23 @@ final class AppModel: ObservableObject {
     /// Main queue: the stream is switching to another monitor; gestures in progress end.
     var onPictureChange: () -> Void = {}
 
+    /// The session view that installed `onReleasedAll` / `onPictureChange`. A view fading out
+    /// after a quick fullscreen → hub → fullscreen must not clear the new view's hooks.
+    private var inputHooksOwner: UUID?
+
+    func installInputHooks(owner: UUID, releasedAll: @escaping () -> Void, pictureChange: @escaping () -> Void) {
+        inputHooksOwner = owner
+        onReleasedAll = releasedAll
+        onPictureChange = pictureChange
+    }
+
+    func removeInputHooks(owner: UUID) {
+        guard inputHooksOwner == owner else { return }
+        inputHooksOwner = nil
+        onReleasedAll = {}
+        onPictureChange = {}
+    }
+
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
     /// clear it and wait (the connecting overlay covers the screen meanwhile).
     private func awaitNewPicture() {
@@ -600,8 +780,13 @@ final class AppModel: ObservableObject {
         localDeviceId = payload.deviceId
         ownRelayCount = payload.ownRelayCount
         ownRelays = payload.ownRelays
-        devices = payload.devices
-        if let cur = activeDevice, let fresh = payload.devices.first(where: { $0.id == cur.id }) {
+        // Refusal reasons come from the shared engine, which says 手机.
+        devices = payload.devices.map { d in
+            var d = d
+            if !d.error.isEmpty { d.error = Self.forThisDevice(d.error) }
+            return d
+        }
+        if let cur = activeDevice, let fresh = devices.first(where: { $0.id == cur.id }) {
             activeDevice = fresh
         }
     }
@@ -617,15 +802,37 @@ final class AppModel: ObservableObject {
         case "error": p = .error
         default: p = .idle
         }
-        if p != .connected && phase == .connected {
-            // The host lets go of every held key when the connection drops; a redial starts clean.
+        // Paused keeps the connection (the host still injects input and keeps held keys), so
+        // only leaving connected / paused means the host let go of every held key.
+        let wasLive = phase == .connected || phase == .paused
+        let isLive = p == .connected || p == .paused
+        if wasLive && !isLive {
             onReleasedAll()
         }
+        let changed = p != phase
         phase = p
         sessionMessage = Self.forThisDevice(message)
         if p == .connected {
             syncHostQuality()
+            if audioEnabled { audioPlayer.start() }
+        } else if p == .disconnected || p == .error || p == .idle {
+            audioPlayer.stop()
         }
+        if changed { announceSessionPhase() }
+    }
+
+    /// VoiceOver: the layers switch without navigation, so say what happened to the session.
+    private func announceSessionPhase() {
+        let text: String
+        switch phase {
+        case .connected: text = "已连接"
+        case .paused: text = sessionMessage.isEmpty ? "画面已暂停" : sessionMessage
+        case .waitingConsent: text = sessionMessage.isEmpty ? "等待对方同意" : sessionMessage
+        case .disconnected: text = sessionMessage.isEmpty ? "连接已断开" : sessionMessage
+        case .error: text = sessionMessage.isEmpty ? "连接失败" : sessionMessage
+        case .idle, .connecting: return
+        }
+        UIAccessibility.post(notification: .announcement, argument: text)
     }
 
     func onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
@@ -645,10 +852,19 @@ final class AppModel: ObservableObject {
     func onWindows(_ json: String) {
         guard let list = try? JSONDecoder().decode([RunningWindowItem].self, from: Data(json.utf8)) else { return }
         let live = Set(list.map(\.hwnd))
-        windows = list
+        // New windows join at the end in the host's order; known ones keep their place.
+        for w in list where windowOrder[w.hwnd] == nil {
+            windowOrder[w.hwnd] = nextWindowRank
+            nextWindowRank += 1
+        }
+        windowOrder = windowOrder.filter { live.contains($0.key) }
+        let sorted = list.sorted { (windowOrder[$0.hwnd] ?? 0) < (windowOrder[$1.hwnd] ?? 0) }
+        // Skip no-op writes: each one redraws the hub and an open options sheet.
+        if sorted != windows { windows = sorted }
         windowThumbs = windowThumbs.filter { live.contains($0.key) }
         if let cur = activeWindow {
-            activeWindow = list.first { $0.hwnd == cur.hwnd }
+            let fresh = list.first { $0.hwnd == cur.hwnd }
+            if fresh != cur { activeWindow = fresh }
         }
     }
 
@@ -686,12 +902,10 @@ final class AppModel: ObservableObject {
     }
 
     func onCursorShape(id: Int, glyph: CursorGlyph) {
-        if cursorGlyphs[id] == nil {
-            cursorOrder.append(id)
-            if cursorOrder.count > 64 {
-                cursorGlyphs.removeValue(forKey: cursorOrder.removeFirst())
-            }
+        if cursorGlyphs[id] == nil, cursorOrder.count >= Self.cursorCacheSize {
+            cursorGlyphs.removeValue(forKey: cursorOrder.removeFirst())
         }
+        touchCursor(id)
         cursorGlyphs[id] = glyph
         currentCursorId = id
         cursor = glyph
@@ -699,9 +913,23 @@ final class AppModel: ObservableObject {
     }
 
     func onCursorUse(_ id: Int) {
+        let changed = id != currentCursorId
         currentCursorId = id
-        if let g = cursorGlyphs[id] { cursor = g }
-        cursorVisible = true
+        if let g = cursorGlyphs[id] {
+            touchCursor(id)
+            // Skip no-op writes: every @Published write redraws the session views.
+            if changed || cursor == nil { cursor = g }
+        } else if cursor != nil {
+            // Unknown shape: show the fallback arrow rather than a stale shape.
+            cursor = nil
+        }
+        if !cursorVisible { cursorVisible = true }
+    }
+
+    /// Marks `id` most recently used.
+    private func touchCursor(_ id: Int) {
+        if let i = cursorOrder.firstIndex(of: id) { cursorOrder.remove(at: i) }
+        cursorOrder.append(id)
     }
 
     func onCursorHidden() {

@@ -1,6 +1,8 @@
 //! Persistent device key, saved computers, and claimed self-hosted relays on Android.
 
 use std::{
+    fs::{self, File},
+    io::{ErrorKind, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -44,7 +46,7 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn load(dir: &Path) -> Result<(SecretKey, Self)> {
+    pub fn load(dir: &Path, notice: impl FnOnce(&str)) -> Result<(SecretKey, Self)> {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("create files dir {}", dir.display()))?;
         let key_path = dir.join("device.key");
@@ -62,9 +64,24 @@ impl Store {
         };
 
         let store_path = dir.join("store.json");
-        let data = match std::fs::read_to_string(&store_path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-            Err(_) => StoreData::default(),
+        let data = match fs::read(&store_path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(data) => data,
+                Err(err) => {
+                    let mut backup = dir.join("store.json.bad");
+                    let mut suffix = 1;
+                    while backup.try_exists()? {
+                        backup = dir.join(format!("store.json.bad.{suffix}"));
+                        suffix += 1;
+                    }
+                    fs::rename(&store_path, &backup)
+                        .with_context(|| format!("preserve unreadable store as {}", backup.display()))?;
+                    notice(&format!("Could not read saved devices and relays ({err}). The original file is at {}.", backup.display()));
+                    StoreData::default()
+                }
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => StoreData::default(),
+            Err(err) => return Err(err).with_context(|| format!("read {}", store_path.display())),
         };
 
         Ok((
@@ -76,11 +93,24 @@ impl Store {
         ))
     }
 
-    pub fn save(&self) {
-        let store_path = self.dir.join("store.json");
-        if let Ok(json) = serde_json::to_string_pretty(&self.data) {
-            let _ = std::fs::write(store_path, json);
+    fn save(&mut self) {
+        if let Err(err) = self.write_atomic() {
+            tracing::error!("Could not save {}: {err:#}", self.dir.join("store.json").display());
         }
+    }
+
+    // The engine holds its store mutex through the write and rename.
+    fn write_atomic(&self) -> Result<()> {
+        let tmp = self.dir.join("store.json.tmp");
+        let bytes = serde_json::to_vec_pretty(&self.data)?;
+        let mut file = File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, self.dir.join("store.json"))?;
+        #[cfg(unix)]
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 
     pub fn own_relay_urls(&self) -> Vec<RelayUrl> {
@@ -280,5 +310,36 @@ impl Store {
         self.data.devices.retain(|d| d.id != id_str);
         self.data.forgotten.retain(|x| x != &id_str);
         self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_store_is_preserved_and_a_failed_save_leaves_the_last_good_file() {
+        let dir = std::env::temp_dir().join(format!("rc-store-{}", SecretKey::generate().public()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.json");
+        let tmp = dir.join("store.json.tmp");
+        let bad = dir.join("store.json.bad");
+        fs::write(&path, [0xff]).unwrap();
+        let mut notice = String::new();
+        let (_, mut store) = Store::load(&dir, |msg| notice = msg.to_owned()).unwrap();
+        assert!(notice.contains("store.json.bad"));
+        assert_eq!(fs::read(&bad).unwrap(), [0xff]);
+        assert!(!path.exists());
+        fs::write(&tmp, b"interrupted write").unwrap();
+        store.data.forgotten.push("one".into());
+        store.write_atomic().unwrap();
+        assert!(!tmp.exists());
+        fs::create_dir(&tmp).unwrap();
+        store.data.forgotten.push("two".into());
+        assert!(store.write_atomic().is_err());
+        let (_, saved) = Store::load(&dir, |_| panic!("unexpected recovery")).unwrap();
+        assert_eq!(saved.data.forgotten, ["one"]);
+        assert_eq!(fs::read(&bad).unwrap(), [0xff]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

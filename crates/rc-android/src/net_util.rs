@@ -71,6 +71,7 @@ fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
+        .congestion_controller_factory(rc_proto::cc::factory())
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(
             IdleTimeout::try_from(idle).expect("idle timeout fits"),

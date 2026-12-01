@@ -20,6 +20,10 @@ const F_444: u8 = 4;
 pub const CAN_HEVC: u8 = 1;
 pub const CAN_HEVC444: u8 = 2;
 
+pub const WIN_WATCH_OFF: u8 = 0;
+pub const WIN_WATCH_LIST: u8 = 1;
+pub const WIN_WATCH_FULL: u8 = 2;
+
 pub const EVENT_NONE: u8 = 0;
 pub const EVENT_REMEMBER: u8 = 1;
 pub const EVENT_FORGET: u8 = 2;
@@ -246,6 +250,17 @@ pub struct MonitorDesc {
     pub height: u32,
     pub primary: bool,
     pub rotation: u16,
+    /// Present only in the extended monitor layout introduced after v0.5.6.
+    pub details: Option<MonitorDetails>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorDetails {
+    pub id: String,
+    pub hz: u16,
+    pub is_virtual: bool,
+    pub kind: u8,
+    pub slot: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -433,6 +448,9 @@ pub enum Msg {
     Throttle {
         fps: u8,
     },
+    WatchWindows {
+        mode: u8,
+    },
 }
 
 struct W(Vec<u8>);
@@ -500,6 +518,39 @@ pub const PLATFORM_PC: u8 = 0;
 pub const PLATFORM_ANDROID: u8 = 1;
 
 struct R<'a>(&'a [u8]);
+
+fn decode_monitors(body: &[u8], extended: bool) -> Result<Msg> {
+    let mut r = R(body);
+    let current = r.u8()?;
+    let count = r.u8()?;
+    let mut list = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        list.push(MonitorDesc {
+            x: r.u32()? as i32,
+            y: r.u32()? as i32,
+            width: r.u32()?,
+            height: r.u32()?,
+            primary: r.u8()? != 0,
+            rotation: r.u16()?,
+            name: r.str()?,
+            details: if extended {
+                Some(MonitorDetails {
+                    id: r.str()?,
+                    hz: r.u16()?,
+                    is_virtual: r.u8()? != 0,
+                    kind: r.u8()?,
+                    slot: r.u8()?,
+                })
+            } else {
+                None
+            },
+        });
+    }
+    if !r.0.is_empty() {
+        bail!("trailing bytes in monitor list");
+    }
+    Ok(Msg::Monitors { list, current })
+}
 
 impl R<'_> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
@@ -613,6 +664,7 @@ impl Msg {
             Msg::WindowThumb { .. } => 75,
             Msg::VirtualDisplay { .. } => 76,
             Msg::Audio(_) => 80,
+            Msg::WatchWindows { .. } => 82,
         }
     }
 
@@ -853,6 +905,9 @@ impl Msg {
             Msg::Throttle { fps } => {
                 w.u8(*fps);
             }
+            Msg::WatchWindows { mode } => {
+                w.u8(*mode);
+            }
         }
         let len = (w.0.len() - 4) as u32;
         w.0[..4].copy_from_slice(&len.to_be_bytes());
@@ -1055,25 +1110,8 @@ impl Msg {
                 }
             }
             62 => Msg::MeetRefuse { reason: r.u8()? },
-            70 => {
-                let (current, n) = (r.u8()?, r.u8()?);
-                let mut list = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    let (x, y, width, height) =
-                        (r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?);
-                    let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
-                    list.push(MonitorDesc {
-                        name,
-                        x,
-                        y,
-                        width,
-                        height,
-                        primary,
-                        rotation,
-                    });
-                }
-                Msg::Monitors { list, current }
-            }
+            // No version marker. Prefer the released format when it consumes the whole body.
+            70 => decode_monitors(body, false).or_else(|_| decode_monitors(body, true))?,
             71 => Msg::SelectMonitor { index: r.u8()? },
             72 => {
                 let n = r.u8()? as usize;
@@ -1130,6 +1168,7 @@ impl Msg {
                 lossless: r.u8().unwrap_or(0) != 0,
                 max_rate_hz: r.u32().unwrap_or(0),
             }),
+            82 => Msg::WatchWindows { mode: r.u8()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1155,6 +1194,50 @@ pub async fn read_msg(recv: &mut iroh::endpoint::RecvStream) -> Result<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_windows_wire_format() {
+        for mode in [WIN_WATCH_OFF, WIN_WATCH_LIST, WIN_WATCH_FULL] {
+            let msg = Msg::WatchWindows { mode };
+            assert_eq!(msg.encode(), [0, 0, 0, 2, 82, mode]);
+            assert_eq!(Msg::decode(&[82, mode]).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn monitors_accept_both_layouts_and_always_encode_the_released_layout() {
+        for count in 1..=3u8 {
+            let mut legacy = W(vec![70, count - 1, count]);
+            let mut extended = W(legacy.0.clone());
+            for i in 0..count {
+                for record in [&mut legacy, &mut extended] {
+                    record.u32((-1920 + 1920 * i32::from(i)) as u32)
+                        .u32((-10i32) as u32).u32(1920).u32(1080)
+                        .u8(u8::from(i == 1)).u16(90).str(&format!("Screen {i}"));
+                }
+                extended.str(&format!("id-{i}")).u16(120).u8(1).u8(2).u8(i);
+            }
+            for (packet, has_details) in [(&legacy.0, false), (&extended.0, true)] {
+                let msg = Msg::decode(packet).unwrap();
+                let Msg::Monitors { list, current } = &msg else { panic!("expected monitors") };
+                assert_eq!(*current, count - 1);
+                assert_eq!(list.len(), usize::from(count));
+                for (i, m) in list.iter().enumerate() {
+                    assert_eq!((m.x, m.y), (-1920 + 1920 * i as i32, -10));
+                    assert_eq!((m.width, m.height, m.rotation, m.primary), (1920, 1080, 90, i == 1));
+                    assert_eq!(m.name, format!("Screen {i}"));
+                    assert_eq!(m.details, has_details.then(|| MonitorDetails {
+                        id: format!("id-{i}"), hz: 120, is_virtual: true, kind: 2, slot: i as u8,
+                    }));
+                }
+                assert_eq!(&msg.encode()[4..], legacy.0.as_slice());
+            }
+            extended.0.pop();
+            assert!(Msg::decode(&extended.0).is_err());
+            legacy.0.push(0);
+            assert!(Msg::decode(&legacy.0).is_err());
+        }
+    }
 
     #[test]
     fn round_trip_core_messages() {
@@ -1198,6 +1281,7 @@ mod tests {
                     height: 1440,
                     primary: true,
                     rotation: 0,
+                    details: None,
                 }],
             },
             Msg::SelectMonitor { index: 1 },

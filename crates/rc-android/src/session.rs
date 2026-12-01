@@ -20,7 +20,7 @@ use rc_proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE, THROTTLE_AWAY,
-        HINT_UAC, Msg, Quality, read_msg,
+        HINT_UAC, Msg, Quality, WIN_WATCH_FULL, read_msg,
     },
     reorder::{
         CHECK_EVERY, Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder,
@@ -31,7 +31,7 @@ use rc_stream::{
     wire::{self, Ack, ProbeResult, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED, T_PROBE},
 };
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::net_util;
 
@@ -64,6 +64,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_text_focus(&self, editable: bool);
     fn on_virtual_display(&self, active: bool, width: i32, height: i32, dpi_percent: i32);
     fn on_route_changed(&self, relay_only: bool);
+    fn on_audio_pcm(&self, _sample_rate: u32, _channels: u8, _pcm: &[i16]) {}
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
         &self,
@@ -86,6 +87,16 @@ struct MonitorJson<'a> {
     height: u32,
     primary: bool,
     rotation: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hz: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_virtual: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -107,6 +118,7 @@ struct SessionViewState {
     quality: Quality,
     monitor_index: Option<u8>,
     focus_window: Option<(u64, u16, u16)>,
+    watch_windows: u8,
 }
 
 pub struct ActiveSession {
@@ -141,6 +153,27 @@ impl ActiveSession {
         lobby: LobbyEndpoint,
         cb: Arc<dyn Callback>,
     ) -> Self {
+        Self::start_with_audio(
+            device_secret, target, addrs, own_relays, extra_relays, fit_w, fit_h, fps,
+            relay_only, lobby, cb, watch::channel(false).1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_audio(
+        device_secret: SecretKey,
+        target: EndpointId,
+        addrs: Vec<SocketAddr>,
+        own_relays: Vec<RelayUrl>,
+        extra_relays: Vec<RelayUrl>,
+        fit_w: u16,
+        fit_h: u16,
+        fps: u8,
+        relay_only: bool,
+        lobby: LobbyEndpoint,
+        cb: Arc<dyn Callback>,
+        audio_enabled: watch::Receiver<bool>,
+    ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
         let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
         let target_fps = if fps == 0 { 60 } else { fps };
@@ -156,6 +189,7 @@ impl ActiveSession {
             },
             monitor_index: None,
             focus_window: None,
+            watch_windows: WIN_WATCH_FULL,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
@@ -175,6 +209,7 @@ impl ActiveSession {
                 view_state: view_state.clone(),
                 lobby,
                 away: away.clone(),
+                audio_enabled,
             },
             relay_only,
             ctrl_tx.clone(),
@@ -228,6 +263,7 @@ impl ActiveSession {
             let mut st = self.view_state.lock().unwrap();
             match &msg {
                 Msg::Quality(q) => st.quality = q.clone(),
+                Msg::WatchWindows { mode } => st.watch_windows = *mode,
                 Msg::SelectMonitor { index } => {
                     st.monitor_index = Some(*index);
                     st.focus_window = None;
@@ -315,6 +351,7 @@ struct Peer {
     view_state: Arc<Mutex<SessionViewState>>,
     lobby: LobbyEndpoint,
     away: Arc<AtomicBool>,
+    audio_enabled: watch::Receiver<bool>,
 }
 
 /// The lobby's endpoint as it is now (it is rebuilt now and then).
@@ -497,7 +534,8 @@ impl Peer {
             }
             return Err(DialErr::Retry(format!("发送握手失败: {e:#}")));
         }
-        let _ = send.write_all(&Msg::Audio(AudioCfg::default()).encode()).await;
+        let audio = AudioCfg { enabled: *self.audio_enabled.borrow(), ..AudioCfg::default() };
+        let _ = send.write_all(&Msg::Audio(audio).encode()).await;
         if let Some(idx) = vs.monitor_index
             && idx > 0
         {
@@ -507,6 +545,9 @@ impl Peer {
             let _ = send
                 .write_all(&Msg::FocusWindow { hwnd, vw, vh }.encode())
                 .await;
+        }
+        if vs.watch_windows != WIN_WATCH_FULL {
+            let _ = send.write_all(&Msg::WatchWindows { mode: vs.watch_windows }.encode()).await;
         }
         if self.away.load(Ordering::Relaxed) {
             let _ = send.write_all(&Msg::Throttle { fps: THROTTLE_AWAY }.encode()).await;
@@ -635,12 +676,88 @@ struct ConnTasks {
     video: tokio::task::JoinHandle<()>,
 }
 
-impl ConnTasks {
-    fn abort_all(self) {
+impl Drop for ConnTasks {
+    fn drop(&mut self) {
         self.writer.abort();
         self.reader.abort();
         self.pinger.abort();
         self.video.abort();
+    }
+}
+
+const FRAME_QUEUE_CAP: usize = 8;
+
+enum FramePush {
+    Queued,
+    DroppedPFrame,
+    Closed,
+}
+
+struct FrameQueueState {
+    frames: VecDeque<Delivered>,
+    closed: bool,
+}
+
+/// Bounded non-blocking video frame queue between the Tokio datagram loop and
+/// the platform callback thread. Keyframes clear stale backlog instead of blocking
+/// the async network task; dropped P-frames signal immediate keyframe recovery.
+struct FrameQueue {
+    inner: Mutex<FrameQueueState>,
+    cvar: std::sync::Condvar,
+}
+
+impl FrameQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(FrameQueueState {
+                frames: VecDeque::with_capacity(FRAME_QUEUE_CAP),
+                closed: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn push(&self, f: Delivered) -> FramePush {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            return FramePush::Closed;
+        }
+        if f.header.key {
+            g.frames.clear();
+        } else if g.frames.len() >= FRAME_QUEUE_CAP {
+            return FramePush::DroppedPFrame;
+        }
+        g.frames.push_back(f);
+        self.cvar.notify_one();
+        FramePush::Queued
+    }
+
+    fn pop(&self) -> Option<Delivered> {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            if let Some(f) = g.frames.pop_front() {
+                return Some(f);
+            }
+            if g.closed {
+                return None;
+            }
+            g = self.cvar.wait(g).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        g.frames.clear();
+        self.cvar.notify_all();
+    }
+}
+
+struct FrameQueueCloseGuard(Arc<FrameQueue>);
+
+impl Drop for FrameQueueCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -650,8 +767,9 @@ fn spawn_conn_tasks(
     mut recv: RecvStream,
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     host_resends: &Arc<AtomicBool>,
-    frame_tx: &std::sync::mpsc::SyncSender<Delivered>,
-    away: &Arc<AtomicBool>,
+    frame_q: &Arc<FrameQueue>,
+    peer: &Peer,
+    cb: &Arc<dyn Callback>,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
@@ -675,7 +793,7 @@ fn spawn_conn_tasks(
     let ping_tx = out_tx.clone();
     let ping_conn = conn.clone();
     let ping_epoch = Instant::now();
-    let ping_away = away.clone();
+    let ping_away = peer.away.clone();
     let pinger = tokio::spawn(async move {
         let _ = ping_tx.send(Msg::Ping { t_us: 0 });
         for _ in 0..8u8 {
@@ -713,7 +831,8 @@ fn spawn_conn_tasks(
         conn.clone(),
         ctrl_tx.clone(),
         host_resends.clone(),
-        frame_tx.clone(),
+        frame_q.clone(),
+        crate::audio::AudioReceiver::new(peer.audio_enabled.clone(), cb.clone()),
     ));
 
     ConnTasks {
@@ -785,14 +904,16 @@ async fn run_session(
 
     let host_resends = Arc::new(AtomicBool::new(false));
 
-    // Dedicated sync frame delivery channel so JNI/MediaCodec never stalls QUIC acks.
-    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Delivered>(8);
+    // The platform callback may stall while the datagram task must keep acknowledging frames.
+    let frame_q = Arc::new(FrameQueue::new());
+    let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
+    let frame_q_rx = FrameQueueCloseGuard(frame_q.clone());
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("rc-frame-cb".into())
         .spawn(move || {
-            while let Ok(d) = frame_rx.recv() {
+            while let Some(d) = frame_q_rx.0.pop() {
                 if cancel_frame.load(Ordering::Relaxed) {
                     break;
                 }
@@ -807,9 +928,15 @@ async fn run_session(
                 );
             }
         })
-        .ok();
+    {
+        cb.on_session_state("error", &format!("Cannot start video delivery: {err}"));
+        conn.close(0u32.into(), b"frame worker unavailable");
+        line.close().await;
+        return;
+    }
 
-    let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+    let mut audio_enabled = peer.audio_enabled.clone();
+    let mut tasks = spawn_conn_tasks(&conn, send, recv, &ctrl_tx, &host_resends, &frame_q, &peer, &cb);
     let mut connected_notified = false;
     let mut fast_rtt = net_util::FastRtt::default();
     let mut last_fps: i32 = 0;
@@ -834,6 +961,10 @@ async fn run_session(
         }
 
         let ev = tokio::select! {
+            Ok(()) = audio_enabled.changed() => {
+                let cfg = AudioCfg { enabled: *audio_enabled.borrow_and_update(), ..AudioCfg::default() };
+                LoopEvent::Outbound(Some(Msg::Audio(cfg)))
+            }
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
@@ -882,7 +1013,7 @@ async fn run_session(
                     "正在切换到自动线路…"
                 });
 
-                tasks.abort_all();
+                drop(tasks);
                 conn.close(0u32.into(), b"route");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
                 line.close().await;
@@ -924,7 +1055,7 @@ async fn run_session(
                         *ep_slot.lock().unwrap() = line.own_ep();
                         fast_rtt.reset();
                         last_emitted_rtt = 0;
-                        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+                        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_q, &peer, &cb);
                         last_heard = Instant::now();
                         live = false;
                         consent = false;
@@ -951,7 +1082,7 @@ async fn run_session(
                     rejoin_for(reason.as_ref()).or(rebuilt.then_some(Rejoin::Lost))
                 };
                 if lost.is_none() {
-                    tasks.abort_all();
+                    drop(tasks);
                     break;
                 }
                 if reason.is_none() {
@@ -1007,6 +1138,11 @@ async fn run_session(
                             height: m.height,
                             primary: m.primary,
                             rotation: m.rotation,
+                            id: m.details.as_ref().map(|d| d.id.as_str()),
+                            hz: m.details.as_ref().map(|d| d.hz),
+                            is_virtual: m.details.as_ref().map(|d| d.is_virtual),
+                            kind: m.details.as_ref().map(|d| d.kind),
+                            slot: m.details.as_ref().map(|d| d.slot),
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
@@ -1116,7 +1252,7 @@ async fn run_session(
         }
 
         let Some(why) = lost else { continue };
-        tasks.abort_all();
+        drop(tasks);
         let since = *rejoin_since.get_or_insert_with(Instant::now);
         cb.on_session_state(
             "connecting",
@@ -1135,13 +1271,21 @@ async fn run_session(
                 }
                 // Taps and keys from while it was down are stale; the view
                 // settings went along in the hello.
-                while ctrl_rx.try_recv().is_ok() {}
+                let mut watch_update = None;
+                while let Ok(msg) = ctrl_rx.try_recv() {
+                    if matches!(msg, Msg::WatchWindows { .. }) {
+                        watch_update = Some(msg);
+                    }
+                }
                 conn = new_conn;
                 *conn_slot.lock().unwrap() = Some(conn.clone());
                 *ep_slot.lock().unwrap() = line.own_ep();
                 fast_rtt.reset();
                 last_emitted_rtt = 0;
-                tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_tx, &peer.away);
+                tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &host_resends, &frame_q, &peer, &cb);
+                if let Some(msg) = watch_update {
+                    let _ = tasks.out_tx.send(msg);
+                }
                 last_heard = Instant::now();
                 live = false;
                 consent = false;
@@ -1259,7 +1403,8 @@ async fn run_video_rx(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
     host_resends: Arc<AtomicBool>,
-    frame_tx: std::sync::mpsc::SyncSender<Delivered>,
+    frame_q: Arc<FrameQueue>,
+    mut audio: crate::audio::AudioReceiver,
 ) {
     let mut asm = Assembler::new(FRAME_LINGER);
     let mut ro = Reorder::default();
@@ -1277,6 +1422,7 @@ async fn run_video_rx(
                 let Ok(d) = d else { return };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
                     total += d.len() as u64;
+                    audio.push(d);
                     continue;
                 }
                 if d.first() == Some(&T_PROBE) && d.len() >= 3 {
@@ -1298,8 +1444,13 @@ async fn run_video_rx(
                 }
                 total += d.len() as u64;
                 let now = Instant::now();
-                if let Some((h, _)) = ShardHeader::parse(&d) {
-                    ro.on_shard(h.frame, now);
+                if let Some((h, payload)) = ShardHeader::parse(&d) {
+                    let key_hint = if h.index == 0 {
+                        FrameHeader::parse(payload).map(|(fh, _)| fh.key)
+                    } else {
+                        None
+                    };
+                    ro.on_shard_meta(h.frame, h.index, h.data, key_hint, now);
                 }
                 let Some(c) = asm.push(&d, now) else { continue };
                 let mut prev_mask = 0u32;
@@ -1330,15 +1481,15 @@ async fn run_video_rx(
                     frame: c.frame,
                 };
                 for f in ro.push(c.frame, delivered, now) {
-                    let is_key = f.header.key;
-                    match frame_tx.try_send(f) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(f)) => {
-                            if is_key {
-                                let _ = frame_tx.send(f);
-                            }
+                    match frame_q.push(f) {
+                        FramePush::Queued => {}
+                        FramePush::DroppedPFrame => {
+                            ro.on_delivery_loss(now);
+                            let _ = ctrl.send(Msg::RequestKeyframe);
+                            // Later frames in this drained batch also depend on the dropped frame.
+                            break;
                         }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                        FramePush::Closed => return,
                     }
                 }
             }
@@ -1397,6 +1548,23 @@ fn send_probe_result(
 mod tests {
     use super::*;
 
+    #[test]
+    fn frame_queue_replaces_a_full_backlog_with_the_recovery_keyframe() {
+        let queue = FrameQueue::new();
+        let frame = |n, key| Delivered {
+            frame: n, complete_at: Instant::now(), data: vec![],
+            header: FrameHeader { key, hevc: false, yuv444: false, width: 16, height: 16, host_us: 0 },
+        };
+        for n in 0..FRAME_QUEUE_CAP as u32 {
+            assert!(matches!(queue.push(frame(n, n == 0)), FramePush::Queued));
+        }
+        assert!(matches!(queue.push(frame(8, false)), FramePush::DroppedPFrame));
+        assert!(matches!(queue.push(frame(9, true)), FramePush::Queued));
+        assert_eq!(queue.pop().unwrap().frame, 9);
+        queue.close();
+        assert!(queue.pop().is_none());
+    }
+
     fn app_close(code: u32) -> ConnectionError {
         ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: code.into(),
@@ -1427,9 +1595,12 @@ mod tests {
             addrs: Vec::new(),
             own_relays: Vec::new(),
             extra_relays: Vec::new(),
-            view_state: Arc::new(Mutex::new(SessionViewState { quality, monitor_index: None, focus_window: None })),
+            view_state: Arc::new(Mutex::new(SessionViewState {
+                quality, monitor_index: None, focus_window: None, watch_windows: WIN_WATCH_FULL,
+            })),
             lobby,
             away: Arc::new(AtomicBool::new(false)),
+            audio_enabled: watch::channel(false).1,
         };
         let first = lobby_slot.lock().unwrap().clone().unwrap();
 
