@@ -344,7 +344,7 @@ fn open_target(target: &str, gpu: &mut Option<Gpu>) -> Result<Wgc> {
         Wgc::start_window(gpu.as_ref().expect("set by find_output"), HWND(hwnd_raw as usize as *mut _))
     } else {
         let output = find_output(target, gpu)?;
-        let hdr_info = crate::hdr::query_display_hdr(target);
+        let hdr_info = crate::hdr::query_display_hdr(target, &output);
         let monitor = unsafe { output.GetDesc()? }.Monitor;
         Wgc::start(gpu.as_ref().expect("set by find_output"), monitor, hdr_info.hdr_enabled)
     }

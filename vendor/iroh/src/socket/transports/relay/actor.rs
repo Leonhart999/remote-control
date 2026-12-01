@@ -192,6 +192,9 @@ struct ActiveRelayActor {
     dns_resolver: DnsResolver,
     /// rc patch: rate limit for dial-failure warnings.
     dial_warn: LogLimiter,
+    /// rc patch: fires when the first session opens or the last one closes, so `udp`
+    /// starts or stops its keepalive at once instead of polling for it.
+    fast_conns_rx: tokio::sync::watch::Receiver<()>,
 }
 
 /// rc patch: boxed relay host A/AAAA lookup.
@@ -359,6 +362,7 @@ impl ActiveRelayActor {
             #[cfg(not(wasm_browser))]
             dns_resolver,
             dial_warn: LogLimiter::default(),
+            fast_conns_rx: crate::socket::subscribe_fast_conns(),
         }
     }
 
@@ -591,17 +595,18 @@ impl ActiveRelayActor {
         let mut udp_send_buf: Vec<RelaySendItem> = Vec::with_capacity(SEND_DATAGRAM_BATCH_SIZE);
         loop {
             #[cfg(not(wasm_browser))]
-            let (udp_some, udp_active) = (
+            let (udp_some, udp_active, udp_tick) = (
                 self.udp.is_some(),
                 self.udp.as_ref().is_some_and(|u| u.is_active()),
+                self.udp.as_ref().and_then(|u| u.next_tick),
             );
             #[cfg(wasm_browser)]
-            let (udp_some, udp_active) = (false, false);
-            #[cfg(not(wasm_browser))]
-            if let Some(u) = self.udp.as_ref()
-                && udp_timer.deadline() != u.next_tick
+            let (udp_some, udp_active, udp_tick) = (false, false, None::<Instant>);
+            let udp_timer_on = udp_tick.is_some();
+            if let Some(t) = udp_tick
+                && udp_timer.deadline() != t
             {
-                udp_timer.as_mut().reset(u.next_tick);
+                udp_timer.as_mut().reset(t);
             }
             tokio::select! {
                 biased;
@@ -650,7 +655,13 @@ impl ActiveRelayActor {
                         }
                     }
                 }
-                _ = &mut udp_timer, if udp_some => {
+                _ = &mut udp_timer, if udp_timer_on => {
+                    #[cfg(not(wasm_browser))]
+                    if let Some(u) = self.udp.as_mut() {
+                        u.on_tick(Instant::now(), &self.url);
+                    }
+                }
+                _ = self.fast_conns_rx.changed(), if udp_some => {
                     #[cfg(not(wasm_browser))]
                     if let Some(u) = self.udp.as_mut() {
                         u.on_tick(Instant::now(), &self.url);
@@ -813,6 +824,8 @@ impl ActiveRelayActor {
         // The first ping will be sent immediately.
         let mut ping_interval = time::interval(PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // rc patch: waits for room in the full receive channel, see the UDP receive branch.
+        let recv_tx = self.relay_datagrams_recv.clone();
 
         let res = loop {
             if let Some(data) = state.pong_pending.take()
@@ -822,19 +835,24 @@ impl ActiveRelayActor {
                 state.pong_pending = Some(data);
             }
             #[cfg(not(wasm_browser))]
-            let (udp_some, udp_active, udp_dns_pending) = (
+            let (udp_some, udp_active, udp_dns_pending, udp_tick) = (
                 self.udp.is_some(),
                 self.udp.as_ref().is_some_and(|u| u.is_active()),
                 self.udp_dns.is_some(),
+                self.udp.as_ref().and_then(|u| u.next_tick),
             );
             #[cfg(wasm_browser)]
-            let (udp_some, udp_active, udp_dns_pending) = (false, false, false);
+            let (udp_some, udp_active, udp_dns_pending, udp_tick) = (false, false, false, None::<Instant>);
+            let udp_timer_on = udp_tick.is_some();
+            let recv_room = recv_tx.capacity() > 0;
             let has_pending_tcp = pending_tcp.is_some();
-            #[cfg(not(wasm_browser))]
-            if let Some(u) = self.udp.as_ref()
-                && udp_timer.deadline() != u.next_tick
+            let pending_tcp_room = pending_tcp
+                .as_ref()
+                .is_none_or(|b| b.len() < SEND_DATAGRAM_BATCH_SIZE * 4);
+            if let Some(t) = udp_tick
+                && udp_timer.deadline() != t
             {
-                udp_timer.as_mut().reset(u.next_tick);
+                udp_timer.as_mut().reset(t);
             }
             tokio::select! {
                 biased;
@@ -874,13 +892,19 @@ impl ActiveRelayActor {
                     let data = state.ping_tracker.new_ping_with_timeout(timeout);
                     let _ = tcp_ctrl_tx.try_send(ClientToRelayMsg::Ping(data));
                 }
-                _ = &mut udp_timer, if udp_some => {
+                _ = &mut udp_timer, if udp_timer_on => {
                     #[cfg(not(wasm_browser))]
                     {
                         if let Some(u) = self.udp.as_mut() {
                             u.on_tick(Instant::now(), &self.url);
                         }
                         self.start_udp_dns();
+                    }
+                }
+                _ = self.fast_conns_rx.changed(), if udp_some => {
+                    #[cfg(not(wasm_browser))]
+                    if let Some(u) = self.udp.as_mut() {
+                        u.on_tick(Instant::now(), &self.url);
                     }
                 }
                 ips = std::future::poll_fn(|cx| {
@@ -963,7 +987,7 @@ impl ActiveRelayActor {
                         let _ = cx;
                         std::task::Poll::<(usize, std::io::Result<usize>)>::Pending
                     }
-                }), if udp_some => {
+                }), if udp_some && recv_room => {
                     #[cfg(not(wasm_browser))]
                     {
                         self.handle_udp_recv(res.0, res.1, &udp_rx_buf, Some(&mut state));
@@ -972,6 +996,10 @@ impl ActiveRelayActor {
                     #[cfg(wasm_browser)]
                     let _ = res;
                 }
+                // rc patch: while the receive channel is full, UDP packets wait in the
+                // socket buffer instead of being read and dropped; this wakes the loop
+                // once there is room again.
+                _ = recv_tx.reserve(), if udp_some && !recv_room => {}
                 msg = client_stream.next() => {
                     let Some(msg) = msg else {
                         break Err(e!(RunError::StreamClosedServer));
@@ -995,7 +1023,7 @@ impl ActiveRelayActor {
                 count = self.relay_datagrams_send.recv_many(
                     &mut send_datagrams_buf,
                     SEND_DATAGRAM_BATCH_SIZE,
-                ), if udp_active || !has_pending_tcp => {
+                ), if !has_pending_tcp || (udp_active && pending_tcp_room) => {
                     if count == 0 {
                         warn!("Datagram inbox closed, shutdown");
                         break Ok(());
@@ -1022,7 +1050,11 @@ impl ActiveRelayActor {
                         })
                         .collect();
                     if let Err(mpsc::error::TrySendError::Full(batch)) = tcp_data_tx.try_send(batch) {
-                        pending_tcp = Some(batch);
+                        if let Some(existing) = pending_tcp.as_mut() {
+                            existing.extend(batch);
+                        } else {
+                            pending_tcp = Some(batch);
+                        }
                     }
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay && !self.kept() => {
@@ -2109,8 +2141,8 @@ struct UdpFastPath {
     probe_delay: Duration,
     /// When standby families are next probed while one is active.
     next_standby_probe: Instant,
-    /// When [`Self::on_tick`] should run next.
-    next_tick: Instant,
+    /// When [`Self::on_tick`] should run next (`None` while idle with no open session).
+    next_tick: Option<Instant>,
     tx_buf: [u8; iroh_relay::udp_relay::MAX_UDP_FRAME_LEN],
     last_src_cache: Option<([u8; 32], EndpointId)>,
     warn_limit: LogLimiter,
@@ -2153,8 +2185,6 @@ impl UdpFastPath {
     /// At most one fallback warning per this interval.
     const WARN_INTERVAL: Duration = Duration::from_secs(30);
     const EMPTY_SLOT: UdpSentSlot = ([0u8; iroh_relay::udp_relay::NONCE_LEN], 0, None);
-    /// While idle, how often to look whether a session started (no packets, a timer only).
-    const IDLE_CHECK: Duration = Duration::from_millis(250);
 
     async fn new(
         info: iroh_relay::udp_relay::UdpRelayInfo,
@@ -2172,7 +2202,7 @@ impl UdpFastPath {
             sent_idx: 0,
             probe_delay: Self::PROBE_MIN,
             next_standby_probe: now + Self::STANDBY_PROBE_INTERVAL,
-            next_tick: now,
+            next_tick: Some(now),
             tx_buf: [0u8; iroh_relay::udp_relay::MAX_UDP_FRAME_LEN],
             last_src_cache: None,
             warn_limit: LogLimiter::default(),
@@ -2277,7 +2307,7 @@ impl UdpFastPath {
     fn start_probing(&mut self, now: Instant) {
         if !crate::socket::fast_conns_open() {
             self.idle = true;
-            self.next_tick = now + Self::IDLE_CHECK;
+            self.next_tick = None;
             return;
         }
         self.probe_delay = Self::PROBE_MIN;
@@ -2288,7 +2318,7 @@ impl UdpFastPath {
         for i in 0..self.cands.len() {
             self.send_ping(i, now);
         }
-        self.next_tick = now + self.probe_delay;
+        self.next_tick = Some(now + self.probe_delay);
         self.probe_delay = (self.probe_delay * 2).min(Self::PROBE_MAX);
     }
 
@@ -2304,7 +2334,7 @@ impl UdpFastPath {
                     debug!(%url, "relay UDP data channel idle: no session");
                 }
             }
-            self.next_tick = now + Self::IDLE_CHECK;
+            self.next_tick = None;
             return;
         }
         if self.idle {
@@ -2332,7 +2362,7 @@ impl UdpFastPath {
             self.next_standby_probe = now + Self::STANDBY_PROBE_INTERVAL;
         }
         // Wake exactly at the dead deadline so death is declared without extra delay.
-        self.next_tick = (now + Self::KEEPALIVE).min(heard + Self::DEAD_AFTER);
+        self.next_tick = Some((now + Self::KEEPALIVE).min(heard + Self::DEAD_AFTER));
     }
 
     fn on_pong(
@@ -2389,7 +2419,7 @@ impl UdpFastPath {
         self.cur = Some(idx);
         self.cur_since = now;
         self.send_ready(idx, now);
-        self.next_tick = now + Self::KEEPALIVE;
+        self.next_tick = Some(now + Self::KEEPALIVE);
         self.next_standby_probe = now + Self::STANDBY_PROBE_INTERVAL;
         info!(%url, peer = %self.cands[idx].addr, "relay UDP data channel active");
     }
@@ -2430,7 +2460,7 @@ impl UdpFastPath {
             self.cur = Some(j);
             self.cur_since = now;
             self.send_ready(j, now);
-            self.next_tick = now + Self::KEEPALIVE;
+            self.next_tick = Some(now + Self::KEEPALIVE);
             let to = self.cands[j].addr;
             match loud {
                 Some(held_back) => warn!(%url, %from, %to, suppressed = held_back,

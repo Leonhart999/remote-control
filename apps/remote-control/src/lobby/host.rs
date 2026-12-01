@@ -1103,12 +1103,10 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             let now = Instant::now();
             if when <= now {
                 host.next_repaint = None;
+                // Hidden in the tray or minimized: no frame until shown again
+                // (showing paints it).
                 if host.is_window_drawable() {
                     host.window.request_redraw();
-                } else {
-                    // Window is hidden in the tray or minimized: keep periodic
-                    // state checks (e.g. self-update ready) without spinning.
-                    host.next_repaint = Some(now + Duration::from_secs(1));
                 }
             }
         }

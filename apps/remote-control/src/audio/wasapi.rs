@@ -934,10 +934,13 @@ impl JitterCtrl {
         self.target_ms() + Self::WASAPI_HEADROOM_MS
     }
 
+    /// Playback starts with `target_ms` of margin: `target_ms` after the first
+    /// packet, or as soon as enough packets are queued to cover it beyond the
+    /// one playing (a burst).
     fn prime_params(&self, frame_ms: u32) -> (usize, Duration) {
         let frame_ms = frame_ms.max(1);
-        let packets = (self.target_ms / frame_ms).max(1) as usize;
-        let timeout = Duration::from_millis(self.target_ms.max(20) as u64);
+        let packets = self.target_ms.div_ceil(frame_ms) as usize + 1;
+        let timeout = Duration::from_millis(self.target_ms as u64);
         (packets, timeout)
     }
 
@@ -1628,8 +1631,8 @@ mod tests {
         let mut jc = JitterCtrl::new();
         assert_eq!(jc.target_ms(), JitterCtrl::BASE_MS);
         assert_eq!(jc.wasapi_ceiling_ms(), JitterCtrl::BASE_MS + JitterCtrl::WASAPI_HEADROOM_MS);
-        assert_eq!(jc.prime_params(20), (1, Duration::from_millis(20)));
-        assert_eq!(jc.prime_params(10), (1, Duration::from_millis(20)));
+        assert_eq!(jc.prime_params(20), (2, Duration::from_millis(10)));
+        assert_eq!(jc.prime_params(10), (2, Duration::from_millis(10)));
         assert_eq!(jc.max_pending(CODEC_OPUS), 5);
         assert_eq!(jc.max_pending(CODEC_PCM24), 10);
 
@@ -1643,7 +1646,8 @@ mod tests {
         assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS);
         jc.on_jitter_event(t0 + Duration::from_millis(40));
         assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS);
-        assert_eq!(jc.prime_params(20), (2, Duration::from_millis(45)));
+        assert_eq!(jc.prime_params(20), (4, Duration::from_millis(45)));
+        assert_eq!(jc.prime_params(10), (6, Duration::from_millis(45)));
         assert_eq!(jc.max_pending(CODEC_OPUS), 7);
         assert_eq!(jc.max_pending(CODEC_PCM24), 14);
     }

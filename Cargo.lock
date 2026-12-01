@@ -3951,6 +3951,7 @@ name = "rc-proto"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "bytes",
  "iroh",
  "iroh-base",
  "noq-proto",

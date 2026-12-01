@@ -22,7 +22,7 @@ const KEY_CANDIDATE_MIN_SHARDS: u16 = 4;
 
 pub struct Delivered {
     pub header: FrameHeader,
-    pub data: Vec<u8>,
+    pub data: bytes::Bytes,
     pub complete_at: Instant,
     pub frame: u32,
 }
@@ -194,6 +194,17 @@ impl Reorder {
         out
     }
 
+    /// Whether `resends` or `tick` may have work before another shard comes:
+    /// a frame is incomplete or missing, or a key frame is awaited. Only
+    /// then do they need calling every `CHECK_EVERY`.
+    pub fn busy(&self) -> bool {
+        self.need_key
+            || !self.incomplete.is_empty()
+            || !self.pending.is_empty()
+            || !self.behind.is_empty()
+            || (self.next.is_none() && self.first_seen.is_some())
+    }
+
     pub fn tick(&mut self, now: Instant) -> bool {
         if let Some(n) = self.next {
             self.incomplete.retain(|f, _| *f >= n);
@@ -206,18 +217,8 @@ impl Reorder {
             .incomplete
             .iter()
             .any(|(f, t)| now.duration_since(*t) > self.waits(*f).1);
-        if (gap || stuck) && !self.need_key {
-            self.need_key = true;
-            self.lost += 1;
-        }
         if gap || stuck {
-            self.pending.clear();
-            self.incomplete.clear();
-            self.behind.clear();
-            self.asked.clear();
-            self.key_candidates.clear();
-            self.non_key_frames.clear();
-            self.gap_since = None;
+            self.wait_for_key();
         }
         let no_start = self.next.is_none()
             && self
@@ -231,5 +232,59 @@ impl Reorder {
             return true;
         }
         false
+    }
+
+    /// A frame already handed out was dropped (the decoder's queue was
+    /// full): the frames after it cannot be decoded either. True when a key
+    /// frame should be requested now (as `tick`).
+    pub fn mark_need_key(&mut self, now: Instant) -> bool {
+        self.wait_for_key();
+        self.tick(now)
+    }
+
+    /// Drops everything until a key frame comes.
+    fn wait_for_key(&mut self) {
+        if !self.need_key {
+            self.need_key = true;
+            self.lost += 1;
+        }
+        self.pending.clear();
+        self.incomplete.clear();
+        self.behind.clear();
+        self.asked.clear();
+        self.key_candidates.clear();
+        self.non_key_frames.clear();
+        self.gap_since = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(key: bool) -> Delivered {
+        Delivered {
+            header: FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 64, host_us: 0 },
+            data: bytes::Bytes::new(),
+            complete_at: Instant::now(),
+            frame: 0,
+        }
+    }
+
+    #[test]
+    fn busy_only_while_something_is_awaited() {
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        assert!(!r.busy());
+        r.on_shard(0, t);
+        assert!(r.busy(), "no key frame yet");
+        assert_eq!(r.push(0, frame(true), t).len(), 1);
+        assert!(!r.busy());
+        // The decoder's queue dropped a frame: wait for a key frame, asked for at once.
+        assert!(r.mark_need_key(t));
+        assert!(r.busy());
+        assert!(r.push(1, frame(false), t).is_empty());
+        assert_eq!(r.push(2, frame(true), t).len(), 1);
+        assert!(!r.busy());
     }
 }

@@ -11,6 +11,7 @@ pub const MAX_MSG: usize = 1 << 20;
 pub const STREAM_CLIPBOARD: u8 = 1;
 pub const STREAM_FILE: u8 = 2;
 pub const STREAM_AUDIO: u8 = 3;
+pub const STREAM_AUX: u8 = 4;
 
 pub const FRAME_HDR: usize = 1 + 2 + 2 + 4;
 const F_KEY: u8 = 1;
@@ -386,9 +387,6 @@ pub enum Msg {
     TextInput {
         text: String,
     },
-    TextFocus {
-        editable: bool,
-    },
     Touch {
         id: u8,
         phase: u8,
@@ -713,7 +711,6 @@ impl Msg {
             Msg::CursorMeta { .. } => 33,
             Msg::CursorPos { .. } => 34,
             Msg::TextInput { .. } => 40,
-            Msg::TextFocus { .. } => 41,
             Msg::Touch { .. } => 42,
             Msg::Touchpad { .. } => 43,
             Msg::Pen { .. } => 44,
@@ -780,9 +777,6 @@ impl Msg {
             }
             Msg::TextInput { text } => {
                 w.long_str(text);
-            }
-            Msg::TextFocus { editable } => {
-                w.u8(*editable as u8);
             }
             Msg::Touch { id, phase, x, y } => {
                 w.u8(*id).u8(*phase).u16(*x).u16(*y);
@@ -1162,9 +1156,6 @@ impl Msg {
             },
             40 => Msg::TextInput {
                 text: r.long_str()?,
-            },
-            41 => Msg::TextFocus {
-                editable: r.u8()? != 0,
             },
             42 => Msg::Touch {
                 id: r.u8()?,

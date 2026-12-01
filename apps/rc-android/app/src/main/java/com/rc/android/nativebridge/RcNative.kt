@@ -25,7 +25,6 @@ interface NativeCallback {
     fun onCursorHidden()
     fun onCursorMeta(kind: Int)
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
-    fun onTextFocus(editable: Boolean)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
     fun onVdisplayPref(prefJson: String)
@@ -43,6 +42,8 @@ object RcNative {
     /** [appContext]: the application context; iroh reads the system DNS servers through it. */
     external fun nativeInit(appContext: android.content.Context, filesDir: String, deviceName: String, callback: NativeCallback): String
     external fun nativeSetBroadcasts(csv: String)
+    /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
+    external fun nativeSetLocalSubnets(csv: String)
     external fun nativeSetDeviceName(name: String)
     external fun nativeTriggerScan()
     external fun nativeNetworkChanged()

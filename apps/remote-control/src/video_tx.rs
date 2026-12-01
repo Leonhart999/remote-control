@@ -360,12 +360,17 @@ impl VideoTx {
             s.frame = s.frame.wrapping_add(1);
             s.rc.on_frame_offered(if shrunk { normal } else { payload.len() } as u64);
             let is_key = crate::proto::FrameHeader::parse(payload).is_some_and(|(h, _)| h.key);
-            if payload.len() > 2 * budget {
-                // Time the extra bytes need at the chosen rate.
+            if payload.len() > budget + budget / 2 {
+                // Time the extra bytes need at the chosen rate, and the
+                // pacer's spread. Only frames over twice their budget counted:
+                // a LAN at 100 Mbps fell to 5-16 when frames 1.6-2.5 times
+                // their budget filled the queue and read as a full link
+                // (ROG over Wi-Fi, 2026-12-01).
                 let extra = (payload.len() - budget) as f64 * 8.0 / s.rc.bitrate().max(1.0);
-                let until = Instant::now() + Duration::from_secs_f64(extra);
+                let until = Instant::now() + Duration::from_secs_f64(extra) + PACE_MAX;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(until, |t| t.max(until)));
-            } else if !shrunk && !is_key {
+            }
+            if payload.len() <= 2 * budget && !shrunk && !is_key {
                 s.typical = 0.9 * s.typical + 0.1 * payload.len() as f64 / normal.max(1) as f64;
             }
             if is_key {
@@ -687,6 +692,11 @@ impl VideoTx {
             (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => (b1 - b0) as f64 * 8.0 / (t1 - t0).as_secs_f64(),
             _ => (wire_now(sent) - wire0) as f64 * 8.0 / start.elapsed().as_secs_f64().max(1e-3),
         };
+        // Cut short (a Wi-Fi round trip that jumped for a moment) or sent at
+        // under half the padding rate: what got through says little about the
+        // link, so it must not lower it (such probes read a 100 Mbps LAN at
+        // 5-16, ROG over Wi-Fi, 2026-12-01).
+        held |= probe_inconclusive(start.elapsed(), bps, pad_bps);
         let mut s = self.st.lock().unwrap();
         if s.probe_running != Some(id) {
             // A newer probe started meanwhile.
@@ -698,6 +708,11 @@ impl VideoTx {
             probe_answered(&mut s, r);
         }
     }
+}
+
+/// A probe that ran under half its time or sent under half its padding rate.
+fn probe_inconclusive(ran: Duration, sent_bps: f64, pad_bps: f64) -> bool {
+    ran < PROBE_TIME / 2 || sent_bps < 0.5 * pad_bps
 }
 
 /// The viewer answered the probe in `s.probe_sent` with `r`.
@@ -825,6 +840,15 @@ async fn pace(
 mod tests {
     use super::*;
     use rc_stream::rate::MIN_PARITY;
+
+    #[test]
+    fn short_or_starved_probes_do_not_lower_the_link() {
+        let ms = Duration::from_millis;
+        assert!(probe_inconclusive(ms(40), 50e6, 50e6), "cut short by a round-trip spike");
+        assert!(probe_inconclusive(ms(200), 20e6, 50e6), "padding sent at under half its rate");
+        assert!(!probe_inconclusive(ms(200), 48e6, 50e6));
+        assert!(!probe_inconclusive(ms(120), 30e6, 50e6));
+    }
 
     #[test]
     fn pace_spread_is_fast_on_lan_and_smooth_on_wifi_and_wan() {

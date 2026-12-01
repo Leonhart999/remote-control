@@ -43,6 +43,12 @@ const STALE_AFTER_SESSION: Duration = Duration::from_millis(1500);
 /// the other's, and by at least `SWITCH_MIN`, so the choice does not flap.
 const SWITCH_SHARE: f64 = 0.10;
 const SWITCH_MIN: Duration = Duration::from_millis(5);
+/// Leaving a direct path that carries the data for a relay takes more: the
+/// loaded path's round trip includes our own video queue, an idle relay's
+/// does not. A LAN relay at 2 ms took a Wi-Fi direct path at 10-22 ms, and
+/// each switch restarted the rate from 8 Mbps (ROG, 2026-12-01).
+const DIRECT_TO_RELAY_SHARE: f64 = 0.35;
+const DIRECT_TO_RELAY_MIN: Duration = Duration::from_millis(30);
 /// The primary relay counts as failed with this much loss in the window.
 const PRIMARY_BAD_LOSS: f64 = 0.2;
 /// The primary relay takes the data back after working this long again.
@@ -104,6 +110,11 @@ fn clearly_better(a: f64, b: f64) -> bool {
     a + (b * SWITCH_SHARE).max(SWITCH_MIN.as_secs_f64()) < b
 }
 
+/// Whether relay score `a` is good enough to leave the current direct path `b`.
+fn relay_beats_direct(a: f64, b: f64) -> bool {
+    a + (b * DIRECT_TO_RELAY_SHARE).max(DIRECT_TO_RELAY_MIN.as_secs_f64()) < b
+}
+
 /// The path to carry the data: see the module docs.
 pub fn choose(c: &[Candidate]) -> Option<usize> {
     let pick_from = |keep: &dyn Fn(&Candidate) -> bool| -> Vec<usize> { (0..c.len()).filter(|&i| keep(&c[i])).collect() };
@@ -131,7 +142,12 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     }
     if let Some(cur) = pool.iter().copied().find(|&i| c[i].current) {
         let to_direct = c[pick].way == Way::Direct && c[cur].way != Way::Direct && !clearly_better(c[cur].score, c[pick].score);
-        if !clearly_better(c[pick].score, c[cur].score) && !to_direct {
+        let better = if c[cur].way == Way::Direct && c[pick].way != Way::Direct {
+            relay_beats_direct(c[pick].score, c[cur].score)
+        } else {
+            clearly_better(c[pick].score, c[cur].score)
+        };
+        if !better && !to_direct {
             pick = cur;
         }
     }
@@ -267,7 +283,9 @@ impl PathSelector for Prefer {
         let mut paths = Vec::new();
         let mut cands: Vec<Candidate> = Vec::new();
         let mut meta: Vec<(bool, u64)> = Vec::new();
-        let mut remote = None;
+        // From the context, not from a relay path: once the primary's dead
+        // path is closed, only direct or public paths may be left.
+        let remote = ctx.remote_endpoint_id();
         for psd in ctx.paths() {
             let Some(s) = psd.stats() else { continue };
             // A path noq already dropped (all zero).
@@ -276,10 +294,7 @@ impl PathSelector for Prefer {
             }
             let (way, is_primary) = match psd.network_path().remote() {
                 Addr::Relay(url, _) if (self.is_public)(&url) => (Way::PublicRelay, false),
-                Addr::Relay(url, id) => {
-                    remote = Some(id);
-                    (Way::OwnRelay, primary.iter().any(|p| same_relay(p, &url)))
-                }
+                Addr::Relay(url, _) => (Way::OwnRelay, primary.iter().any(|p| same_relay(p, &url))),
                 _ => (Way::Direct, false),
             };
             let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
@@ -381,6 +396,16 @@ mod tests {
         assert_eq!(choose(&two_direct), Some(0), "no flapping between direct paths");
         let first = [c(Way::OwnRelay, 200.0, false), c(Way::Direct, 205.0, false)];
         assert_eq!(choose(&first), Some(1));
+    }
+
+    #[test]
+    fn a_loaded_direct_path_is_not_left_for_a_slightly_faster_relay() {
+        let wifi = [c(Way::Direct, 18.0, true), c(Way::OwnRelay, 2.0, false)];
+        assert_eq!(choose(&wifi), Some(0), "Wi-Fi jitter on the direct path is not a reason to leave it");
+        let bad = [c(Way::Direct, 80.0, true), c(Way::OwnRelay, 2.0, false)];
+        assert_eq!(choose(&bad), Some(1), "a direct path that really turned slow is left");
+        let back = [c(Way::OwnRelay, 20.0, true), c(Way::Direct, 18.0, false)];
+        assert_eq!(choose(&back), Some(1), "about as good: back to direct");
     }
 
     #[test]

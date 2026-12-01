@@ -81,6 +81,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -95,6 +96,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -131,7 +133,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.model.HostCursor
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.QualityPrefs
@@ -156,10 +160,12 @@ private enum class ScrollWheelDir {
 
 private typealias ModState = KeyBarModState
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun FullscreenScreen(
     state: RcUiState,
+    liveStats: State<LiveStats>,
+    hostCursor: State<HostCursor>,
     menuExpanded: Boolean,
     onMenuExpandedChange: (Boolean) -> Unit,
     onReturnToHub: () -> Unit,
@@ -541,6 +547,8 @@ fun FullscreenScreen(
     )
 
     val currentState by rememberUpdatedState(state)
+    // Only a show/hide change recomposes; the position is read at placement / draw time.
+    val hostCursorVisible by remember(hostCursor) { derivedStateOf { hostCursor.value.visible } }
     val currentMenuExpanded by rememberUpdatedState(menuExpanded)
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
     val currentOnMouseMove by rememberUpdatedState(onMouseMove)
@@ -716,15 +724,6 @@ fun FullscreenScreen(
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(density) { 6.dp.toPx() }
         var pendingTapJob: Job? = null
-        var lastMouseSentMs = 0L
-
-        fun sendMouseMoveThrottled(nx: Float, ny: Float, force: Boolean = false) {
-            val now = SystemClock.uptimeMillis()
-            if (force || now - lastMouseSentMs >= 7L) {
-                currentOnMouseMove(nx, ny)
-                lastMouseSentMs = now
-            }
-        }
 
         lateinit var trackpadCtrl: TrackpadGestureController
         trackpadCtrl = TrackpadGestureController(
@@ -737,14 +736,13 @@ fun FullscreenScreen(
                 override fun currentCursor(): Pair<Float, Float> = cursorNormX to cursorNormY
                 override fun sendMouseMove(nx: Float, ny: Float) {
                     currentOnMouseMove(nx, ny)
-                    lastMouseSentMs = SystemClock.uptimeMillis()
                 }
                 override fun sendMouseButton(button: Int, down: Boolean) {
                     currentOnMouseButton(button, down)
                 }
                 override fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean) {
                     applyVentoTrackpadDelta(dx, dy, dtMs) { nx, ny ->
-                        sendMouseMoveThrottled(nx, ny, force = forceSend)
+                        currentOnMouseMove(nx, ny)
                     }
                 }
                 override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
@@ -824,6 +822,12 @@ fun FullscreenScreen(
                                 val endNorm = pen?.let { liveMapToStream(it.position) } ?: lastNorm
                                 currentOnPen(3, endNorm.first, endNorm.second, 0f, 0, 0, flags)
                                 break
+                            }
+                            for (h in pen.historical) {
+                                liveMapToStream(h.position)?.let { (nx, ny) ->
+                                    lastNorm = nx to ny
+                                    currentOnPen(2, nx, ny, pen.pressure, 0, 0, flags)
+                                }
                             }
                             liveMapToStream(pen.position)?.let { (nx, ny) ->
                                 lastNorm = nx to ny
@@ -964,7 +968,7 @@ fun FullscreenScreen(
     @Composable
     fun CursorOverlay() {
         val showLocalCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
-        val showHostCursor = state.hostCursorVisible
+        val showHostCursor = hostCursorVisible
         val showCursor = showLocalCursor || showHostCursor
         val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
         if (!showCursor || !hasContainer) return
@@ -1004,9 +1008,9 @@ fun FullscreenScreen(
                 filterQuality = FilterQuality.Medium,
                 modifier = Modifier
                     .offset {
-                        val st = currentState
-                        val curX = if (st.hostCursorVisible) st.hostCursorNormX else cursorNormX
-                        val curY = if (st.hostCursorVisible) st.hostCursorNormY else cursorNormY
+                        val hc = hostCursor.value
+                        val curX = if (hc.visible) hc.normX else cursorNormX
+                        val curY = if (hc.visible) hc.normY else cursorNormY
                         val pos = liveStreamToScreen(curX, curY)
                         if (pos != null) {
                             IntOffset(
@@ -1025,9 +1029,9 @@ fun FullscreenScreen(
         } else {
             val arrowPath = remember { Path() }
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val st = currentState
-                val curX = if (st.hostCursorVisible) st.hostCursorNormX else cursorNormX
-                val curY = if (st.hostCursorVisible) st.hostCursorNormY else cursorNormY
+                val hc = hostCursor.value
+                val curX = if (hc.visible) hc.normX else cursorNormX
+                val curY = if (hc.visible) hc.normY else cursorNormY
                 val pos = liveStreamToScreen(curX, curY) ?: return@Canvas
                 // No shape from the host yet: a Windows arrow is ~17 px tall at 100% scale
                 // (path height is 1.12 × s).
@@ -1127,37 +1131,7 @@ fun FullscreenScreen(
 
         // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud) {
-            val stats = state.liveStats
-            val hudText = buildString {
-                if (stats.fps > 0) append("${stats.fps} fps")
-                if (stats.rttMs > 0) {
-                    if (isNotEmpty()) append(" · ")
-                    append("${stats.rttMs} ms")
-                }
-            }
-            if (hudText.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .displayCutoutPadding()
-                        .padding(start = 12.dp, top = 12.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x730E1014))
-                        .border(0.5.dp, Color(0x2BFFFFFF), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = hudText,
-                        color = Color(0xE6FFFFFF),
-                        style = TextStyle(
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        maxLines = 1,
-                    )
-                }
-            }
+            StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart))
         }
 
         // Tap-outside scrim for floating menu
@@ -1318,7 +1292,7 @@ fun FullscreenScreen(
                     transformOrigin = TransformOrigin(0.5f, 0f),
                 ),
             ) {
-                val stats = state.liveStats
+                val stats = liveStats.value
                 val curMon = state.monitors.getOrNull(state.currentMonitorIndex)?.displayTitle ?: "主屏 1"
                 val activeWin = state.activeWindow
                 val headerTitle = if (activeWin != null) {
@@ -1991,6 +1965,40 @@ private fun CapsuleDivider() {
             .height(20.dp)
             .background(Color(0x2EFFFFFF)),
     )
+}
+
+/** Live FPS + RTT badge (never intercepts touch). Reads [liveStats] here so its 4 Hz updates recompose only the badge. */
+@Composable
+private fun StatsHudBadge(liveStats: State<LiveStats>, modifier: Modifier = Modifier) {
+    val stats = liveStats.value
+    val hudText = buildString {
+        if (stats.fps > 0) append("${stats.fps} fps")
+        if (stats.rttMs > 0) {
+            if (isNotEmpty()) append(" · ")
+            append("${stats.rttMs} ms")
+        }
+    }
+    if (hudText.isEmpty()) return
+    Box(
+        modifier = modifier
+            .displayCutoutPadding()
+            .padding(start = 12.dp, top = 12.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0x730E1014))
+            .border(0.5.dp, Color(0x2BFFFFFF), RoundedCornerShape(999.dp))
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = hudText,
+            color = Color(0xE6FFFFFF),
+            style = TextStyle(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable

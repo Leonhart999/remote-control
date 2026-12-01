@@ -261,15 +261,26 @@ pub fn is_public_v6(ip: &Ipv6Addr) -> bool {
 /// The address IPv6 traffic to the internet would leave from, when that is not
 /// a public one (VPN/TUN apps, a side router or proxy handing out ULA). A
 /// computer dialing such an address never completes the handshake, so this
-/// phone then takes no part in IPv6 for direct paths. Same check as the
-/// Windows app (`net::ipv6_detour`); re-checked on every network change.
+/// phone then takes no part in IPv6 for direct paths. Two destinations (Google
+/// and AliDNS), so a split-tunnel proxy that only routes one of them through
+/// its TUN does not turn off native IPv6. Same check as the Windows app
+/// (`net::ipv6_detour`); re-checked on every network change.
 pub fn ipv6_detour() -> Option<Ipv6Addr> {
-    let s = std::net::UdpSocket::bind("[::]:0").ok()?;
-    s.connect("[2001:4860:4860::8888]:53").ok()?;
-    match s.local_addr().ok()? {
-        SocketAddr::V6(a) if !is_public_v6(a.ip()) => Some(*a.ip()),
-        _ => None,
+    let mut detour = None;
+    for target in ["[2001:4860:4860::8888]:53", "[2400:3200::1]:53"] {
+        let s = std::net::UdpSocket::bind("[::]:0").ok()?;
+        if s.connect(target).is_err() {
+            continue;
+        }
+        match s.local_addr() {
+            Ok(SocketAddr::V6(a)) if is_public_v6(a.ip()) => return None,
+            Ok(SocketAddr::V6(a)) => {
+                detour.get_or_insert(*a.ip());
+            }
+            _ => {}
+        }
     }
+    detour
 }
 
 /// The address this phone's traffic toward `probe` leaves from (no packet is sent).
@@ -284,12 +295,30 @@ fn is_private_v4(ip: &Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 
-/// Whether a private address can be on this phone's current network: same
-/// IPv4 /24 or same IPv6 ULA /48 as the phone's own source address. On mobile
-/// data (carrier-grade NAT 10.x, public IPv6) a computer's home LAN address
-/// never answers, and dialing it only burns radio time and battery.
-fn same_net(a: &IpAddr, here_v4: Option<IpAddr>, here_v6: Option<IpAddr>) -> bool {
+/// The current network's IPv4 subnets (address, prefix length 16..=30) as
+/// Android reports them, set on every network change.
+static LOCAL_V4_SUBNETS: std::sync::Mutex<Vec<(Ipv4Addr, u8)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_local_v4_subnets(subnets: Vec<(Ipv4Addr, u8)>) {
+    *LOCAL_V4_SUBNETS.lock().unwrap() = subnets;
+}
+
+/// Whether a private address can be on this phone's current network: inside
+/// one of its IPv4 `subnets` (a /22 office or /16 campus network too), else in
+/// the same IPv4 /24 or IPv6 ULA /48 as the phone's own source address. On
+/// mobile data (carrier-grade NAT 10.x, public IPv6) a computer's home LAN
+/// address never answers, and dialing it only burns radio time and battery.
+fn same_net(
+    a: &IpAddr,
+    here_v4: Option<IpAddr>,
+    here_v6: Option<IpAddr>,
+    subnets: &[(Ipv4Addr, u8)],
+) -> bool {
     match (a, here_v4, here_v6) {
+        (IpAddr::V4(a), _, _) if !subnets.is_empty() => subnets.iter().any(|&(sub, prefix)| {
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(*a) & mask) == (u32::from(sub) & mask)
+        }),
         (IpAddr::V4(a), Some(IpAddr::V4(h)), _) => {
             is_private_v4(&h) && a.octets()[..3] == h.octets()[..3]
         }
@@ -312,9 +341,10 @@ pub fn usable_here(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     }
     let v4 = source_toward("1.1.1.1:53", "0.0.0.0:0");
     let v6 = source_toward("[2001:4860:4860::8888]:53", "[::]:0");
+    let subnets = LOCAL_V4_SUBNETS.lock().unwrap().clone();
     addrs
         .into_iter()
-        .filter(|a| !private(a) || same_net(&a.ip(), v4, v6))
+        .filter(|a| !private(a) || same_net(&a.ip(), v4, v6, &subnets))
         .collect()
 }
 
@@ -475,17 +505,21 @@ mod tests {
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // Home Wi-Fi: the computer's address on the same /24 is kept.
         let wifi = Some(ip("192.168.1.74"));
-        assert!(same_net(&ip("192.168.1.87"), wifi, None));
-        assert!(!same_net(&ip("192.168.100.4"), wifi, None));
+        assert!(same_net(&ip("192.168.1.87"), wifi, None, &[]));
+        assert!(!same_net(&ip("192.168.100.4"), wifi, None, &[]));
         // Mobile data behind carrier NAT: home LAN addresses go.
         let cell = Some(ip("10.79.151.205"));
-        assert!(!same_net(&ip("192.168.1.87"), cell, None));
-        assert!(!same_net(&ip("192.168.1.87"), None, None));
+        assert!(!same_net(&ip("192.168.1.87"), cell, None, &[]));
+        assert!(!same_net(&ip("192.168.1.87"), None, None, &[]));
         // ULA only next to a ULA source on the same /48; link-local never.
         let ula = Some(ip("fd3c:1:2:3::5"));
-        assert!(same_net(&ip("fd3c:1:2:9::7"), None, ula));
-        assert!(!same_net(&ip("fd3c:1:2:9::7"), None, Some(ip("2409:895a::1"))));
-        assert!(!same_net(&ip("fe80::1"), None, ula));
+        assert!(same_net(&ip("fd3c:1:2:9::7"), None, ula, &[]));
+        assert!(!same_net(&ip("fd3c:1:2:9::7"), None, Some(ip("2409:895a::1")), &[]));
+        assert!(!same_net(&ip("fe80::1"), None, ula, &[]));
+        // The network's own prefix when Android reports it: a /22 office.
+        let office: [(std::net::Ipv4Addr, u8); 1] = [("10.10.1.9".parse().unwrap(), 22)];
+        assert!(same_net(&ip("10.10.2.5"), wifi, None, &office));
+        assert!(!same_net(&ip("10.10.5.9"), wifi, None, &office));
     }
 
     #[test]

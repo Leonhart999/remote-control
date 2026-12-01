@@ -209,7 +209,7 @@ fun CreateVirtualDisplayOverlay(
             mutableStateOf(pref.customH.coerceIn(480, 2160).toString())
         }
         var hzText by remember(visible, pref.customHz) {
-            mutableStateOf(pref.customHz.coerceIn(30, 240).toString())
+            mutableStateOf(pref.customHz.coerceIn(60, 240).toString())
         }
 
         LaunchedEffect(visible, pref.autoMode, pref.customW, pref.customH, pref.customHz) {
@@ -217,7 +217,7 @@ fun CreateVirtualDisplayOverlay(
                 autoMode = pref.autoMode
                 widthText = pref.customW.coerceIn(640, 3840).toString()
                 heightText = pref.customH.coerceIn(480, 2160).toString()
-                hzText = pref.customHz.coerceIn(30, 240).toString()
+                hzText = pref.customHz.coerceIn(60, 240).toString()
             }
         }
 
@@ -226,7 +226,7 @@ fun CreateVirtualDisplayOverlay(
         val parsedHz = hzText.toIntOrNull()
         val customValid = parsedW != null && parsedW in 640..3840 &&
             parsedH != null && parsedH in 480..2160 &&
-            parsedHz != null && parsedHz in 30..240
+            parsedHz != null && parsedHz in 60..240
         val atLimit = virtualCount >= MAX_VIRTUAL_DISPLAYS
 
         Box(
@@ -471,7 +471,7 @@ fun CreateVirtualDisplayOverlay(
 
                             if (!customValid) {
                                 Text(
-                                    text = "范围：宽 640–3840，高 480–2160，刷新率 30–240 Hz",
+                                    text = "范围：宽 640–3840，高 480–2160，刷新率 60–240 Hz",
                                     color = c.warn,
                                     fontSize = 11.5.sp,
                                 )
@@ -523,7 +523,7 @@ fun CreateVirtualDisplayOverlay(
                                         } else {
                                             val w = ((parsedW ?: 1920).coerceIn(640, 3840)) and 1.inv()
                                             val h = ((parsedH ?: 1080).coerceIn(480, 2160)) and 1.inv()
-                                            val hz = (parsedHz ?: 60).coerceIn(30, 240)
+                                            val hz = (parsedHz ?: 60).coerceIn(60, 240)
                                             onCreate(false, w, h, hz)
                                         }
                                     },

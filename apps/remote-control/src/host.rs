@@ -333,10 +333,10 @@ async fn stream(
         let tx = tx.clone();
         tokio::spawn(async move {
             while let Some(m) = wrx.recv().await {
+                tx.notify_ctrl();
                 if send.write_all(&m.encode()).await.is_err() {
                     break;
                 }
-                tx.notify_ctrl();
             }
         });
     }
@@ -353,8 +353,24 @@ async fn stream(
     }
     let want_windows = (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
     let win_watch = if want_windows {
+        // Icons and thumbnails go on their own low-priority stream: a burst of
+        // them must not hold up the control stream (pongs, cursor, stats).
+        let (aux_out, mut arx) = mpsc::unbounded_channel::<Msg>();
+        let aconn = conn.clone();
+        tokio::spawn(async move {
+            let Ok(mut s) = aconn.open_uni().await else { return };
+            let _ = s.set_priority(-1);
+            if s.write_all(&[crate::proto::STREAM_AUX]).await.is_err() {
+                return;
+            }
+            while let Some(m) = arx.recv().await {
+                if s.write_all(&m.encode()).await.is_err() {
+                    break;
+                }
+            }
+        });
         let (out, sh) = (wtx.clone(), sh.clone());
-        Some(std::thread::Builder::new().name("windows".into()).spawn(move || watch_windows(out, sh))?)
+        Some(std::thread::Builder::new().name("windows".into()).spawn(move || watch_windows(out, aux_out, sh))?)
     } else {
         sh.win_watch_mode.store(crate::proto::WIN_WATCH_OFF, Ordering::Relaxed);
         None
@@ -400,18 +416,21 @@ async fn stream(
         &controller_id,
         &peer_name,
         read_only,
+        want_windows,
     )
     .await;
+    // Close first: writes still waiting on the link (lossless audio) end at once.
+    conn.close(0u32.into(), b"bye");
     let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
     sh.stop.store(true, Ordering::Relaxed);
     sh.wake_win_watch();
+    sh.notify_wake();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = pipe.join();
         if let Some(h) = win_watch {
             let _ = h.join();
         }
     }).await;
-    conn.close(0u32.into(), b"bye");
     result
 }
 
@@ -419,7 +438,7 @@ async fn stream(
 /// never leaks onto Tokio worker threads), pushes `Msg::Windows` on change,
 /// real Windows process icons (`Msg::AppIcon`) once per app_key, and live
 /// window thumbnails (`Msg::WindowThumb`) whenever a window's image changes.
-fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
+fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     use std::collections::{HashMap, HashSet};
 
     let mut last: Option<Vec<crate::proto::WindowDesc>> = None;
@@ -480,7 +499,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
             if !sent_icons.contains(&win.app_key) {
                 if let Some(png) = crate::winlist::extract_app_icon_png(win.hwnd) {
                     sent_icons.insert(win.app_key.clone());
-                    if out.send(Msg::AppIcon { app_key: win.app_key.clone(), png }).is_err() {
+                    if aux_out.send(Msg::AppIcon { app_key: win.app_key.clone(), png }).is_err() {
                         return;
                     }
                 }
@@ -512,7 +531,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
                     let h = fnv64(&png);
                     if thumb_hashes.get(&win.hwnd) != Some(&h) {
                         thumb_hashes.insert(win.hwnd, h);
-                        if out.send(Msg::WindowThumb { hwnd: win.hwnd, png }).is_err() {
+                        if aux_out.send(Msg::WindowThumb { hwnd: win.hwnd, png }).is_err() {
                             return;
                         }
                     }
@@ -572,6 +591,7 @@ async fn watch_path(
             if !want {
                 sh.want_key.store(true, Ordering::Relaxed);
             }
+            sh.notify_wake();
         }
     }
 }
@@ -618,7 +638,6 @@ enum InjectCmd {
         reply: tokio::sync::oneshot::Sender<Option<(u8, Vec<crate::proto::WindowDesc>)>>,
     },
     ReleaseAll { display: windows::Win32::Foundation::RECT },
-    CheckTextFocus { wtx: mpsc::UnboundedSender<Msg> },
     Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
@@ -637,6 +656,7 @@ async fn control_loop(
     controller_id: &str,
     peer_name: &str,
     read_only: bool,
+    want_windows: bool,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
@@ -644,7 +664,6 @@ async fn control_loop(
         let mut inj = Injector::new(init_display);
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
-        let mut caret_before: Option<(isize, i32, i32)> = None;
         loop {
             // While a finger is held still, wake up to keep the touch contact alive.
             let cmd = match inj.touch_keepalive_wait() {
@@ -677,19 +696,16 @@ async fn control_loop(
                 }
                 InjectCmd::Button { display, button, down } => {
                     inj.set_display(display);
-                    if button == 0 && down {
-                        if last_move_at.elapsed() < Duration::from_millis(8) {
-                            std::thread::sleep(Duration::from_millis(6));
-                        }
-                        caret_before = crate::cursor::caret_snapshot();
+                    // A tap from a touch viewer (one that watches windows) moves the
+                    // pointer and clicks at once: let the app see the hover first.
+                    // A PC viewer's mouse is already there, so it clicks at once.
+                    if want_windows && button == 0 && down && last_move_at.elapsed() < Duration::from_millis(8) {
+                        std::thread::sleep(Duration::from_millis(6));
                     }
                     inj.button(button, down);
                 }
                 InjectCmd::Touch { display, id, phase, x, y } => {
                     inj.set_display(display);
-                    if id == 0 && phase == 0 {
-                        caret_before = crate::cursor::caret_snapshot();
-                    }
                     inj.touch(id, phase, x, y);
                 }
                 InjectCmd::Touchpad { display, phase, dx, dy, scale_milli } => {
@@ -720,13 +736,6 @@ async fn control_loop(
                 InjectCmd::ReleaseAll { display } => {
                     inj.set_display(display);
                     inj.release_all();
-                }
-                InjectCmd::CheckTextFocus { wtx } => {
-                    let after = crate::cursor::caret_snapshot();
-                    let caret_activated = after.is_some() && after != caret_before;
-                    if caret_activated || crate::cursor::is_uia_editable_now() {
-                        let _ = wtx.send(Msg::TextFocus { editable: true });
-                    }
                 }
                 InjectCmd::Cursor { display, reply } => {
                     inj.set_display(display);
@@ -770,28 +779,12 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Button { display, button, down });
-                    if button == 0 && !down {
-                        let tx = inj_tx.clone();
-                        let wtx_clone = wtx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(65)).await;
-                            let _ = tx.send(InjectCmd::CheckTextFocus { wtx: wtx_clone });
-                        });
-                    }
                 }
             }
             Msg::Touch { id, phase, x, y } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Touch { display, id, phase, x, y });
-                    if id == 0 && phase == 2 {
-                        let tx = inj_tx.clone();
-                        let wtx_clone = wtx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(70)).await;
-                            let _ = tx.send(InjectCmd::CheckTextFocus { wtx: wtx_clone });
-                        });
-                    }
                 }
             }
             Msg::Touchpad { phase, dx, dy, scale_milli } => {

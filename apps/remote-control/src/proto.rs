@@ -23,6 +23,8 @@ pub const STREAM_CLIPBOARD: u8 = 1;
 pub const STREAM_FILE: u8 = 2;
 /// First byte of a unidirectional stream: lossless PCM audio frames (`audio`).
 pub const STREAM_AUDIO: u8 = 3;
+/// First byte of a unidirectional auxiliary stream: low-priority `AppIcon` / `WindowThumb` frames.
+pub const STREAM_AUX: u8 = 4;
 
 /// Video payload header: flags, stream width, stream height, host time from
 /// the screen update to the encoded frame in microseconds.
@@ -318,8 +320,6 @@ pub enum Msg {
     Key { scan: u16, down: bool },
     /// Viewer -> host: direct UTF-8 text input (Chinese/voice IME), injected via KEYEVENTF_UNICODE.
     TextInput { text: String },
-    /// Host -> viewer: remote pointer / focus is over an editable text area.
-    TextFocus { editable: bool },
     /// Viewer -> host: native touch contact (`phase`: 0 down, 1 move, 2 up, 3 cancel).
     Touch { id: u8, phase: u8, x: u16, y: u16 },
     /// Viewer -> host: precision touchpad gesture (`phase`: 0..2 scroll, 3..5 pinch).
@@ -610,7 +610,6 @@ impl Msg {
             Msg::CursorMeta { .. } => 33,
             Msg::CursorPos { .. } => 34,
             Msg::TextInput { .. } => 40,
-            Msg::TextFocus { .. } => 41,
             Msg::Touch { .. } => 42,
             Msg::Touchpad { .. } => 43,
             Msg::Pen { .. } => 44,
@@ -674,9 +673,6 @@ impl Msg {
             }
             Msg::TextInput { text } => {
                 w.long_str(text);
-            }
-            Msg::TextFocus { editable } => {
-                w.u8(*editable as u8);
             }
             Msg::Touch { id, phase, x, y } => {
                 w.u8(*id).u8(*phase).u16(*x).u16(*y);
@@ -930,7 +926,6 @@ impl Msg {
             33 => Msg::CursorMeta { kind: r.u8()? },
             34 => Msg::CursorPos { visible: r.u8()? != 0, x: r.u16()?, y: r.u16()? },
             40 => Msg::TextInput { text: r.long_str()? },
-            41 => Msg::TextFocus { editable: r.u8()? != 0 },
             42 => Msg::Touch { id: r.u8()?, phase: r.u8()?, x: r.u16()?, y: r.u16()? },
             43 => Msg::Touchpad {
                 phase: r.u8()?,

@@ -38,15 +38,23 @@ struct JniCallback {
 
 impl JniCallback {
     fn with_env<F: FnOnce(&mut JNIEnv<'_>, &JObject<'_>)>(&self, f: F) {
-        let Ok(mut env) = self.vm.attach_current_thread() else {
+        // Stays attached until the thread exits: attaching and detaching on every
+        // callback is a full ART thread registration, ~200 times a second while
+        // video and audio play.
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else {
             return;
         };
         let obj = self.obj.as_obj();
-        f(&mut env, obj);
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_describe();
-            let _ = env.exception_clear();
-        }
+        // The thread never returns to Java, so the callback's local references
+        // are freed with this frame instead.
+        let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+            f(env, obj);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
+            }
+            Ok(())
+        });
     }
 }
 
@@ -253,17 +261,6 @@ impl Callback for JniCallback {
                     JValue::Int(x),
                     JValue::Int(y),
                 ],
-            );
-        });
-    }
-
-    fn on_text_focus(&self, editable: bool) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onTextFocus",
-                "(Z)V",
-                &[JValue::Bool(if editable { 1 } else { 0 })],
             );
         });
     }
@@ -486,6 +483,26 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetBroadc
     if let Some(eng) = get_engine() {
         eng.set_broadcast_addrs(addrs);
     }
+}
+
+/// `csv`: the current network's IPv4 addresses as `a.b.c.d/prefix`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLocalSubnets(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    csv: JString<'_>,
+) {
+    let raw = jstr(&mut env, csv);
+    let subnets: Vec<(Ipv4Addr, u8)> = raw
+        .split(',')
+        .filter_map(|s| {
+            let (ip, prefix) = s.trim().split_once('/')?;
+            let (ip, prefix) = (ip.parse::<Ipv4Addr>().ok()?, prefix.parse::<u8>().ok()?);
+            // Wider than /16 is no LAN (carrier NAT); /31 and /32 have no neighbors.
+            (16..=30).contains(&prefix).then_some((ip, prefix))
+        })
+        .collect();
+    net_util::set_local_v4_subnets(subnets);
 }
 
 #[unsafe(no_mangle)]

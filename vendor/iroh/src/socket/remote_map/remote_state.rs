@@ -528,7 +528,11 @@ impl RemoteStateActor {
     fn reselect(&mut self, tick: u32) {
         self.close_dead_paths();
         let picked = {
-            let ctx = PathSelectionContext::new(self.state.selected_path.as_ref(), &self.connections);
+            let ctx = PathSelectionContext::new(
+                self.state.selected_path.as_ref(),
+                &self.connections,
+                self.state.endpoint_id,
+            );
             self.state.path_selector.select(&ctx).selected().cloned()
         };
         if let Some(addr) = picked
@@ -829,7 +833,7 @@ impl RemoteStateActor {
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
-            let ctx = PathSelectionContext::new(current_path, &self.connections);
+            let ctx = PathSelectionContext::new(current_path, &self.connections, self.state.endpoint_id);
             self.state.path_selector.select(&ctx).selected().cloned()
         };
 
@@ -1528,6 +1532,7 @@ impl ConnectionState {
 pub struct PathSelectionContext<'a> {
     current: Option<&'a transports::FourTuple>,
     source: PathsSource<'a>,
+    remote_id: Option<EndpointId>,
 }
 
 /// Either a reference to live connection state, or a synthesized list of paths
@@ -1544,10 +1549,12 @@ impl<'a> PathSelectionContext<'a> {
     fn new(
         current: Option<&'a transports::FourTuple>,
         connections: &'a FxHashMap<ConnId, ConnectionState>,
+        remote_id: EndpointId,
     ) -> Self {
         Self {
             current,
             source: PathsSource::Live(connections),
+            remote_id: Some(remote_id),
         }
     }
 
@@ -1560,7 +1567,13 @@ impl<'a> PathSelectionContext<'a> {
         Self {
             current,
             source: PathsSource::Test(paths),
+            remote_id: None,
         }
+    }
+
+    /// The remote peer's `EndpointId` when constructed for a live remote state.
+    pub fn remote_endpoint_id(&self) -> Option<EndpointId> {
+        self.remote_id
     }
 
     /// The path currently considered the preferred path to the remote endpoint, if any.

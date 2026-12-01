@@ -726,7 +726,16 @@ fn run_yuv444(a: &EncTestArgs, gpu: &Gpu, cap: &mut Capture, (w, h): (u32, u32))
     let frames = (a.seconds * a.fps as f64).max(1.0) as u32;
     for yuv444 in [false, true] {
         let name = if yuv444 { "444" } else { "420" };
-        let opts = EncOptions { codec: Codec::Hevc, yuv444, allow_untrusted_hevc: true, ..Default::default() };
+        let opts = EncOptions {
+            codec: Codec::Hevc,
+            speed: a.speed,
+            vbv_frames: a.vbv,
+            layers_hint: !a.no_layers_hint,
+            scenario_hint: !a.no_scenario_hint,
+            yuv444,
+            allow_untrusted_hevc: true,
+            ..Default::default()
+        };
         let mut enc = Encoder::new_with(&gpu.device, gpu.luid, w, h, a.fps, (a.mbps * 1e6) as u32, opts, &a.settings)?;
         let tex = crate::pipeline::yuv_texture(gpu, w, h, yuv444)?;
         if yuv444 {

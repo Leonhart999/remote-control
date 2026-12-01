@@ -151,6 +151,13 @@ data class LiveStats(
     val pathKind: String = "",
 )
 
+/** Where the computer's own cursor is (stream-normalized); kept out of [RcUiState] since it moves at up to 60 Hz. */
+data class HostCursor(
+    val visible: Boolean = false,
+    val normX: Float = 0.5f,
+    val normY: Float = 0.5f,
+)
+
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
     val resPreset: Int = 0,
@@ -299,7 +306,6 @@ data class RcUiState(
     val noDisplayDismissed: Boolean = false,
     val appIcons: Map<String, ImageBitmap> = emptyMap(),
     val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
-    val liveStats: LiveStats = LiveStats(),
     val hintCode: Int = 0,
     val hintMessage: String = "",
     val pasteFeedback: PasteFeedback? = null,
@@ -310,11 +316,6 @@ data class RcUiState(
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
-    val hostCursorVisible: Boolean = false,
-    val hostCursorNormX: Float = 0.5f,
-    val hostCursorNormY: Float = 0.5f,
-    val remoteEditable: Boolean = false,
-    val remoteEditableTick: Long = 0L,
     val toastMessage: String? = null,
     val initError: String? = null,
     /** Name computers see; empty [customName] means the phone model ([modelName]). */

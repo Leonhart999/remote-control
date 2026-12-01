@@ -221,13 +221,16 @@ class VideoDecoder(
     }
 
     fun detachSurface(surface: Surface) {
-        executor.execute {
-            if (activeSurface === surface) {
-                activeSurface = null
-                stopRecovery()
-                // Release codec so it never renders to a destroyed Surface on OEM ROMs.
-                releaseCodecLocked()
-            }
+        // Waits (bounded) for the release: the caller destroys the Surface right after.
+        runCatching {
+            executor.submit(Runnable {
+                if (activeSurface === surface) {
+                    activeSurface = null
+                    stopRecovery()
+                    // Release codec so it never renders to a destroyed Surface on OEM ROMs.
+                    releaseCodecLocked()
+                }
+            }).get(150L, TimeUnit.MILLISECONDS)
         }
     }
 

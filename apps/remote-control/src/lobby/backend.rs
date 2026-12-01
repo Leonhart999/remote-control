@@ -83,6 +83,8 @@ pub struct Relay {
     pub state: String,
     /// With "pdown": the relay carrying the data meanwhile.
     pub via: String,
+    /// The round trip of the node's last probe, if it answered.
+    pub rtt_ms: Option<u32>,
 }
 
 /// How a message to the user feels.
@@ -163,7 +165,7 @@ fn parse_snap(text: &str) -> (Snap, bool) {
                 }
                 s.host_only = on(9);
             }
-            "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3) }),
+            "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "hosting" => s.hosting = Some(g(2)),
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),
@@ -512,7 +514,10 @@ impl Sh {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(250));
+            // Hidden in the tray, nothing shows the snapshot (`set_visible`
+            // refreshes it when the window shows): look once a second.
+            let visible = self.visible.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(if visible { 250 } else { 1000 }));
         }
     }
 }

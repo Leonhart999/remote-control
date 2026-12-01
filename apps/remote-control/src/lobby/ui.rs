@@ -9,7 +9,6 @@
 //! `backend::Snap` and calls `Backend`.
 
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -21,11 +20,8 @@ use egui::{
 };
 use iroh::EndpointId;
 use rc_ident::conn_code::ConnCode;
-use windows::Win32::{
-    Foundation::HWND,
-    UI::WindowsAndMessaging::{
-        IsWindowVisible, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-    },
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 use super::{
@@ -152,6 +148,9 @@ struct Toast {
     life: f32,
     /// Seconds shown without the pointer on it.
     shown: f32,
+    /// The frame that last counted `shown`, and whether the pointer was on it then.
+    last_tick: Instant,
+    hovered: bool,
     born: Instant,
     closing: Option<Instant>,
     /// 撤回 was used (the deletion is not carried out then).
@@ -174,149 +173,6 @@ struct Confirm {
     name: String,
     /// The other side can be told now.
     there: bool,
-}
-
-const RELAY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
-const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProbeState {
-    Probing,
-    Ok(Duration),
-    Fail,
-}
-
-#[derive(Default)]
-struct ProbeShared {
-    wave: u64,
-    in_flight: bool,
-    results: HashMap<String, ProbeState>,
-}
-
-#[derive(Default)]
-struct RelayProbe {
-    shared: Arc<Mutex<ProbeShared>>,
-    last_started: Option<Instant>,
-    last_urls: Vec<String>,
-    active: bool,
-    cancel: Option<tokio::sync::watch::Sender<bool>>,
-}
-
-impl RelayProbe {
-    fn stop(&mut self) {
-        if let Some(tx) = self.cancel.take() {
-            let _ = tx.send(true);
-        }
-        if !self.active && self.last_started.is_none() && self.last_urls.is_empty() {
-            return;
-        }
-        self.active = false;
-        self.last_started = None;
-        self.last_urls.clear();
-        let mut sh = self.shared.lock().unwrap();
-        sh.wave += 1;
-        sh.in_flight = false;
-        sh.results.clear();
-    }
-
-    fn snapshot(&self) -> (bool, HashMap<String, ProbeState>) {
-        let sh = self.shared.lock().unwrap();
-        (sh.in_flight, sh.results.clone())
-    }
-
-    fn start_wave(&mut self, ctx: &egui::Context, urls: &[String]) {
-        if let Some(tx) = self.cancel.take() {
-            let _ = tx.send(true);
-        }
-        let wave_id = {
-            let mut sh = self.shared.lock().unwrap();
-            sh.wave += 1;
-            sh.in_flight = true;
-            sh.results.retain(|k, _| urls.iter().any(|u| u == k));
-            for u in urls {
-                sh.results.entry(u.clone()).or_insert(ProbeState::Probing);
-            }
-            sh.wave
-        };
-        self.active = true;
-        self.last_started = Some(Instant::now());
-        self.last_urls = urls.to_vec();
-
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        self.cancel = Some(cancel_tx);
-
-        let shared = self.shared.clone();
-        let ctx = ctx.clone();
-        let targets = urls.to_vec();
-        let spawned = std::thread::Builder::new().name("relay-probe".into()).spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                let mut sh = shared.lock().unwrap();
-                if sh.wave == wave_id {
-                    sh.in_flight = false;
-                    for u in targets {
-                        sh.results.insert(u, ProbeState::Fail);
-                    }
-                    ctx.request_repaint();
-                }
-                return;
-            };
-            rt.block_on(async move {
-                let ca = rc_relay::tls::ca();
-                let mut set = tokio::task::JoinSet::new();
-                for raw_url in targets {
-                    let ca = ca.clone();
-                    set.spawn(async move {
-                        let parsed: Vec<iroh::RelayUrl> = raw_url
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .filter_map(|s| s.parse().ok())
-                            .collect();
-                        let res = rc_relay::client::ping_rtt(&parsed, &ca, RELAY_PROBE_TIMEOUT).await;
-                        (raw_url, res)
-                    });
-                }
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_rx.changed() => {
-                            set.abort_all();
-                            break;
-                        }
-                        res = set.join_next() => {
-                            let Some(res) = res else { break };
-                            if let Ok((raw_url, ping_res)) = res {
-                                let state = match ping_res {
-                                    Ok(d) => ProbeState::Ok(d),
-                                    Err(_) => ProbeState::Fail,
-                                };
-                                let mut sh = shared.lock().unwrap();
-                                if sh.wave != wave_id {
-                                    break;
-                                }
-                                sh.results.insert(raw_url, state);
-                                ctx.request_repaint();
-                            }
-                        }
-                    }
-                }
-                let mut sh = shared.lock().unwrap();
-                if sh.wave == wave_id {
-                    sh.in_flight = false;
-                    ctx.request_repaint();
-                }
-            });
-        });
-        if spawned.is_err() {
-            let mut sh = self.shared.lock().unwrap();
-            if sh.wave == wave_id {
-                sh.in_flight = false;
-                for u in urls {
-                    sh.results.insert(u.clone(), ProbeState::Fail);
-                }
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -517,13 +373,11 @@ impl SelfUpdate {
 
 pub struct App {
     b: Backend,
-    hwnd: Option<isize>,
     page: Page,
     paste: String,
     copied: Option<Instant>,
     toasts: Vec<Toast>,
     next_id: u64,
-    last_frame: Instant,
     /// The node's notice already shown.
     seen_notice: Option<String>,
     cards: Cards,
@@ -538,7 +392,7 @@ pub struct App {
     saved: Option<Instant>,
     adding_relay: bool,
     relay_paste: String,
-    relay_probe: RelayProbe,
+    relay_probe_at: Option<Instant>,
     page_anim: Option<Instant>,
     scroll_to_dev: Option<EndpointId>,
     highlight_dev: Option<(EndpointId, Instant)>,
@@ -568,19 +422,17 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             min_inner_size: [720.0, 460.0],
             hidden,
         },
-        move |ctx, hwnd| {
+        move |ctx, _hwnd| {
             setup(ctx);
             let repaint_ctx = ctx.clone();
             b.on_change(move || repaint_ctx.request_repaint());
             App {
                 b,
-                hwnd: Some(hwnd.0 as isize),
                 page: Page::Devices,
                 paste: String::new(),
                 copied: None,
                 toasts: Vec::new(),
                 next_id: 1,
-                last_frame: Instant::now(),
                 seen_notice: None,
                 cards: Cards::default(),
                 renaming: None,
@@ -591,7 +443,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 adding_relay: false,
                 relay_paste: String::new(),
                 update_later: false,
-                relay_probe: RelayProbe::default(),
+                relay_probe_at: None,
                 page_anim: None,
                 scroll_to_dev: None,
                 highlight_dev: None,
@@ -759,7 +611,7 @@ fn spin(ui: &egui::Ui, at: Pos2, r: f32, width: f32, color: Color32) {
         })
         .collect();
     p.add(egui::Shape::line(points, Stroke::new(width, color)));
-    ui.ctx().request_repaint();
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1353,7 +1205,6 @@ impl host::LobbyApp for App {
     }
 
     fn on_exit(&mut self) {
-        self.relay_probe.stop();
         self.b.flush_undoables();
     }
 
@@ -1450,9 +1301,6 @@ impl host::LobbyApp for App {
             })
             .response
             .rect;
-        if self.page != Page::Settings || !self.is_visible(&ctx) {
-            self.relay_probe.stop();
-        }
         self.toasts(&ctx, content);
         self.confirm_dialog(&ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -1460,14 +1308,8 @@ impl host::LobbyApp for App {
 }
 
 impl App {
-    fn is_visible(&self, ctx: &egui::Context) -> bool {
-        let shown = self.hwnd.is_none_or(|h| unsafe { IsWindowVisible(HWND(h as *mut _)).as_bool() });
-        shown && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
-    }
-
     /// Closing the window: it goes to the tray, and counts as closed.
     fn hide_to_tray(&mut self) {
-        self.relay_probe.stop();
         self.b.flush_undoables();
         self.toasts.clear();
         self.renaming = None;
@@ -1495,7 +1337,19 @@ impl App {
         }
         let id = self.new_id();
         let life = if undo.is_some() { TOAST_UNDO_LIFE } else { TOAST_LIFE };
-        self.toasts.push(Toast { id, tone, text, undo, life, shown: 0.0, born: Instant::now(), closing: None, acted: false });
+        self.toasts.push(Toast {
+            id,
+            tone,
+            text,
+            undo,
+            life,
+            shown: 0.0,
+            last_tick: Instant::now(),
+            hovered: false,
+            born: Instant::now(),
+            closing: None,
+            acted: false,
+        });
     }
 
     /// Hides `what` at once and carries it out when its toast is gone,
@@ -3168,23 +3022,8 @@ impl App {
             self.b.clear_job();
         }
         let relays: Vec<_> = snap.relays.iter().filter(|r| !self.hidden_relay(&r.url)).cloned().collect();
-        let urls: Vec<String> = relays.iter().map(|r| r.url.clone()).collect();
-        let visible = self.is_visible(ui.ctx());
-        let (mut in_flight, _) = self.relay_probe.snapshot();
-        if visible && !urls.is_empty() {
-            let need_now = !self.relay_probe.active
-                || self.relay_probe.last_urls != urls
-                || (!in_flight && self.relay_probe.last_started.is_none_or(|t| t.elapsed() >= RELAY_PROBE_INTERVAL));
-            if need_now {
-                self.relay_probe.start_wave(ui.ctx(), &urls);
-            } else if !in_flight && let Some(t) = self.relay_probe.last_started {
-                ui.ctx().request_repaint_after(RELAY_PROBE_INTERVAL.saturating_sub(t.elapsed()));
-            }
-            in_flight = self.relay_probe.snapshot().0;
-        } else {
-            self.relay_probe.stop();
-            in_flight = false;
-        }
+        // The node probes the relays every few seconds; 重新测速 asks it to now.
+        let probing = self.relay_probe_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
 
         let mut manual_refresh = false;
         section_head_with(
@@ -3195,11 +3034,11 @@ impl App {
                 "Used when direct P2P fails; without a primary, each connection takes the fastest",
             )),
             |ui| {
-                if urls.is_empty() {
+                if relays.is_empty() {
                     return;
                 }
                 let tip = tr("重新测速", "Re-test latency");
-                if in_flight {
+                if probing {
                     let (rect, r) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, false, tip));
                     glyph(ui.painter(), rect.center(), ic::REFRESH, 13.0, FAINT);
@@ -3212,10 +3051,10 @@ impl App {
                 }
             },
         );
-        if manual_refresh && visible && !urls.is_empty() && !in_flight {
-            self.relay_probe.start_wave(ui.ctx(), &urls);
+        if manual_refresh && !relays.is_empty() && !probing {
+            self.relay_probe_at = Some(Instant::now());
+            self.b.act("relay-probe");
         }
-        let (_, probe_results) = self.relay_probe.snapshot();
         let relay_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Relays);
         let relay_resp = group_highlighted(ui, relay_hi, |ui| {
             for (i, r) in relays.iter().enumerate() {
@@ -3233,20 +3072,15 @@ impl App {
                     "fail" => (tr("连接失败", "Connection failed").into(), AMBER),
                     _ => (tr("正在连接…", "Connecting…").into(), GONE),
                 };
-                let desc_suffix = match probe_results.get(&r.url).copied() {
-                    Some(ProbeState::Probing) | None => Some((tr(" · 测速中…", " · Testing…").to_string(), DIM)),
-                    Some(ProbeState::Ok(d)) => {
-                        let ms = d.as_millis().max(1);
+                let desc_suffix = match r.rtt_ms {
+                    Some(ms) => {
+                        let ms = ms.max(1);
                         let sc = if ms >= 200 { AMBER_TEXT } else { DIM };
                         Some((format!(" · {ms} ms"), sc))
                     }
-                    Some(ProbeState::Fail) => {
-                        if r.state == "fail" {
-                            None
-                        } else {
-                            Some((tr(" · 超时", " · Timed out").to_string(), AMBER_TEXT))
-                        }
-                    }
+                    None if r.state == "wait" => Some((tr(" · 测速中…", " · Testing…").to_string(), DIM)),
+                    None if matches!(r.state.as_str(), "down" | "pdown") => Some((tr(" · 超时", " · Timed out").to_string(), AMBER_TEXT)),
+                    None => None,
                 };
                 let host = host_of(&r.url);
                 let (mut remove, mut pick, mut unpick) = (false, false, false);
@@ -3710,18 +3544,23 @@ impl App {
     /// few seconds (longer with 撤回, the clock stopped while the pointer is
     /// on one), and slide out; the ones below move up.
     fn toasts(&mut self, ctx: &egui::Context, area: Rect) {
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
-        self.last_frame = now;
         if self.toasts.is_empty() {
             return;
         }
-        ctx.request_repaint();
+        let now = Instant::now();
+        // Repaint at full rate only while sliding; a still toast wakes when its time is up.
+        let mut animating = false;
+        let mut next_due: Option<Duration> = None;
         let max_text = (area.width() - 180.0).clamp(80.0, 420.0);
         let mut y = area.top() + 14.0;
         let mut undone = Vec::new();
         for t in &mut self.toasts {
-            let enter = easing::cubic_out((t.born.elapsed().as_secs_f32() / TOAST_IN).min(1.0));
+            // Frames come at least once a second while shown; a longer gap was minimized.
+            let dt = now.saturating_duration_since(t.last_tick).as_secs_f32().min(1.0);
+            t.last_tick = now;
+            let enter_t = t.born.elapsed().as_secs_f32() / TOAST_IN;
+            animating |= enter_t < 1.0 || t.closing.is_some();
+            let enter = easing::cubic_out(enter_t.min(1.0));
             let exit = t.closing.map_or(0.0, |c| easing::cubic_in((c.elapsed().as_secs_f32() / TOAST_OUT).min(1.0)));
             let ty = ctx.animate_value_with_time(Id::new(("toast-y", t.id)), y, 0.22);
             let pos = pos2(area.center().x, ty - 10.0 * (1.0 - enter) - 10.0 * exit);
@@ -3760,9 +3599,12 @@ impl App {
                 });
             let hovered = r.response.contains_pointer();
             if t.closing.is_none() {
-                if !hovered {
+                // Frames come with pointer moves: the pointer on it at the last
+                // frame stayed until this one.
+                if !t.hovered {
                     t.shown += dt;
                 }
+                t.hovered = hovered;
                 if undo {
                     t.acted = true;
                     if let Some(id) = t.undo.take() {
@@ -3771,6 +3613,10 @@ impl App {
                 }
                 if close || undo || t.shown >= t.life {
                     t.closing = Some(now);
+                    animating = true;
+                } else if !hovered {
+                    let rem = Duration::from_secs_f32(t.life - t.shown);
+                    next_due = Some(next_due.map_or(rem, |m| m.min(rem)));
                 }
             }
             y += (r.response.rect.height() + 8.0) * (1.0 - exit);
@@ -3792,6 +3638,11 @@ impl App {
         });
         for id in gone {
             self.b.commit_undoable(id);
+        }
+        if animating {
+            ctx.request_repaint();
+        } else if let Some(d) = next_due {
+            ctx.request_repaint_after(d);
         }
     }
 }

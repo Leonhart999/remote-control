@@ -88,6 +88,9 @@ impl Clients {
             dashmap::Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
                 let old_client = std::mem::replace(&mut state.active, client);
+                if let Some(hub) = self.0.udp_hub.get() {
+                    hub.deactivate_endpoint(endpoint_id, old_client.connection_id());
+                }
                 debug!(
                     remote_endpoint = %endpoint_id.fmt_short(),
                     "multiple connections found, deactivating old connection",

@@ -1640,9 +1640,10 @@ async fn stats_loop(
             continue;
         }
         let conn = sh.active_conn.lock().unwrap().clone();
-        // The task waiting on `closed()` shows why and closes the window.
-        if conn.close_reason().is_some() {
-            if is_handoff_close(&conn) {
+        // The task waiting on `closed()` shows why and closes the window, or
+        // rejoins: then keep going even if it has not set `reconnecting` yet.
+        if let Some(reason) = conn.close_reason() {
+            if rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() {
                 continue;
             }
             return Ok(());

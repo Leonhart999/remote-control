@@ -26,19 +26,15 @@ use windows::{
             GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
         UI::{
-            Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_EditControlTypeId, UIA_ValuePatternId,
-            },
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
                 CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSORINFO, CreateIconIndirect, DI_NORMAL, DrawIconEx,
-                GUITHREADINFO, GetCursorInfo, GetGUIThreadInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, IDC_CROSS,
+                GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, IDC_CROSS,
                 IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
                 SM_CXCURSOR,
             },
@@ -106,8 +102,8 @@ impl CursorImage {
             && self.mask.len() == Self::stride(self.width) * self.mask_rows()
     }
 
-    /// Converts either a color or monochrome cursor into top-down 32-bit BGRA pixels
-    /// suitable for alpha-blended D3D11 overlay rendering.
+    /// Converts either a color or monochrome cursor into top-down premultiplied
+    /// 32-bit BGRA pixels for the D3D11 overlay (blended with `ONE`, see `torgb`).
     pub fn to_bgra(&self) -> Vec<u8> {
         let (w, h) = (self.width as usize, self.height as usize);
         let stride = Self::stride(self.width);
@@ -123,7 +119,19 @@ impl CursorImage {
                 for y in 0..h {
                     for x in 0..w {
                         let i = (y * w + x) * 4;
-                        out[i + 3] = if bit(y, x) { 0 } else { 255 };
+                        if bit(y, x) {
+                            out[i..i + 4].fill(0);
+                        } else {
+                            out[i + 3] = 255;
+                        }
+                    }
+                }
+            } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+                // A color above its alpha: straight alpha, premultiply it.
+                for px in out.chunks_exact_mut(4) {
+                    let a = px[3] as u16;
+                    for c in &mut px[..3] {
+                        *c = ((*c as u16 * a + 127) / 255) as u8;
                     }
                 }
             }
@@ -583,7 +591,8 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     let mut repeats = 0u32;
     let mut follow_failed = 0u64;
     while !sh.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(POLL);
+        // Nothing to show while the viewer is in the background: look less often.
+        std::thread::sleep(if sh.viewer_away.load(Ordering::Relaxed) { Duration::from_millis(250) } else { POLL });
         poll_ticks = poll_ticks.wrapping_add(1);
         if poll_ticks.is_multiple_of(50) {
             base_size = read_console_cursor_base_size();
@@ -716,67 +725,6 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         }
     }
     log!("cursor watch stopped: {shapes_sent} shapes sent, {repeats} repeats sent as ids");
-}
-
-/// Returns the foreground thread's active Win32 caret `(hwnd, left, top)` if present.
-pub fn caret_snapshot() -> Option<(isize, i32, i32)> {
-    let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    unsafe {
-        if GetGUIThreadInfo(0, &mut gti).is_err() {
-            return None;
-        }
-    }
-    if !gti.hwndCaret.is_invalid()
-        && (gti.rcCaret.right > gti.rcCaret.left || gti.rcCaret.bottom > gti.rcCaret.top)
-    {
-        Some((gti.hwndCaret.0 as isize, gti.rcCaret.left, gti.rcCaret.top))
-    } else {
-        None
-    }
-}
-
-/// Checks via UI Automation whether the currently focused control is an editable
-/// text field (covers Chrome/Electron/Edge/WeChat inputs even when Windows
-/// hides the mouse cursor during Touch input).
-pub fn is_uia_editable_now() -> bool {
-    use std::cell::RefCell;
-    use windows::core::Interface;
-
-    thread_local! {
-        static UIA_AUTO: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
-    }
-
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let auto: Option<IUIAutomation> = UIA_AUTO.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        if borrow.is_none() {
-            *borrow = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
-        }
-        borrow.clone()
-    });
-    let Some(auto) = auto else {
-        return false;
-    };
-    let Ok(elem) = (unsafe { auto.GetFocusedElement() }) else {
-        return false;
-    };
-    if let Ok(enabled) = unsafe { elem.CurrentIsEnabled() }
-        && !enabled.as_bool()
-    {
-        return false;
-    }
-    if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }
-        && let Ok(vp) = unk.cast::<IUIAutomationValuePattern>()
-        && let Ok(ro) = unsafe { vp.CurrentIsReadOnly() }
-    {
-        return !ro.as_bool();
-    }
-    if let Ok(ct) = unsafe { elem.CurrentControlType() }
-        && ct == UIA_EditControlTypeId
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]

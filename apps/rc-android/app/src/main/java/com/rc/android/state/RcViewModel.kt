@@ -25,6 +25,7 @@ import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.NetworkCheckItem
@@ -70,6 +71,12 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
     val ui: StateFlow<RcUiState> = _ui.asStateFlow()
 
+    // Updated at 4–60 Hz, so they live outside [ui]: only the views showing them recompose.
+    private val _liveStats = MutableStateFlow(LiveStats())
+    val liveStats: StateFlow<LiveStats> = _liveStats.asStateFlow()
+    private val _hostCursor = MutableStateFlow(HostCursor())
+    val hostCursor: StateFlow<HostCursor> = _hostCursor.asStateFlow()
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "rc-ui-io").apply { isDaemon = true }
@@ -81,6 +88,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** Serializes audio control JNI calls so rapid volume drags and option taps stay ordered. */
     private val audioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-audio-ctrl").apply { isDaemon = true }
+    }
+    /** Decodes icon/thumbnail PNGs: the native thread that delivers them also forwards input. */
+    private val imageExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rc-image-decode").apply { isDaemon = true }
     }
 
     private val audioPlayer = AudioPlayer()
@@ -147,6 +158,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(quality = savedQuality, customName = customName, modelName = modelName) }
         val deviceName = customName.ifEmpty { modelName }
         val broadcasts = collectBroadcastAddresses(appCtx)
+        val subnets = collectLocalSubnets(appCtx)
         ioExecutor.execute {
             val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
             if (err.isNotEmpty()) {
@@ -161,6 +173,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             if (broadcasts.isNotEmpty()) {
                 RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
             }
+            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
             RcNative.nativeTriggerScan()
         }
         watchNetwork(appCtx)
@@ -233,9 +246,11 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (key == lastNetworkKey) return
         lastNetworkKey = key
         val broadcasts = collectBroadcastAddresses(ctx)
+        val subnets = collectLocalSubnets(ctx)
         ioExecutor.execute {
             // Empty too: the old Wi-Fi's broadcast address is no use on mobile data.
             RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
+            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
             RcNative.nativeNetworkChanged()
         }
     }
@@ -268,8 +283,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun onForeground(context: Context) {
         appInForeground = true
         val broadcasts = collectBroadcastAddresses(context.applicationContext)
+        val subnets = collectLocalSubnets(context.applicationContext)
         lifecycleExecutor.execute {
             RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
+            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
             RcNative.nativeOnForeground()
         }
     }
@@ -442,7 +459,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 noDisplayDismissed = false,
                 appIcons = emptyMap(),
                 windowThumbs = emptyMap(),
-                liveStats = LiveStats(),
                 hintCode = 0,
                 hintMessage = "",
                 hasFirstFrame = false,
@@ -451,13 +467,10 @@ class RcViewModel : ViewModel(), NativeCallback {
                 currentCursorId = 0,
                 cursorVisible = true,
                 cursorMetaKind = 0,
-                hostCursorVisible = false,
-                hostCursorNormX = 0.5f,
-                hostCursorNormY = 0.5f,
-                remoteEditable = false,
-                remoteEditableTick = 0L,
             )
         }
+        _liveStats.value = LiveStats()
+        _hostCursor.value = HostCursor()
         val initRelayOnly = _ui.value.quality.relayOnly
         ioExecutor.execute {
             val err = RcNative.nativeConnect(
@@ -554,7 +567,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 noDisplayDismissed = false,
                 appIcons = emptyMap(),
                 windowThumbs = emptyMap(),
-                liveStats = LiveStats(),
                 hintCode = 0,
                 hintMessage = "",
                 hasFirstFrame = false,
@@ -563,13 +575,10 @@ class RcViewModel : ViewModel(), NativeCallback {
                 currentCursorId = 0,
                 cursorVisible = true,
                 cursorMetaKind = 0,
-                hostCursorVisible = false,
-                hostCursorNormX = 0.5f,
-                hostCursorNormY = 0.5f,
-                remoteEditable = false,
-                remoteEditableTick = 0L,
             )
         }
+        _liveStats.value = LiveStats()
+        _hostCursor.value = HostCursor()
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
@@ -942,10 +951,13 @@ class RcViewModel : ViewModel(), NativeCallback {
             .apply()
     }
 
+    /** Local input moves the cursor: draw the phone's own until the computer reports again. */
+    private fun hideHostCursor() {
+        _hostCursor.update { it.copy(visible = false) }
+    }
+
     fun sendMouseMove(normX: Float, normY: Float) {
-        if (_ui.value.hostCursorVisible) {
-            _ui.update { it.copy(hostCursorVisible = false) }
-        }
+        hideHostCursor()
         val x = (normX.coerceIn(0f, 1f) * 65535f).toInt()
         val y = (normY.coerceIn(0f, 1f) * 65535f).toInt()
         RcNative.nativeSendMouseMove(x, y)
@@ -953,9 +965,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun sendMouseDelta(dx: Int, dy: Int) {
         if (dx != 0 || dy != 0) {
-            if (_ui.value.hostCursorVisible) {
-                _ui.update { it.copy(hostCursorVisible = false) }
-            }
+            hideHostCursor()
             RcNative.nativeSendMouseDelta(dx, dy)
         }
     }
@@ -965,9 +975,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun sendTouch(id: Int, phase: Int, normX: Float, normY: Float) {
-        if (_ui.value.hostCursorVisible) {
-            _ui.update { it.copy(hostCursorVisible = false) }
-        }
+        hideHostCursor()
         val x = (normX.coerceIn(0f, 1f) * 65535f).toInt()
         val y = (normY.coerceIn(0f, 1f) * 65535f).toInt()
         RcNative.nativeSendTouch(id, phase, x, y)
@@ -986,9 +994,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         tiltYDeg: Int = 0,
         flags: Int = 0,
     ) {
-        if (_ui.value.hostCursorVisible) {
-            _ui.update { it.copy(hostCursorVisible = false) }
-        }
+        hideHostCursor()
         val x = (normX.coerceIn(0f, 1f) * 65535f).toInt()
         val y = (normY.coerceIn(0f, 1f) * 65535f).toInt()
         val p = (pressure.coerceIn(0f, 1f) * 1024f).toInt()
@@ -999,13 +1005,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendWheel(delta, horizontal)
     }
 
+    // Input calls only queue a message: they run right here so keys, text and
+    // sticky-modifier releases reach the host in the order they were made.
     fun releaseAllInput() {
-        ioExecutor.execute { RcNative.nativeReleaseAll() }
+        RcNative.nativeReleaseAll()
     }
 
     fun sendText(text: String) {
         if (text.isNotEmpty()) {
-            ioExecutor.execute { RcNative.nativeSendText(text) }
+            RcNative.nativeSendText(text)
         }
     }
 
@@ -1014,19 +1022,15 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun tapKey(scan: Int) {
-        ioExecutor.execute {
-            RcNative.nativeSendKey(scan, true)
-            RcNative.nativeSendKey(scan, false)
-        }
+        RcNative.nativeSendKey(scan, true)
+        RcNative.nativeSendKey(scan, false)
     }
 
     fun tapChord(modScan: Int, keyScan: Int) {
-        ioExecutor.execute {
-            RcNative.nativeSendKey(modScan, true)
-            RcNative.nativeSendKey(keyScan, true)
-            RcNative.nativeSendKey(keyScan, false)
-            RcNative.nativeSendKey(modScan, false)
-        }
+        RcNative.nativeSendKey(modScan, true)
+        RcNative.nativeSendKey(keyScan, true)
+        RcNative.nativeSendKey(keyScan, false)
+        RcNative.nativeSendKey(modScan, false)
     }
 
     fun attachSurface(surface: Surface) {
@@ -1217,31 +1221,26 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onAppIcon(appKey: String, pngBytes: ByteArray) {
         if (pngBytes.isEmpty()) return
-        val bmp = runCatching {
-            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
-        }.getOrNull() ?: return
-        _ui.update { it.copy(appIcons = it.appIcons + (appKey to bmp)) }
+        imageExecutor.execute {
+            val bmp = runCatching {
+                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
+            }.getOrNull() ?: return@execute
+            _ui.update { it.copy(appIcons = it.appIcons + (appKey to bmp)) }
+        }
     }
 
     override fun onWindowThumb(hwnd: Long, pngBytes: ByteArray) {
         if (pngBytes.isEmpty()) return
-        val bmp = runCatching {
-            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
-        }.getOrNull() ?: return
-        _ui.update { it.copy(windowThumbs = it.windowThumbs + (hwnd to bmp)) }
+        imageExecutor.execute {
+            val bmp = runCatching {
+                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
+            }.getOrNull() ?: return@execute
+            _ui.update { it.copy(windowThumbs = it.windowThumbs + (hwnd to bmp)) }
+        }
     }
 
     override fun onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
-        _ui.update {
-            it.copy(
-                liveStats = LiveStats(
-                    fps = fps,
-                    kbps = kbps,
-                    rttMs = rttMs,
-                    pathKind = pathKind,
-                ),
-            )
-        }
+        _liveStats.value = LiveStats(fps = fps, kbps = kbps, rttMs = rttMs, pathKind = pathKind)
     }
 
     override fun onHint(code: Int, message: String) {
@@ -1323,22 +1322,11 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onCursorPos(visible: Boolean, x: Int, y: Int) {
-        _ui.update {
-            it.copy(
-                hostCursorVisible = visible,
-                hostCursorNormX = x.coerceIn(0, 65535) / 65535f,
-                hostCursorNormY = y.coerceIn(0, 65535) / 65535f,
-            )
-        }
-    }
-
-    override fun onTextFocus(editable: Boolean) {
-        _ui.update { st ->
-            st.copy(
-                remoteEditable = editable,
-                remoteEditableTick = if (editable) st.remoteEditableTick + 1L else st.remoteEditableTick,
-            )
-        }
+        _hostCursor.value = HostCursor(
+            visible = visible,
+            normX = x.coerceIn(0, 65535) / 65535f,
+            normY = y.coerceIn(0, 65535) / 65535f,
+        )
     }
 
     override fun onVdriverStatus(status: Int, error: String) {
@@ -1393,14 +1381,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         hostUs: Long,
         data: ByteArray,
     ) {
-        if (width > 0 && height > 0) {
-            val cur = _ui.value.streamMeta
-            if (cur.width != width || cur.height != height) {
-                _ui.update {
-                    it.copy(streamMeta = it.streamMeta.copy(width = width, height = height))
-                }
-            }
-        }
+        // The shown size follows the decoder (onOutputSizeChanged), not the
+        // packet, so a new monitor's aspect never stretches the old picture.
         decoder.submitFrame(codec, key, width, height, data)
     }
 
@@ -1456,6 +1438,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.shutdown()
         lifecycleExecutor.shutdown()
         audioExecutor.shutdown()
+        imageExecutor.shutdown()
     }
 
     private fun buildDeviceName(): String {
@@ -1627,6 +1610,18 @@ class RcViewModel : ViewModel(), NativeCallback {
             Log.w(TAG, "collectBroadcastAddresses error: ${e.message}")
         }
         return result.toList()
+    }
+
+    /** The active network's IPv4 addresses as "a.b.c.d/prefix": which LAN addresses can answer here. */
+    private fun collectLocalSubnets(context: Context): List<String> = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val props = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+        props?.linkAddresses.orEmpty()
+            .filter { it.address is Inet4Address }
+            .map { "${it.address.hostAddress}/${it.prefixLength}" }
+    } catch (e: Throwable) {
+        Log.w(TAG, "collectLocalSubnets error: ${e.message}")
+        emptyList()
     }
 
     companion object {

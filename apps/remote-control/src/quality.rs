@@ -220,7 +220,12 @@ fn screen_of(m: HMONITOR) -> Screen {
     } else {
         100
     };
-    Screen { size, hz: if ok { dm.dmDisplayFrequency.min(1000) as u16 } else { 0 }, dpi_percent }
+    let hz = if ok && dm.dmDisplayFrequency > 1 {
+        crate::monitors::normalize_refresh_hz(dm.dmDisplayFrequency).min(1000)
+    } else {
+        0
+    };
+    Screen { size, hz, dpi_percent }
 }
 
 /// The saved choice for `device` (before connecting: its 线路).

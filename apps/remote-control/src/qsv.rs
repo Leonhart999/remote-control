@@ -74,6 +74,7 @@ const MFX_PICSTRUCT_PROGRESSIVE: u16 = 0x01;
 const MFX_CHROMAFORMAT_YUV420: u16 = 1;
 
 const MFX_RATECONTROL_CBR: u16 = 1;
+const MFX_RATECONTROL_VBR: u16 = 2;
 const MFX_RATECONTROL_CQP: u16 = 3;
 
 const MFX_TARGETUSAGE_BEST_QUALITY: u16 = 1;
@@ -843,16 +844,13 @@ unsafe extern "C" fn free_frames(pthis: MfxHdl, resp: *mut MfxFrameAllocResponse
 /// needs to change across `MFXVideoENCODE_Reset` calls.
 const BRC_MULT: u16 = 4;
 
-/// Rate buffer, in frames at the starting bitrate. With one frame the encoder
-/// spends a few percent of each frame's budget and never sharpens a still
-/// picture past its key frame's quality: Arc HEVC, 2880x1920 text, 33 Mbps at
-/// 120 fps (2026-11-24): 30 dB for good, so a picture stays blocky after every
-/// key frame (connecting, another resolution) until its parts are redrawn.
-/// Four frames: 39 dB within 1.3 s, scrolling 34 dB to 39, key frames the
-/// same size, and the frames right after a bitrate cut smaller (at most 1.9
-/// times their budget instead of 6), with no encoder errors on changing the
-/// bitrate every frame.
-const VBV_FRAMES: f64 = 4.0;
+/// Rate buffer, in frames at the starting bitrate. Small buffers (1–4 frames)
+/// combined with strict CBR/LowDelayBRC starve Tiger Lake UHD HEVC VDENC down
+/// to ~9% of its bitrate budget (~43 KB 4K keyframes, ~32 dB PSNR, severe 32x32
+/// chroma quantization blocks and dead still-frame refining), whereas 20 frames
+/// (~0.33 s at 60 fps) raises ROG Tiger Lake HEVC by +9 dB (32.8 -> 41.8 dB)
+/// and Arc HEVC by +3 dB while encoding faster.
+const VBV_FRAMES: f64 = 20.0;
 
 pub struct QsvEncoder {
     api: &'static VplApi,
@@ -1033,10 +1031,14 @@ impl QsvEncoder {
             let vbv_frames = opts.vbv_frames.unwrap_or(VBV_FRAMES);
             let target_usage = match opts.speed {
                 None => {
-                    if fps <= 60 {
-                        MFX_TARGETUSAGE_BALANCED
-                    } else {
+                    // TU=4 (BALANCED) on 11th-gen UHD iGPU takes 10-26 ms at 1440p/4K@60fps,
+                    // exceeding the 16.6 ms frame budget and triggering sync timeouts.
+                    // Switch to BEST_SPEED (TU=7) whenever pixel throughput exceeds 1080p@60.
+                    let pixels_per_sec = (width as u64) * (height as u64) * (fps as u64);
+                    if pixels_per_sec > 1920 * 1080 * 60 {
                         MFX_TARGETUSAGE_BEST_SPEED
+                    } else {
+                        MFX_TARGETUSAGE_BALANCED
                     }
                 }
                 Some(s) => (7 - (s.min(100) * 6 / 100) as u16).clamp(MFX_TARGETUSAGE_BEST_QUALITY, MFX_TARGETUSAGE_BEST_SPEED),
@@ -1073,8 +1075,7 @@ impl QsvEncoder {
                     buffer_id: MFX_EXTBUFF_CODING_OPTION3,
                     buffer_sz: size_of::<MfxExtCodingOption3>() as u32,
                 },
-                low_delay_brc: MFX_CODINGOPTION_ON,
-                scenario_info: MFX_SCENARIO_DISPLAY_REMOTING,
+                scenario_info: if opts.scenario_hint { MFX_SCENARIO_DISPLAY_REMOTING } else { 0 },
                 ..Default::default()
             });
 
@@ -1095,9 +1096,13 @@ impl QsvEncoder {
                     },
                     low_power: MFX_CODINGOPTION_ON,
                     target_usage,
-                    gop_pic_size: (fps * 60).min(u16::MAX as u32) as u16,
+                    gop_pic_size: u16::MAX,
                     gop_ref_dist: 1, // no B-frames
-                    idr_interval: 0,
+                    // Every I-frame an IDR: HEVC counts this differently from H.264.
+                    idr_interval: match opts.codec {
+                        Codec::Hevc => 1,
+                        Codec::H264 => 0,
+                    },
                     num_ref_frame: 1,
                     frame_info: MfxFrameInfo {
                         fourcc: MFX_FOURCC_NV12,
@@ -1150,8 +1155,15 @@ impl QsvEncoder {
 
             let lp = if params.mfx.low_power == MFX_CODINGOPTION_ON { "VDENC" } else { "VME" };
             let name = format!("Intel QSV {} ({lp}, oneVPL)", opts.codec.name());
+            let mult = params.mfx.brc_param_multiplier.max(1) as u32;
             crate::log!(
-                "encoder {name}: {width}x{height} (aligned {aligned_w}x{aligned_h}) @ {fps} fps, TU={target_usage}, init status={sts}, ready in {} ms",
+                "encoder {name}: {width}x{height} (aligned {aligned_w}x{aligned_h}) @ {fps} fps, TU={}, rc={}, target={}k max={}k buf={}KB init={}KB, init status={sts}, ready in {} ms",
+                params.mfx.target_usage,
+                params.mfx.rate_control_method,
+                params.mfx.target_kbps as u32 * mult,
+                params.mfx.max_kbps as u32 * mult,
+                params.mfx.buffer_size_in_kb as u32 * mult,
+                params.mfx.initial_delay_in_kb as u32 * mult,
                 t_start.elapsed().as_millis()
             );
 
@@ -1388,7 +1400,10 @@ fn apply_rate_params(params: &mut MfxVideoParam, bitrate_bps: u32, fps: u32, vbv
         let scaled_kbps = (kbps / mult).clamp(1, u16::MAX as u32) as u16;
         let buf_kb = ((bitrate_bps as f64 / 8.0 / fps.max(1) as f64 * vbv_frames) / 1000.0).ceil().max(8.0) as u32;
         let scaled_buf = (buf_kb / mult).clamp(2, u16::MAX as u32) as u16;
-        params.mfx.rate_control_method = MFX_RATECONTROL_CBR;
+        // Capped VBR (target == max) respects the bandwidth ceiling under motion
+        // while allowing still desktop frames to drop near 0 bytes instead of
+        // CBR-stuffing 49 KB/frame on QSV H.264 or starving keyframes on Tiger Lake HEVC.
+        params.mfx.rate_control_method = MFX_RATECONTROL_VBR;
         params.mfx.brc_param_multiplier = BRC_MULT;
         params.mfx.target_kbps = scaled_kbps;
         params.mfx.max_kbps = scaled_kbps;
@@ -1414,7 +1429,7 @@ mod tests {
     fn rate_params_scale_high_bitrates_without_u16_overflow() {
         let mut p = MfxVideoParam::default();
         apply_rate_params(&mut p, 80_000_000, 120, 1.0, false);
-        assert_eq!(p.mfx.rate_control_method, MFX_RATECONTROL_CBR);
+        assert_eq!(p.mfx.rate_control_method, MFX_RATECONTROL_VBR);
         assert_eq!(p.mfx.brc_param_multiplier, BRC_MULT);
         assert_eq!(p.mfx.target_kbps as u32 * p.mfx.brc_param_multiplier as u32, 80_000);
         assert_eq!(p.mfx.max_kbps, p.mfx.target_kbps);

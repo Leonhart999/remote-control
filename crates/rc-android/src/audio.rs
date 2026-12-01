@@ -6,20 +6,16 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
-use iroh::endpoint::{Connection, RecvStream};
-use rc_proto::proto::STREAM_AUDIO;
+use iroh::endpoint::RecvStream;
 use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
 use rusty_opus::OpusDecoder;
-use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError},
-    task::JoinSet,
-};
 
 use crate::session::Callback;
 
@@ -257,32 +253,9 @@ impl Decoder {
     }
 }
 
-/// Accepts unidirectional QUIC streams on `conn`, filtering for `STREAM_AUDIO`
-/// lossless PCM24 streams and forwarding packets to `tx`.
-pub async fn recv_lossless_uni(conn: Connection, tx: UnboundedSender<AudioPacket>) {
-    let mut readers = JoinSet::new();
-    loop {
-        let Ok(mut recv) = conn.accept_uni().await else {
-            break;
-        };
-        let tx = tx.clone();
-        readers.spawn(async move {
-            let mut kind = [0u8; 1];
-            if recv.read_exact(&mut kind).await.is_err() {
-                return;
-            }
-            if kind[0] != STREAM_AUDIO {
-                let _ = recv.stop(0u32.into());
-                return;
-            }
-            recv_lossless_stream(recv, tx).await;
-        });
-        while readers.try_join_next().is_some() {}
-    }
-    readers.abort_all();
-}
-
-async fn recv_lossless_stream(mut r: RecvStream, tx: UnboundedSender<AudioPacket>) {
+/// Reads the lossless PCM24 frames of one `STREAM_AUDIO` uni stream (its kind
+/// byte already read) and forwards them to `tx`.
+pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<AudioPacket>) {
     let mut len_buf = [0u8; 4];
     loop {
         if r.read_exact(&mut len_buf).await.is_err() {
@@ -358,10 +331,13 @@ impl JitterCtrl {
         self.target_ms() + Self::PLAYOUT_HEADROOM_MS
     }
 
+    /// Playback starts with `target_ms` of margin: `target_ms` after the first
+    /// packet, or as soon as enough packets are queued to cover it beyond the
+    /// one playing (a burst).
     fn prime_params(&self, frame_ms: u32) -> (usize, Duration) {
         let frame_ms = frame_ms.max(1);
-        let packets = (self.target_ms / frame_ms).max(1) as usize;
-        let timeout = Duration::from_millis(self.target_ms.max(20) as u64);
+        let packets = self.target_ms.div_ceil(frame_ms) as usize + 1;
+        let timeout = Duration::from_millis(self.target_ms as u64);
         (packets, timeout)
     }
 
@@ -382,24 +358,21 @@ impl JitterCtrl {
     }
 
     fn tick(&mut self, now: Instant) {
-        if self.target_ms <= Self::BASE_MS {
-            return;
-        }
         let Some(bumped) = self.last_bump else {
             return;
         };
-        if now.saturating_duration_since(bumped) < Self::STABLE_HOLD {
-            return;
-        }
-        let due = self
+        // By the clock (a step when the hold ends, then one per interval), so a
+        // worker that slept through a silence catches up when it wakes.
+        let mut due = self
             .last_decay
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::DECAY_INTERVAL);
-        if due {
+            .map_or(bumped + Self::STABLE_HOLD, |prev| prev + Self::DECAY_INTERVAL);
+        while self.target_ms > Self::BASE_MS && now >= due {
             self.target_ms = self
                 .target_ms
                 .saturating_sub(Self::DECAY_STEP_MS)
                 .max(Self::BASE_MS);
-            self.last_decay = Some(now);
+            self.last_decay = Some(due);
+            due += Self::DECAY_INTERVAL;
         }
     }
 
@@ -432,7 +405,7 @@ struct PendingPkt {
     payload: Bytes,
 }
 
-fn drain_rx(rx: &mut UnboundedReceiver<AudioPacket>) -> bool {
+fn drain_rx(rx: &Receiver<AudioPacket>) -> bool {
     loop {
         match rx.try_recv() {
             Ok(_) => {}
@@ -466,9 +439,9 @@ fn apply_gain_ramp(samples: &mut [f32], ch: usize, rate: u32, cur_gain: &mut f32
 
 /// Spawns the dedicated OS thread that consumes queued audio packets, decodes Opus / PCM24,
 /// applies adaptive jitter buffering / PLC / volume scaling, and delivers PCM16 LE chunks
-/// via `cb.on_audio_pcm`.
+/// via `cb.on_audio_pcm`. It ends with `stop` or once every sender of `rx` is gone.
 pub fn spawn_audio_worker(
-    rx: UnboundedReceiver<AudioPacket>,
+    rx: Receiver<AudioPacket>,
     runtime: Arc<AudioRuntime>,
     stop: Arc<AtomicBool>,
     cb: Arc<dyn Callback>,
@@ -482,7 +455,7 @@ pub fn spawn_audio_worker(
 }
 
 fn run_audio_worker(
-    mut rx: UnboundedReceiver<AudioPacket>,
+    rx: Receiver<AudioPacket>,
     runtime: Arc<AudioRuntime>,
     stop: Arc<AtomicBool>,
     cb: Arc<dyn Callback>,
@@ -510,6 +483,8 @@ fn run_audio_worker(
     let mut underrun_armed = false;
     let mut playout_end: Option<Instant> = None;
     let mut cur_gain: f32 = 0.0;
+    // A packet the wait at the end of the loop already took off the channel.
+    let mut next_pkt: Option<AudioPacket> = None;
 
     let reset_state = |pending: &mut BTreeMap<i64, PendingPkt>,
                        last_rx: &mut Option<(u16, i64)>,
@@ -551,7 +526,7 @@ fn run_audio_worker(
 
         let active = runtime.is_enabled() && !runtime.is_away();
         if !active {
-            if !drain_rx(&mut rx) {
+            if !drain_rx(&rx) {
                 break;
             }
             reset_state(
@@ -566,13 +541,22 @@ fn run_audio_worker(
                 &mut cur_gain,
                 &mut jitter,
             );
-            std::thread::sleep(Duration::from_millis(20));
+            // Nothing plays: sleep until the next packet (or the session's end);
+            // a packet carried over from before is dropped with the rest.
+            match rx.recv() {
+                Ok(pkt) => next_pkt = Some(pkt),
+                Err(_) => break,
+            }
             continue;
         }
 
         // Drain all incoming packets into the sequence-ordered reorder map.
         loop {
-            match rx.try_recv() {
+            let got = match next_pkt.take() {
+                Some(pkt) => Ok(pkt),
+                None => rx.try_recv(),
+            };
+            match got {
                 Ok(pkt) => {
                     let (pkt_codec, pkt_seq, pkt_ch, pkt_rate, pkt_payload, is_redundant) =
                         match pkt {
@@ -831,10 +815,38 @@ fn run_audio_worker(
             }
         }
 
-        let idle = pending.is_empty()
-            && playout_end.is_none_or(|t| t <= Instant::now())
-            && last_rx_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(if idle { 10 } else { 4 }));
+        // Sleep until the next packet or the next thing to do: room under the
+        // playout ceiling, the stream-pause checks above, or a 4 ms re-check while
+        // priming or waiting out a gap. Once the stream went quiet only a packet wakes it.
+        let now = Instant::now();
+        let ceiling = Duration::from_millis(playout_ceiling_ms as u64);
+        let wake_at = if !pending.is_empty() {
+            match playout_end {
+                Some(end) if primed && end > now + ceiling => Some(end - ceiling),
+                _ => Some(now + Duration::from_millis(4)),
+            }
+        } else if primed {
+            [
+                playout_end,
+                last_rx_at.map(|t| t + Duration::from_millis(120)),
+                last_rx_at.map(|t| t + Duration::from_millis(250)),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now)
+            .min()
+        } else {
+            None
+        };
+        let got = match wake_at {
+            Some(t) => rx.recv_timeout(t - now),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match got {
+            Ok(pkt) => next_pkt = Some(pkt),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -1014,7 +1026,7 @@ mod tests {
         let t0 = Instant::now();
         let mut jc = JitterCtrl::new();
         assert_eq!(jc.target_ms(), JitterCtrl::BASE_MS);
-        assert_eq!(jc.prime_params(20), (1, Duration::from_millis(20)));
+        assert_eq!(jc.prime_params(20), (2, Duration::from_millis(10)));
         assert_eq!(jc.max_pending(CODEC_OPUS), 5);
         assert_eq!(jc.max_pending(CODEC_PCM24), 10);
 
@@ -1024,6 +1036,8 @@ mod tests {
             jc.on_jitter_event(t0);
         }
         assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS);
+        // Rounds up: 45 ms of 20 ms frames is 3 packets, not 2.
+        assert_eq!(jc.prime_params(20), (4, Duration::from_millis(45)));
 
         // Decays after STABLE_HOLD (15s) by 5ms every 5s.
         jc.tick(t0 + Duration::from_secs(14));
@@ -1034,6 +1048,10 @@ mod tests {
         // Gap wait releases immediately on low buffer.
         assert!(jc.should_wait_gap(t0 + Duration::from_secs(16), 30));
         assert!(!jc.should_wait_gap(t0 + Duration::from_secs(16) + Duration::from_millis(2), 12));
+
+        // A late tick catches up on every step it slept through (20, 25 and 30 s).
+        jc.tick(t0 + Duration::from_secs(30));
+        assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS - 20);
     }
 
     #[test]

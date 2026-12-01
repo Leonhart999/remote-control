@@ -76,6 +76,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,6 +115,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.RcUiState
@@ -129,6 +131,7 @@ private data class DockAppGroup(
 @Composable
 fun HubScreen(
     state: RcUiState,
+    liveStats: State<LiveStats>,
     onBackToDevices: () -> Unit,
     onEnterFullscreen: () -> Unit,
     onFocusWindow: (RunningWindowItem) -> Unit,
@@ -219,6 +222,7 @@ fun HubScreen(
             if (sideBySide) {
                 WideHubTopBar(
                     state = state,
+                    liveStats = liveStats,
                     compact = compactBar,
                     showSpacesPill = showSpacesPill,
                     canCreateVirtual = canCreateVirtual,
@@ -231,6 +235,7 @@ fun HubScreen(
             } else {
                 PortraitHubTopBar(
                     state = state,
+                    liveStats = liveStats,
                     onBackToDevices = onBackToDevices,
                     onToggleOrientation = onToggleOrientation,
                 )
@@ -340,12 +345,13 @@ private val HUB_TV_RADIUS = 12.dp
 @Composable
 private fun PortraitHubTopBar(
     state: RcUiState,
+    liveStats: State<LiveStats>,
     onBackToDevices: () -> Unit,
     onToggleOrientation: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val devName = state.activeDevice?.name ?: "Windows"
-    val connStatus = formatConnectionStatus(state)
+    val connStatus = formatConnectionStatus(state, liveStats.value)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
     Box(
@@ -412,6 +418,7 @@ private fun PortraitHubTopBar(
 @Composable
 private fun WideHubTopBar(
     state: RcUiState,
+    liveStats: State<LiveStats>,
     compact: Boolean,
     showSpacesPill: Boolean,
     canCreateVirtual: Boolean,
@@ -423,7 +430,7 @@ private fun WideHubTopBar(
 ) {
     val c = RcThemeColors.current
     val devName = state.activeDevice?.name ?: "Windows"
-    val connStatus = formatConnectionStatus(state)
+    val connStatus = formatConnectionStatus(state, liveStats.value)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
     Row(
@@ -1386,8 +1393,7 @@ private fun appVisualFor(appKey: String): AppVisualStyle = when (appKey.lowercas
     else -> AppVisualStyle(Color(0xFF434752), Color(0xFF2A2D35), Icons.Rounded.WebAsset)
 }
 
-private fun formatConnectionStatus(state: RcUiState): String {
-    val stats = state.liveStats
+private fun formatConnectionStatus(state: RcUiState, stats: LiveStats): String {
     return when (state.sessionPhase) {
         SessionPhase.Connected -> buildString {
             val route = pathKindLabel(stats.pathKind)

@@ -434,6 +434,8 @@ struct ManagerInner {
     state: Mutex<State>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     stop: AtomicBool,
+    /// Wakes the watchdog when a display is added or on shutdown.
+    wake: std::sync::Condvar,
     watchdog: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -461,6 +463,7 @@ impl VirtualDisplayManager {
             }),
             on_change: Mutex::new(on_change),
             stop: AtomicBool::new(false),
+            wake: std::sync::Condvar::new(),
             watchdog: Mutex::new(None),
         });
         let mgr = Self { inner };
@@ -484,23 +487,25 @@ impl VirtualDisplayManager {
         let handle = thread::Builder::new()
             .name("vdisplay-watchdog".into())
             .spawn(move || {
-                while !mgr.inner.stop.load(Ordering::Relaxed) {
-                    let (has_any, expired_ids): (bool, Vec<String>) = {
-                        let st = mgr.inner.state.lock().unwrap();
-                        let now = Instant::now();
-                        let expired = st
-                            .displays
-                            .iter()
-                            .filter(|d| d.expires_at.is_some_and(|t| t <= now))
-                            .map(|d| d.id.clone())
-                            .collect();
-                        (!st.displays.is_empty(), expired)
-                    };
+                let inner = &mgr.inner;
+                let mut st = inner.state.lock().unwrap();
+                while !inner.stop.load(Ordering::Relaxed) {
+                    // No display to keep alive: sleep until one is added.
+                    if st.displays.is_empty() {
+                        st = inner.wake.wait(st).unwrap();
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let expired_ids: Vec<String> = st
+                        .displays
+                        .iter()
+                        .filter(|d| d.expires_at.is_some_and(|t| t <= now))
+                        .map(|d| d.id.clone())
+                        .collect();
+                    drop(st);
 
-                    if has_any {
-                        if let Err(e) = sudo_ping() {
-                            log!("vdisplay: watchdog ping failed: {e:#}");
-                        }
+                    if let Err(e) = sudo_ping() {
+                        log!("vdisplay: watchdog ping failed: {e:#}");
                     }
 
                     for id in expired_ids {
@@ -510,11 +515,9 @@ impl VirtualDisplayManager {
                         }
                     }
 
-                    for _ in 0..10 {
-                        if mgr.inner.stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(100));
+                    st = inner.state.lock().unwrap();
+                    if !inner.stop.load(Ordering::Relaxed) {
+                        st = inner.wake.wait_timeout(st, Duration::from_secs(1)).unwrap().0;
                     }
                 }
             })
@@ -696,6 +699,7 @@ impl VirtualDisplayManager {
             info.height,
             info.hz
         );
+        self.inner.wake.notify_all();
         self.notify();
         Ok(info)
     }
@@ -767,6 +771,7 @@ impl VirtualDisplayManager {
             info.hz,
             info.dpi_percent
         );
+        self.inner.wake.notify_all();
         self.notify();
         Ok(info)
     }
@@ -947,6 +952,10 @@ impl VirtualDisplayManager {
     /// while a real service stop lets the watchdog auto-clean after ~3 seconds.
     pub fn shutdown(&self, keep_persistent: bool) {
         self.inner.stop.store(true, Ordering::SeqCst);
+        // Taking the lock first means the watchdog is either before its stop
+        // check or already waiting, so the wakeup is not lost.
+        drop(self.inner.state.lock().unwrap());
+        self.inner.wake.notify_all();
         if let Some(h) = self.inner.watchdog.lock().unwrap().take() {
             let _ = h.join();
         }
@@ -1011,8 +1020,11 @@ fn attach_sudo_display(
 ) -> Result<AttachedDisplay> {
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
 
-    let mut path = wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3))
-        .ok_or_else(|| anyhow!("SudoVDA 虚拟屏未在系统显示路径中出现"))?;
+    let Some(mut path) = wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) else {
+        // Remove it, or the driver keeps an orphan display nobody tracks.
+        let _ = sudo_remove_display(guid);
+        bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+    };
 
     // Laptops often default a newly attached display to Clone mode: either same-adapter
     // (sharing DISPLAY1's GdiDeviceName) or cross-adapter (separate DISPLAYx with

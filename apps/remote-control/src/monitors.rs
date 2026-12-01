@@ -70,6 +70,23 @@ pub fn rotation_degrees(r: DXGI_MODE_ROTATION) -> u16 {
     }
 }
 
+/// The nominal rate for `dmDisplayFrequency`, which truncates 59.94 Hz to 59
+/// (and 119.88 to 119...): paced at 59, the stream dropped a frame every second.
+pub(crate) fn normalize_refresh_hz(raw: u32) -> u16 {
+    if raw <= 1 {
+        return 60;
+    }
+    match raw {
+        29 => 30,
+        59 => 60,
+        119 => 120,
+        143 => 144,
+        164 => 165,
+        239 => 240,
+        _ => raw.min(u16::MAX as u32) as u16,
+    }
+}
+
 fn query_refresh_hz(name: &str) -> u16 {
     let mut dm = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -77,8 +94,8 @@ fn query_refresh_hz(name: &str) -> u16 {
     };
     let ok = unsafe { EnumDisplaySettingsW(&HSTRING::from(name), ENUM_CURRENT_SETTINGS, &mut dm) }
         .as_bool();
-    if ok && dm.dmDisplayFrequency > 1 {
-        dm.dmDisplayFrequency.min(u16::MAX as u32) as u16
+    if ok {
+        normalize_refresh_hz(dm.dmDisplayFrequency)
     } else {
         60
     }
@@ -549,5 +566,19 @@ mod tests {
         assert_eq!(rotation_degrees(DXGI_MODE_ROTATION_UNSPECIFIED), 0);
         assert_eq!(rotation_degrees(DXGI_MODE_ROTATION_ROTATE90), 90);
         assert_eq!(rotation_degrees(DXGI_MODE_ROTATION_ROTATE270), 270);
+    }
+
+    #[test]
+    fn normalizes_ntsc_truncated_refresh_rates() {
+        assert_eq!(normalize_refresh_hz(0), 60);
+        assert_eq!(normalize_refresh_hz(1), 60);
+        assert_eq!(normalize_refresh_hz(29), 30);
+        assert_eq!(normalize_refresh_hz(59), 60);
+        assert_eq!(normalize_refresh_hz(119), 120);
+        assert_eq!(normalize_refresh_hz(143), 144);
+        assert_eq!(normalize_refresh_hz(164), 165);
+        assert_eq!(normalize_refresh_hz(239), 240);
+        assert_eq!(normalize_refresh_hz(60), 60);
+        assert_eq!(normalize_refresh_hz(144), 144);
     }
 }

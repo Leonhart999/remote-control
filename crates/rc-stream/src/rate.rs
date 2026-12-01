@@ -50,12 +50,14 @@ pub struct RateConfig {
     pub max_bps: f64,
     pub start_bps: f64,
     pub min_fec_pct: u32,
+    /// As much parity as data at most: at 30% random loss (cross-border UDP)
+    /// half as much still lost about one 20-shard frame in four.
     pub max_fec_pct: u32,
 }
 
 impl RateConfig {
     pub fn new(min_bps: f64, max_bps: f64) -> Self {
-        RateConfig { min_bps, max_bps, start_bps: max_bps, min_fec_pct: 10, max_fec_pct: 50 }
+        RateConfig { min_bps, max_bps, start_bps: max_bps, min_fec_pct: 10, max_fec_pct: 100 }
     }
 }
 
@@ -408,6 +410,12 @@ impl RateController {
         // hiccup, and the rate cut for it goes back at once.
         if retried && before.is_some_and(|l| got > l) {
             self.rate = self.rate.max(HEADROOM * got);
+        }
+        // Everything got through: the link carries that much, and the rate
+        // need not climb to it at `GROWTH` (after a slow relay gave way to a
+        // direct path, 4% per update took about 6 s from 2 to 20 Mbps).
+        if full && !queueing && !own_limited {
+            self.rate = self.rate.max(0.8 * HEADROOM * got);
         }
         self.rate = self.rate.min(self.top()).max(self.cfg.min_bps);
     }
@@ -1436,5 +1444,32 @@ mod tests {
         assert_eq!(c.burst_pct, 0.0);
         assert_eq!(c.run, 0.0);
         assert_eq!(c.unanswered, 0);
+    }
+
+    #[test]
+    fn high_loss_gets_up_to_as_much_parity_as_data() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 20.0 * MBPS), t);
+        for _ in 0..20 {
+            c.on_report(&Report { shards_expected: 100, shards_received: 72, frames_recovered: 4, ..Default::default() });
+        }
+        // 10 minimum + 3 x 28% loss.
+        assert_eq!(c.fec_pct(), 94);
+        for _ in 0..20 {
+            c.on_report(&Report { shards_expected: 100, shards_received: 60, ..Default::default() });
+        }
+        assert_eq!(c.fec_pct(), 100);
+    }
+
+    #[test]
+    fn a_full_probe_on_a_new_path_lifts_the_rate_at_once() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 60.0 * MBPS), t);
+        // A slow relay's rate, then a direct path.
+        c.rate = 2.0 * MBPS;
+        c.new_path();
+        c.probing = Some((1, 32.0 * MBPS, t));
+        c.on_probe(t, 1, 32.0 * MBPS, 32.0 * MBPS, false);
+        assert!((c.bitrate() - 0.8 * HEADROOM * 32.0 * MBPS).abs() < 1.0, "{}", c.bitrate());
     }
 }

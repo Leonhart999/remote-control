@@ -99,6 +99,8 @@ struct MfEncoder {
     seq_header: Vec<u8>,
     format: Codec,
     fps: u32,
+    vbv_frames: f64,
+    is_intel: bool,
     index: i64,
     key_next: bool,
     rate_changed: bool,
@@ -335,7 +337,7 @@ impl Encoder {
                 Err(e) => crate::log!("encoder ignores the rate buffer size: {e}"),
             }
             let _ = mf::set_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-            let _ = mf::set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, fps * 60);
+            let _ = mf::set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, u16::MAX as u32);
             let hint = |on: bool, key, v: u32| match on {
                 false => "not set",
                 true if mf::set_u32(&codec, key, v).is_ok() => "taken",
@@ -376,6 +378,8 @@ impl Encoder {
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             mft.SetOutputType(0, &out, 0).context("SetOutputType")?;
 
             let format = if yuv444 { MFVideoFormat_AYUV } else { MFVideoFormat_NV12 };
@@ -406,6 +410,8 @@ impl Encoder {
                 seq_header,
                 format: opts.codec,
                 fps,
+                vbv_frames,
+                is_intel: name.contains("Intel"),
                 index: 0,
                 key_next: true,
                 rate_changed: false,
@@ -437,7 +443,7 @@ impl Encoder {
                 let _ = mf::set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
                 let _ = mf::set_bool(c, &CODECAPI_AVLowLatencyMode, true);
                 let _ = mf::set_u32(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-                let _ = mf::set_u32(c, &CODECAPI_AVEncMPVGOPSize, fps.max(1) * 60);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncMPVGOPSize, u16::MAX as u32);
                 let _ = mf::set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
             }
 
@@ -450,6 +456,10 @@ impl Encoder {
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            let _ = out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             mft.SetOutputType(0, &out, 0).context("SetOutputType (software H.264)")?;
 
             let input = (0..)
@@ -506,6 +516,16 @@ impl Encoder {
                 if mf::set_u32(&m.codec, &CODECAPI_AVEncCommonMeanBitRate, bps).is_ok() {
                     self.bitrate = bps;
                     m.rate_changed = true;
+                    // The rate buffer is in frames at the bitrate: one frame at a
+                    // 2 Mbps start would hold a link grown to 30 Mbps to ~4 KB a frame.
+                    // Intel's is half a second or more (`default_vbv_frames`).
+                    if !m.is_intel {
+                        let _ = mf::set_u32(
+                            &m.codec,
+                            &CODECAPI_AVEncCommonBufferSize,
+                            vbv_bits(bps, m.fps, m.vbv_frames, false),
+                        );
+                    }
                 }
             }
             Backend::SwMf(s) => {

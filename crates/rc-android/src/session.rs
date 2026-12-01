@@ -20,7 +20,8 @@ use rc_proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE,
-        HINT_UAC, Msg, Quality, THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL, read_msg,
+        HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, THROTTLE_AWAY, VdisplayHello,
+        WIN_WATCH_FULL, read_msg,
     },
     reorder::{
         CHECK_EVERY, Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder,
@@ -62,7 +63,6 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_hidden(&self);
     fn on_cursor_meta(&self, kind: i32);
     fn on_cursor_pos(&self, visible: bool, x: i32, y: i32);
-    fn on_text_focus(&self, editable: bool);
     fn on_vdriver_status(&self, status: i32, error: &str);
     fn on_vdisplay_error(&self, message: &str);
     fn on_vdisplay_pref(&self, pref_json: &str);
@@ -132,6 +132,10 @@ struct SessionViewState {
     watch_windows: u8,
 }
 
+/// The computer's direct addresses, the own relays and the computer's relays,
+/// read again at each dial (they change with the network).
+pub type PeerCandidates = Arc<dyn Fn() -> (Vec<SocketAddr>, Vec<RelayUrl>, Vec<RelayUrl>) + Send + Sync>;
+
 pub struct ActiveSession {
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     route_tx: mpsc::UnboundedSender<bool>,
@@ -155,9 +159,7 @@ impl ActiveSession {
     pub fn start(
         device_secret: SecretKey,
         target: EndpointId,
-        addrs: Vec<SocketAddr>,
-        own_relays: Vec<RelayUrl>,
-        extra_relays: Vec<RelayUrl>,
+        candidates: PeerCandidates,
         fit_w: u16,
         fit_h: u16,
         fps: u8,
@@ -197,9 +199,7 @@ impl ActiveSession {
                 device_secret,
                 session_key: SecretKey::generate(),
                 target,
-                addrs,
-                own_relays,
-                extra_relays,
+                candidates,
                 view_state: view_state.clone(),
                 lobby,
                 vdisplay,
@@ -345,9 +345,7 @@ struct Peer {
     /// end the stale one.
     session_key: SecretKey,
     target: EndpointId,
-    addrs: Vec<SocketAddr>,
-    own_relays: Vec<RelayUrl>,
-    extra_relays: Vec<RelayUrl>,
+    candidates: PeerCandidates,
     view_state: Arc<Mutex<SessionViewState>>,
     lobby: LobbyEndpoint,
     vdisplay: VdisplayHook,
@@ -412,11 +410,12 @@ impl Peer {
         if !relay_only && let Some(ep) = (self.lobby)() {
             return Ok(Line { ep, shared: true, proof: String::new(), relay_only });
         }
+        let (_, own_relays, extra_relays) = (self.candidates)();
         let proof = DeviceProof::issue(&self.device_secret, self.session_key.public(), unix_now() + 86_400).encode();
         let ep = net_util::create_session_endpoint(
             self.session_key.clone(),
-            &self.own_relays,
-            &self.extra_relays,
+            &own_relays,
+            &extra_relays,
             relay_only,
             &proof,
         )
@@ -445,7 +444,8 @@ impl Peer {
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
     async fn dial(&self, line: &Line, limit: Duration) -> Result<(Connection, SendStream, RecvStream), DialErr> {
-        let (own_relays, extra_relays) = (&self.own_relays, &self.extra_relays);
+        let (addrs, own_relays, extra_relays) = (self.candidates)();
+        let (own_relays, extra_relays) = (&own_relays, &extra_relays);
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
             (
                 Vec::new(),
@@ -468,7 +468,7 @@ impl Peer {
             if r.is_empty() {
                 r = net_util::public_relays();
             }
-            (self.addrs.clone(), r)
+            (addrs, r)
         };
 
         let ep = &line.ep;
@@ -677,7 +677,7 @@ struct ConnTasks {
     reader: tokio::task::JoinHandle<()>,
     pinger: tokio::task::JoinHandle<()>,
     video: tokio::task::JoinHandle<()>,
-    audio_uni: tokio::task::JoinHandle<()>,
+    uni_tasks: tokio::task::JoinHandle<()>,
 }
 
 impl ConnTasks {
@@ -686,7 +686,7 @@ impl ConnTasks {
         self.reader.abort();
         self.pinger.abort();
         self.video.abort();
-        self.audio_uni.abort();
+        self.uni_tasks.abort();
     }
 }
 
@@ -770,6 +770,39 @@ impl Drop for FrameQueueCloseGuard {
     }
 }
 
+/// The host's one-way streams, each opened with its kind: lossless audio
+/// (`STREAM_AUDIO`) or messages kept off the control stream (`STREAM_AUX`),
+/// which go where the control stream's go.
+async fn accept_uni_loop(
+    conn: Connection,
+    audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
+    aux_in_tx: mpsc::UnboundedSender<Msg>,
+) {
+    let mut children = tokio::task::JoinSet::new();
+    while let Ok(mut recv) = conn.accept_uni().await {
+        while children.try_join_next().is_some() {}
+        let audio_tx = audio_tx.clone();
+        let aux_in_tx = aux_in_tx.clone();
+        children.spawn(async move {
+            let mut kind = [0u8; 1];
+            if recv.read_exact(&mut kind).await.is_err() {
+                return;
+            }
+            match kind[0] {
+                STREAM_AUDIO => crate::audio::recv_lossless_stream(recv, audio_tx).await,
+                STREAM_AUX => {
+                    while let Ok(msg) = read_msg(&mut recv).await {
+                        if aux_in_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_conn_tasks(
     conn: &Connection,
@@ -778,11 +811,12 @@ fn spawn_conn_tasks(
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     host_resends: &Arc<AtomicBool>,
     frame_q: &Arc<FrameQueue>,
-    audio_tx: &mpsc::UnboundedSender<crate::audio::AudioPacket>,
+    audio_tx: &std::sync::mpsc::Sender<crate::audio::AudioPacket>,
     away: &Arc<AtomicBool>,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
+    let aux_in_tx = inbound_tx.clone();
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -845,9 +879,10 @@ fn spawn_conn_tasks(
         audio_tx.clone(),
     ));
 
-    let audio_uni = tokio::spawn(crate::audio::recv_lossless_uni(
+    let uni_tasks = tokio::spawn(accept_uni_loop(
         conn.clone(),
         audio_tx.clone(),
+        aux_in_tx,
     ));
 
     ConnTasks {
@@ -858,7 +893,7 @@ fn spawn_conn_tasks(
         reader,
         pinger,
         video,
-        audio_uni,
+        uni_tasks,
     }
 }
 
@@ -877,7 +912,8 @@ async fn run_session(
 ) {
     cb.on_session_state("connecting", "正在连接电脑…");
 
-    let can_relay_only = net_util::has_self_hosted_relay(&peer.own_relays, &peer.extra_relays);
+    let (_, init_own, init_extra) = (peer.candidates)();
+    let can_relay_only = net_util::has_self_hosted_relay(&init_own, &init_extra);
     let cur_relay_only = initial_relay_only && can_relay_only;
     if initial_relay_only && !can_relay_only {
         cb.on_route_changed(false);
@@ -947,7 +983,7 @@ async fn run_session(
         .ok();
 
     // Dedicated OS audio decode/jitter/output worker so JNI/AudioTrack never stalls QUIC.
-    let (audio_tx, audio_rx) = mpsc::unbounded_channel::<crate::audio::AudioPacket>();
+    let (audio_tx, audio_rx) = std::sync::mpsc::channel::<crate::audio::AudioPacket>();
     crate::audio::spawn_audio_worker(
         audio_rx,
         peer.audio.runtime.clone(),
@@ -1263,9 +1299,6 @@ async fn run_session(
                 Msg::CursorPos { visible, x, y } => {
                     cb.on_cursor_pos(visible, x as i32, y as i32);
                 }
-                Msg::TextFocus { editable } => {
-                    cb.on_text_focus(editable);
-                }
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     cb.on_vdriver_status(status as i32, &error);
                 }
@@ -1450,25 +1483,29 @@ async fn run_video_rx(
     ctrl: mpsc::UnboundedSender<Msg>,
     host_resends: Arc<AtomicBool>,
     frame_q: Arc<FrameQueue>,
-    audio_tx: mpsc::UnboundedSender<crate::audio::AudioPacket>,
+    audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
 ) {
     let mut asm = Assembler::new(FRAME_LINGER);
     let mut ro = Reorder::default();
     let mut tick = tokio::time::interval(REPORT_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut check = tokio::time::interval(CHECK_EVERY);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut recent_acked = VecDeque::<u32>::with_capacity(64);
+    // Video and probe datagram bytes received so far: what the host counts as
+    // sent while it probes (audio is not counted there).
     let mut total = 0u64;
     let mut probe: Option<(u16, Instant, u64, Instant, u64)> = None;
     let mut probe_again: Option<ProbeResult> = None;
-    let mut last_drop_rekey: Option<Instant> = None;
 
     loop {
+        // Both timers stop while there is nothing to look for or report.
+        let busy = ro.busy();
+        let reporting = busy || asm.has_partials() || probe.is_some() || probe_again.is_some();
         tokio::select! {
             d = conn.read_datagram() => {
                 let Ok(d) = d else { return };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                    total += d.len() as u64;
                     if let Some(frames) = crate::audio::decode_audio_datagram(&d) {
                         for f in frames {
                             let _ = audio_tx.send(crate::audio::AudioPacket::Opus {
@@ -1530,9 +1567,10 @@ async fn run_video_rx(
                     .encode(),
                 ));
                 let Some((header, body)) = FrameHeader::parse(&c.data) else { continue };
+                let body_at = c.data.len() - body.len();
                 let delivered = Delivered {
                     header,
-                    data: body.to_vec(),
+                    data: bytes::Bytes::from(c.data).slice(body_at..),
                     complete_at: now,
                     frame: c.frame,
                 };
@@ -1540,16 +1578,17 @@ async fn run_video_rx(
                     match frame_q.push(f) {
                         FramePush::Queued => {}
                         FramePush::DroppedPFrame => {
-                            if last_drop_rekey.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
-                                last_drop_rekey = Some(now);
+                            // The frames after it cannot be decoded either.
+                            if ro.mark_need_key(now) {
                                 let _ = ctrl.send(Msg::RequestKeyframe);
                             }
+                            break;
                         }
                         FramePush::Closed => return,
                     }
                 }
             }
-            _ = check.tick() => {
+            _ = check.tick(), if busy => {
                 let now = Instant::now();
                 ro.resend = host_resends.load(Ordering::Relaxed);
                 for f in ro.resends(now) {
@@ -1561,7 +1600,7 @@ async fn run_video_rx(
                     let _ = ctrl.send(Msg::RequestKeyframe);
                 }
             }
-            _ = tick.tick() => {
+            _ = tick.tick(), if reporting => {
                 let now = Instant::now();
                 let (_, rtt_ms) = net_util::selected_path(&conn);
                 ro.rtt = Duration::from_secs_f64(rtt_ms.max(0.0) / 1000.0);
@@ -1631,9 +1670,7 @@ mod tests {
             device_secret: SecretKey::generate(),
             session_key: SecretKey::generate(),
             target: SecretKey::generate().public(),
-            addrs: Vec::new(),
-            own_relays: Vec::new(),
-            extra_relays: Vec::new(),
+            candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
                 monitor_index: None,

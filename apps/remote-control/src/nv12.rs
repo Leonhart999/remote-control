@@ -103,10 +103,14 @@ float3 defringe_at(float3 ch[7], int j) {
 // Chroma (rgb - luma) for one source row at column x0, left-sited [1 2 1] downsample.
 float3 row_chroma(int x0, int y, int2 dims, bool hdr) {
     float3 ch[7];
+    float strongest = 0.0;
     [unroll] for (int k = 0; k < 7; k++) {
         float3 c = load_px(int2(x0 - 3 + k, y), dims, hdr);
         ch[k] = c - dot(c, LUMA_W);
+        strongest = max(strongest, dot(ch[k], ch[k]));
     }
+    // No strong chroma anywhere (most of a desktop): nothing to defringe.
+    if (strongest <= DEFRINGE_T2) return 0.25 * ch[2] + 0.5 * ch[3] + 0.25 * ch[4];
     return 0.25 * defringe_at(ch, 2) + 0.5 * defringe_at(ch, 3) + 0.25 * defringe_at(ch, 4);
 }
 
@@ -395,8 +399,8 @@ impl ToNv12 {
             let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
             dst_nv12.GetDesc(&mut dst_desc);
             if dst_desc.Width > self.out.0 || dst_desc.Height > self.out.1 {
-                // Pre-fill alignment padding with black (Y=0, UV=0.5) so edges stay dark instead of green.
-                gpu.ctx.ClearRenderTargetView(&rtv_y, &[0.0, 0.0, 0.0, 1.0]);
+                // Pre-fill alignment padding with black (Y=16, UV=128) so edges stay dark instead of green.
+                gpu.ctx.ClearRenderTargetView(&rtv_y, &[16.0 / 255.0, 0.0, 0.0, 1.0]);
                 gpu.ctx.ClearRenderTargetView(&rtv_uv, &[0.5, 0.5, 0.0, 1.0]);
             }
             Ok(Nv12Views { srv: srv.context("no srv")?, rtv_y, rtv_uv, downscale, hdr })

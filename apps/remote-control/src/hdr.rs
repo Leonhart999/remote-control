@@ -3,16 +3,20 @@
 
 use std::mem::size_of;
 
-use windows::Win32::{
-    Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+use windows::{
+    Win32::{
+        Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+            QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+        },
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+        Graphics::Dxgi::{Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIOutput1, IDXGIOutput6},
     },
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+    core::Interface,
 };
 
 /// HLSL helper matching [`hdr_scrgb_to_srgb`] 1-for-1 for D3D11 shaders.
@@ -71,11 +75,18 @@ impl DisplayHdrInfo {
 }
 
 /// Query Windows DisplayConfig for the HDR status and SDR white level of the
-/// active display matching `device_name` (e.g. `\\.\DISPLAY1`).
+/// active display matching `device_name` (e.g. `\\.\DISPLAY1`), which `output` drives.
 ///
 /// Never panics; returns [`DisplayHdrInfo::sdr()`] if any Win32 call fails or
 /// no active path matches `device_name`.
-pub fn query_display_hdr(device_name: &str) -> DisplayHdrInfo {
+pub fn query_display_hdr(device_name: &str, output: &IDXGIOutput1) -> DisplayHdrInfo {
+    // HDR only when the desktop goes out as HDR10: Windows 11 Auto Color
+    // Management sets `advancedColorEnabled` (below) on SDR displays too.
+    let hdr10 = unsafe { output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) }
+        .is_ok_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if !hdr10 {
+        return DisplayHdrInfo::sdr();
+    }
     let mut paths = Vec::<DISPLAYCONFIG_PATH_INFO>::new();
     let mut modes = Vec::<DISPLAYCONFIG_MODE_INFO>::new();
 

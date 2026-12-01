@@ -199,10 +199,18 @@ impl Store {
         ))
     }
 
+    /// Written to a temporary file and renamed over `store.json`, so the app
+    /// being killed mid-write never leaves an empty or cut-off store behind.
     pub fn save(&self) {
-        let store_path = self.dir.join("store.json");
-        if let Ok(json) = serde_json::to_string_pretty(&self.data) {
-            let _ = std::fs::write(store_path, json);
+        use std::io::Write;
+        let Ok(json) = serde_json::to_string_pretty(&self.data) else {
+            return;
+        };
+        let tmp = self.dir.join("store.json.tmp");
+        let written = std::fs::File::create(&tmp)
+            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()));
+        if written.is_ok() {
+            let _ = std::fs::rename(&tmp, self.dir.join("store.json"));
         }
     }
 
@@ -215,14 +223,14 @@ impl Store {
             .collect()
     }
 
-    /// One URL per self-hosted relay group (its first/preferred URL), matching
-    /// Windows `own_map`, so iroh never opens duplicate connections with the
-    /// same device key to a multi-URL relay.
-    pub fn own_relay_map_urls(&self) -> Vec<RelayUrl> {
-        self.data
-            .own_relays
+    /// One URL per self-hosted relay group, matching Windows `own_map`, so
+    /// iroh never opens duplicate connections with the same device key to a
+    /// multi-URL relay: the address `active` holds for it (see
+    /// [`active_url`]), else its first URL.
+    pub fn own_relay_map_urls(&self, active: &BTreeMap<String, RelayUrl>) -> Vec<RelayUrl> {
+        self.own_relay_groups()
             .iter()
-            .filter_map(|g| g.iter().find_map(|s| s.parse::<RelayUrl>().ok()))
+            .filter_map(|g| active_url(g, active))
             .collect()
     }
 
@@ -451,5 +459,52 @@ impl Store {
             self.save();
         }
         p
+    }
+}
+
+/// The address a self-hosted relay group `g` is used at: the one
+/// `fallback_loop` found answering (`active`, keyed by the group's first URL)
+/// while it is still in the group, else the first (matching Windows `active_url`).
+pub fn active_url(g: &[RelayUrl], active: &BTreeMap<String, RelayUrl>) -> Option<RelayUrl> {
+    let first = g.first()?;
+    match active.get(&first.to_string()) {
+        Some(u) if g.contains(u) => Some(u.clone()),
+        _ => Some(first.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_url_honors_override_in_group_only() {
+        let u_v6: RelayUrl = "https://[240e::1]:8443/".parse().unwrap();
+        let u_v4: RelayUrl = "https://1.2.3.4:8443/".parse().unwrap();
+        let u_stale: RelayUrl = "https://9.9.9.9:8443/".parse().unwrap();
+        let g = vec![u_v6.clone(), u_v4.clone()];
+        let mut active = BTreeMap::new();
+        assert_eq!(active_url(&g, &active), Some(u_v6.clone()));
+        active.insert(u_v6.to_string(), u_v4.clone());
+        assert_eq!(active_url(&g, &active), Some(u_v4));
+        active.insert(u_v6.to_string(), u_stale);
+        assert_eq!(active_url(&g, &active), Some(u_v6));
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_tmp_file() {
+        let dir = std::env::temp_dir().join(format!("rc_android_atomic_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let (_, mut store) = Store::load(&dir).unwrap();
+            let u: RelayUrl = "https://1.2.3.4:8443/".parse().unwrap();
+            store.add_own_relay(&[u]);
+            store.save();
+            assert!(!dir.join("store.json.tmp").exists());
+            assert!(dir.join("store.json").exists());
+        }
+        let (_, reloaded) = Store::load(&dir).unwrap();
+        assert_eq!(reloaded.own_relay_urls().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

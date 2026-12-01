@@ -61,7 +61,7 @@ const PROBE_DONE: Duration = Duration::from_millis(50);
 pub struct Delivered {
     pub header: FrameHeader,
     /// H.264 Annex B bytes.
-    pub data: Vec<u8>,
+    pub data: bytes::Bytes,
     pub complete_at: Instant,
     /// Frame number on the wire (for `trace`).
     pub frame: u32,
@@ -277,7 +277,19 @@ impl Reorder {
         out
     }
 
-    /// Call every `CHECK_EVERY`. True when a key frame should be requested now.
+    /// Whether `resends` or `tick` may have work before another shard comes:
+    /// a frame is incomplete or missing, or a key frame is awaited. Only
+    /// then do they need calling every `CHECK_EVERY`; a still screen sends
+    /// nothing, and a 250 Hz timer then only kept the CPU awake.
+    pub fn busy(&self) -> bool {
+        self.need_key
+            || !self.incomplete.is_empty()
+            || !self.pending.is_empty()
+            || !self.behind.is_empty()
+            || (self.next.is_none() && self.first_seen.is_some())
+    }
+
+    /// Call every `CHECK_EVERY` while `busy`. True when a key frame should be requested now.
     pub fn tick(&mut self, now: Instant) -> bool {
         if let Some(n) = self.next {
             self.incomplete.retain(|f, _| *f >= n);
@@ -401,6 +413,7 @@ pub async fn run(
     let mut asm = Assembler::new(FRAME_LINGER);
     let mut ro = Reorder::default();
     let mut tick = tokio::time::interval(REPORT_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut check = tokio::time::interval(CHECK_EVERY);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_first: Option<u32> = None;
@@ -408,17 +421,20 @@ pub async fn run(
     let mut prev_key_requests = 0u64;
     let mut prev_lost = 0u64;
     let mut prev_resends = (0u64, 0u64);
-    // Datagram bytes received so far, and the probe arriving: its number,
-    // first and last datagram's arrival and the count at each.
+    // Video and probe datagram bytes received so far (what the host counts
+    // as sent while it probes), and the probe arriving: its number, first
+    // and last datagram's arrival and the count at each.
     let mut total = 0u64;
     let mut probe: Option<(u16, Instant, u64, Instant, u64)> = None;
     let mut probe_again: Option<ProbeResult> = None;
     loop {
+        // Both timers stop while there is nothing to look for or report.
+        let busy = ro.busy();
+        let reporting = busy || asm.has_partials() || probe.is_some() || probe_again.is_some();
         tokio::select! {
             d = conn.read_datagram() => {
                 let Ok(d) = d else { return };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                    total += d.len() as u64;
                     if let Some(a) = &audio {
                         let _ = a.send(d);
                     }
@@ -483,6 +499,7 @@ pub async fn run(
                     &Ack { frame: c.frame, recovered: c.recovered, resent: c.resent, prev_mask }.encode(),
                 ));
                 let Some((header, body)) = FrameHeader::parse(&c.data) else { continue };
+                let body_at = c.data.len() - body.len();
                 if crate::trace::on() {
                     // Capture-to-send time on the host and the frame's size, so
                     // capture cadence and network jitter can be told apart.
@@ -495,7 +512,7 @@ pub async fn run(
                     k.bytes += c.data.len() as u64;
                     k.recovered += c.recovered as u64;
                 }
-                let d = Delivered { header, data: body.to_vec(), complete_at: now, frame: c.frame };
+                let d = Delivered { header, data: bytes::Bytes::from(c.data).slice(body_at..), complete_at: now, frame: c.frame };
                 for f in ro.push(c.frame, d, now) {
                     if !frames.push(f) {
                         return;
@@ -509,7 +526,7 @@ pub async fn run(
                     );
                 }
             }
-            _ = check.tick() => {
+            _ = check.tick(), if busy => {
                 let now = Instant::now();
                 ro.resend = HOST_RESENDS.load(Ordering::Relaxed);
                 for f in ro.resends(now) {
@@ -529,7 +546,7 @@ pub async fn run(
                     (false, false) => {}
                 }
             }
-            _ = tick.tick() => {
+            _ = tick.tick(), if reporting => {
                 let now = Instant::now();
                 ro.rtt = Duration::from_secs_f64(crate::net::selected_path(&conn).2.max(0.0) / 1000.0);
                 // Shards sent again must still find their frame.
@@ -586,7 +603,7 @@ mod tests {
     fn frame(key: bool) -> Delivered {
         Delivered {
             header: FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 64, host_us: 0 },
-            data: vec![],
+            data: bytes::Bytes::new(),
             complete_at: Instant::now(),
             frame: 0,
         }
@@ -790,5 +807,6 @@ mod tests {
         let out = r.push(12, frame(true), ms(140));
         assert_eq!(out.len(), 1);
         assert_eq!(r.resend_saved, 1);
+        assert!(!r.busy(), "nothing left to wait for");
     }
 }

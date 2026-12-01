@@ -47,6 +47,7 @@ pub struct Presenter {
     swap: IDXGISwapChain1,
     waitable: Option<HANDLE>,
     wait_acquired: bool,
+    cur_latency: u32,
     size: (u32, u32),
     /// None once it failed: the video processor draws from then on.
     shader: Option<ToRgb>,
@@ -87,7 +88,7 @@ impl Presenter {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -109,7 +110,7 @@ impl Presenter {
                 None
             };
             let shader = ToRgb::new(gpu).inspect_err(|e| crate::log!("picture shader: {e:#}; the video processor draws")).ok();
-            Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, size, shader, rtv: None, vp: None })
+            Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, cur_latency: 1, size, shader, rtv: None, vp: None })
         }
     }
 
@@ -175,6 +176,13 @@ impl Presenter {
             }
             drop(back);
             let own_refresh = !crate::window::fullscreen() && crate::quality::frames_fit_screen();
+            let want_latency = if own_refresh { 1 } else { 2 };
+            if want_latency != self.cur_latency {
+                if let Ok(sc2) = self.swap.cast::<IDXGISwapChain2>() {
+                    let _ = sc2.SetMaximumFrameLatency(want_latency);
+                }
+                self.cur_latency = want_latency;
+            }
             self.wait_acquired = false;
             self.swap.Present(u32::from(own_refresh), DXGI_PRESENT(0)).ok().context("Present")?;
             Ok(Some(()))

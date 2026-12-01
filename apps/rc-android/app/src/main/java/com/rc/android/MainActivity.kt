@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.model.AppLayer
+import com.rc.android.model.SessionPhase
 import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
 import com.rc.android.ui.CreateVirtualDisplayOverlay
@@ -109,6 +110,9 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by vm.ui.collectAsState()
+            // Passed down as State and read only where shown, so 4–60 Hz updates skip this tree.
+            val liveStats = vm.liveStats.collectAsState()
+            val hostCursor = vm.hostCursor.collectAsState()
             val updater = remember { vm.updater(this@MainActivity) }
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
@@ -123,15 +127,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(state.layer, config.orientation, config.smallestScreenWidthDp, isDark) {
+            LaunchedEffect(state.layer, state.sessionPhase, config.orientation, config.smallestScreenWidthDp, isDark) {
                 applySystemBars(state.layer, isDark)
                 if (state.layer != AppLayer.Fullscreen) {
                     fullscreenMenuOpen = false
                 }
-                if (state.layer == AppLayer.Devices) {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
+                val liveSession = state.sessionPhase == SessionPhase.Connecting ||
+                    state.sessionPhase == SessionPhase.WaitingConsent ||
+                    state.sessionPhase == SessionPhase.Connected ||
+                    state.sessionPhase == SessionPhase.Paused
+                if (state.layer != AppLayer.Devices && liveSession) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
 
@@ -253,6 +261,7 @@ class MainActivity : ComponentActivity() {
                             AppLayer.Hub -> {
                                 HubScreen(
                                     state = state,
+                                    liveStats = liveStats,
                                     onBackToDevices = { vm.disconnectAndReturnToDevices() },
                                     onEnterFullscreen = { vm.enterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
@@ -273,6 +282,8 @@ class MainActivity : ComponentActivity() {
                             AppLayer.Fullscreen -> {
                                 FullscreenScreen(
                                     state = state,
+                                    liveStats = liveStats,
+                                    hostCursor = hostCursor,
                                     menuExpanded = fullscreenMenuOpen,
                                     onMenuExpandedChange = { fullscreenMenuOpen = it },
                                     onReturnToHub = { vm.returnToHub() },

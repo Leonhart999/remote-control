@@ -82,7 +82,9 @@ class AudioPlayer {
         val fallbackBuf = (sampleRate / 10) * frameBytes
         val baseMin = if (minBuf > 0) minBuf else fallbackBuf
         val cappedPacket = packetBytes.coerceAtMost(fallbackBuf)
-        val rawBuf = maxOf(baseMin * 2, cappedPacket * 4, frameBytes * 4)
+        // At least 100 ms: the native worker queues up to 80 ms plus one packet,
+        // and a non-blocking write into a smaller buffer drops the tail (a click).
+        val rawBuf = maxOf(baseMin * 2, fallbackBuf, cappedPacket * 4, frameBytes * 4)
         val bufferSize = ((rawBuf + frameBytes - 1) / frameBytes) * frameBytes
 
         val built = buildTrack(sampleRate, channelMask, bufferSize, lowLatency = true)

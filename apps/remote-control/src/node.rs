@@ -295,6 +295,8 @@ struct Shared {
     watching: Mutex<BTreeSet<Vec<RelayUrl>>>,
     /// No own relay answers: the public relays are in the endpoint's map.
     fallback: std::sync::atomic::AtomicBool,
+    /// Wakes `fallback_loop` to probe the relays now (re-test, relay list changed).
+    fallback_wake: Notify,
     /// Host virtual display manager (present when `opts.manage_vdisplays` is true).
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
 }
@@ -688,6 +690,7 @@ impl Shared {
         if before != after {
             let ep = self.ep();
             tokio::spawn(async move { apply_relays(&ep, &before, &after).await });
+            self.fallback_wake.notify_one();
         }
     }
 
@@ -1610,6 +1613,7 @@ impl Node {
             resync: Mutex::default(),
             watching: Mutex::default(),
             fallback: Default::default(),
+            fallback_wake: Notify::new(),
             vdisplay,
         });
         if let Some(vd) = &sh.vdisplay {
@@ -1764,6 +1768,10 @@ impl Node {
         let r = match f[0] {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
             "peek" => Ok(self.snapshot(false, None)),
+            "relay-probe" => {
+                self.sh.fallback_wake.notify_one();
+                Ok(String::new())
+            }
             "lobby-closed" => Ok(self.lobby_closing(f.get(1).copied().unwrap_or(""))),
             "log" => self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)),
             "code" => self.issue_code(),
@@ -1916,7 +1924,8 @@ impl Node {
                 (_, Some(None)) if primary => ("pdown", stand_in.clone()),
                 (_, Some(None)) => ("down", None),
             };
-            out += &format!("relay\t{}\t{state}\t{}\n", url_list(g), via.unwrap_or_default());
+            let ms = up(g).flatten().map_or_else(String::new, |m| m.to_string());
+            out += &format!("relay\t{}\t{state}\t{}\t{ms}\n", url_list(g), via.unwrap_or_default());
         }
         if let Some(h) = &st.hosting {
             out += &format!("hosting\t{}\t{}\n", h.id, h.name);
@@ -2623,6 +2632,8 @@ fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
 async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
     // When `conn` last answered a hello.
     let mut answered: Option<Instant> = None;
+    let mut warmup = 8u32;
+    let mut last_settle = Instant::now();
     loop {
         if conn.close_reason().is_some() {
             return false;
@@ -2701,9 +2712,9 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
         }
         // Hello again now and then: when only this side can call, the other
         // side's news (a request to remember) comes back in the welcome.
-        // Poll every 500 ms for the first 4 s so initial RTT spikes settle visibly fast.
-        let mut last_settle = Instant::now();
-        let warmup_rounds = 8u32;
+        // Poll every 500 ms for the first 4 s of the connection so initial RTT
+        // spikes settle visibly fast.
+        let warmup_rounds = std::mem::take(&mut warmup);
         let mut rounds = 0u32;
         loop {
             let interval = if rounds < warmup_rounds {
@@ -2727,7 +2738,9 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                     drop(st);
                     sh.changed();
                     rounds += 1;
-                    if rounds >= warmup_rounds + (every.saturating_sub(2)) {
+                    // The 4 s of warmup rounds stand in for two `STATUS_EVERY` rounds.
+                    let target = if warmup_rounds > 0 { warmup_rounds + every.saturating_sub(2) } else { every };
+                    if rounds >= target {
                         break;
                     }
                 }
@@ -3584,7 +3597,10 @@ async fn fallback_loop(sh: Arc<Shared>) {
             sh.fallback.store(false, SeqCst);
             down_since = None;
             pending_switch.clear();
-            tokio::time::sleep(RELAY_PROBE_EVERY).await;
+            tokio::select! {
+                _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
+                _ = sh.fallback_wake.notified() => {}
+            }
             continue;
         }
         let mut probes = tokio::task::JoinSet::new();
@@ -3686,7 +3702,10 @@ async fn fallback_loop(sh: Arc<Shared>) {
                 wake_all(&sh);
             }
         }
-        tokio::time::sleep(RELAY_PROBE_EVERY).await;
+        tokio::select! {
+            _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
+            _ = sh.fallback_wake.notified() => {}
+        }
     }
 }
 

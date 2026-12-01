@@ -71,7 +71,7 @@ const MAX_FLOOR_RTT: Duration = Duration::from_millis(400);
 /// Sliding window for `min_rtt` so a path shift (e.g. direct -> relay or a
 /// cross-border reroute >25% higher) ages out the old baseline instead of
 /// permanently locking `is_congested()` true and shrinking `ceiling()`.
-const MIN_RTT_WINDOW: Duration = Duration::from_secs(30);
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 /// Bucket granularity for `MinRttWindow` (at most 31 buckets in flight).
 const MIN_RTT_BUCKET: Duration = Duration::from_secs(1);
 /// Queueing delay below `max(min_rtt / 4, 25 ms)` indicates loss is random link
@@ -238,9 +238,9 @@ impl Floored {
         let comp = self.random_loss_gain();
         let chosen = FLOOR.load(Ordering::Relaxed).max(MIN_RATE);
         let target = if comp > 1.0 { (chosen as f64 * comp) as u64 } else { chosen };
-        let pacing = (target as u128 * pct as u128 / 100) as u64;
         let shown = (self.best_bits.max(self.estimate()) as f64 / 8.0 * OVER_ESTIMATE * comp) as u64;
         let rate = target.min(shown.max(MIN_RATE));
+        let pacing = (rate as u128 * pct as u128 / 100) as u64;
         let t = self.min_rtt.unwrap_or(FIRST_RTT).min(MAX_FLOOR_RTT) + SLACK;
         ((rate as f64 * t.as_secs_f64()) as u64, pacing)
     }
@@ -378,11 +378,12 @@ mod tests {
         set_pacing_gain(4.0);
         set_floor(20e6, 25);
         // No estimate yet: the window floor is the minimum, 250 KB/s for
-        // (100 ms first guess + 80 ms); pacing still follows the chosen rate.
+        // (100 ms first guess + 80 ms), and pacing stays capped to `rate`
+        // rather than blasting an unmeasured shallow-buffer hotspot at 80 Mbps.
         assert_eq!(c.window(), own.max(45_000));
         let m = c.metrics();
         assert_eq!(m.congestion_window, own.max(45_000));
-        assert!(m.pacing_rate.is_none_or(|r| r >= 4 * 3_125_000));
+        assert!(m.pacing_rate.is_none_or(|r| r >= 4 * MIN_RATE));
         set_floor(1e6, 0);
         assert_eq!(c.window(), own.max(45_000));
         clear_floor();
@@ -444,9 +445,11 @@ mod tests {
         // A window below the cap is BBR's own.
         assert_eq!(wild(300_000, 42_000_000, 10).window(), 300_000);
         // 20 Mbps + 25% FEC = 3.125 MB/s: a collapsed window is lifted to it
-        // for 10 ms + 80 ms...
+        // for 10 ms + 80 ms, and pacing follows `rate` (full link vs hotspot).
         set_floor(20e6, 25);
         assert_eq!(wild(5_000, 40_000_000, 10).window(), 281_250);
+        assert_eq!(wild(5_000, 40_000_000, 10).floor().1, 4 * 3_125_000);
+        assert_eq!(wild(5_000, 4_000_000, 24).floor().1, 4 * 625_000);
         // ...but only up to 1.25 times what the path has shown it carries: 1 MB/s.
         assert_eq!(wild(44_000_000, 8_000_000, 10).window(), 112_500);
         // An estimate forgotten on a still screen still counts; every loss
@@ -537,22 +540,22 @@ mod tests {
         assert!(c.random_loss_gain() > 1.1);
 
         // Route shifts to a 210 ms relay/reroute (>25% higher): initially flagged congested
-        // while the 120 ms baseline is still inside the 30 s window.
-        for sec in 1..=25 {
+        // while the 120 ms baseline is still inside the 10 s window.
+        for sec in 1..=8 {
             c.observe_rtt(t0 + Duration::from_secs(sec), Duration::from_millis(210));
         }
-        assert!(c.is_congested(), "within 30 s window old 120 ms baseline still holds");
+        assert!(c.is_congested(), "within 10 s window old 120 ms baseline still holds");
         assert_eq!(c.min_rtt, Some(Duration::from_millis(120)));
 
-        // Once the old 120 ms bucket expires (>30 s), min_rtt adapts to 210 ms,
+        // Once the old 120 ms bucket expires (>10 s), min_rtt adapts to 210 ms,
         // is_congested clears, and random-loss compensation resumes.
-        c.observe_rtt(t0 + Duration::from_secs(31), Duration::from_millis(210));
+        c.observe_rtt(t0 + Duration::from_secs(11), Duration::from_millis(210));
         assert_eq!(c.min_rtt, Some(Duration::from_millis(210)));
-        assert!(!c.is_congested(), "after 30 s old baseline must age out");
+        assert!(!c.is_congested(), "after 10 s old baseline must age out");
         assert!(c.random_loss_gain() > 1.1);
 
         // A lower RTT (e.g. direct path returns at 40 ms) still takes effect immediately.
-        c.observe_rtt(t0 + Duration::from_secs(32), Duration::from_millis(40));
+        c.observe_rtt(t0 + Duration::from_secs(12), Duration::from_millis(40));
         assert_eq!(c.min_rtt, Some(Duration::from_millis(40)));
         assert!(!c.is_congested());
     }

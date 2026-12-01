@@ -144,6 +144,13 @@ pub(crate) fn set_fast_failover_alpns(alpns: Vec<Vec<u8>>) {
 /// process. While none is, the relay UDP data channel keeps no 1 s keepalive
 /// (`relay::actor::UdpFastPath`).
 static FAST_CONNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Notified when [`FAST_CONNS`] goes from 0 to 1 or back; receivers re-read the count.
+static FAST_CONNS_CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+pub(crate) fn subscribe_fast_conns() -> tokio::sync::watch::Receiver<()> {
+    FAST_CONNS_CHANGED.subscribe()
+}
 
 /// Counts one open fast-failover connection in [`FAST_CONNS`] while it lives.
 #[derive(Debug)]
@@ -151,14 +158,18 @@ pub(crate) struct FastConnGuard(());
 
 impl FastConnGuard {
     pub(crate) fn new() -> Self {
-        FAST_CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if FAST_CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            FAST_CONNS_CHANGED.send_replace(());
+        }
         Self(())
     }
 }
 
 impl Drop for FastConnGuard {
     fn drop(&mut self) {
-        FAST_CONNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if FAST_CONNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            FAST_CONNS_CHANGED.send_replace(());
+        }
     }
 }
 

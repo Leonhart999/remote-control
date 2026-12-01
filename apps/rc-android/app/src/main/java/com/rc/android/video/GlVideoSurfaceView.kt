@@ -135,7 +135,7 @@ class GlVideoSurfaceView(
 
         private val lock = Object()
         private val running = AtomicBoolean(true)
-        private var frameAvailable = false
+        private var pendingFrames = 0
         private var renderRequested = true
         private var viewportW = initW
         private var viewportH = initH
@@ -226,6 +226,10 @@ class GlVideoSurfaceView(
         }
 
         override fun run() {
+            // As the decoder thread: a late wake here shows the frame late.
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            }
             if (!initGl()) {
                 // Ensure EGL is completely detached from windowSurface BEFORE handing it to
                 // MediaCodec, otherwise native_window_api_connect fails with EINVAL (-22).
@@ -248,12 +252,15 @@ class GlVideoSurfaceView(
 
             // Deliver SurfaceTexture frame-available callbacks on a dedicated background
             // Looper instead of Android's UI MainLooper so UI/IME/gesture work never jitters video.
-            val frameCbThread = HandlerThread("rc-gl-frame-cb").apply { start() }
+            val frameCbThread = HandlerThread(
+                "rc-gl-frame-cb",
+                android.os.Process.THREAD_PRIORITY_DISPLAY,
+            ).apply { start() }
             val frameCbHandler = Handler(frameCbThread.looper)
             val st = SurfaceTexture(oesTexId)
             st.setOnFrameAvailableListener({
                 synchronized(lock) {
-                    frameAvailable = true
+                    pendingFrames += 1
                     renderRequested = true
                     lock.notifyAll()
                 }
@@ -268,12 +275,12 @@ class GlVideoSurfaceView(
             var latchedH = 0
 
             while (running.get()) {
-                var doUpdateTex = false
+                var drainCount = 0
                 var vw = 0
                 var vh = 0
                 var keepGoing = true
                 synchronized(lock) {
-                    while (running.get() && !renderRequested && !frameAvailable) {
+                    while (running.get() && !renderRequested && pendingFrames == 0) {
                         try {
                             lock.wait()
                         } catch (_: InterruptedException) {
@@ -284,8 +291,8 @@ class GlVideoSurfaceView(
                     if (!running.get() || !keepGoing) {
                         keepGoing = false
                     } else {
-                        doUpdateTex = frameAvailable
-                        frameAvailable = false
+                        drainCount = pendingFrames
+                        pendingFrames = 0
                         renderRequested = false
                         vw = viewportW
                         vh = viewportH
@@ -293,9 +300,12 @@ class GlVideoSurfaceView(
                 }
                 if (!keepGoing) break
 
-                if (doUpdateTex) {
+                if (drainCount > 0) {
                     try {
-                        st.updateTexImage()
+                        // One latch per queued frame: the last one is the newest picture.
+                        repeat(drainCount) {
+                            st.updateTexImage()
+                        }
                         st.getTransformMatrix(stMatrix)
                         val packed = DecodedFrameSizeLedger.lookupPacked(st.timestamp)
                         if (packed != 0L) {
