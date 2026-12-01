@@ -15,6 +15,7 @@ struct SessionView: View {
     @StateObject private var screen = ScreenController()
     @StateObject private var modifiers = KeyModifiers()
     @State private var keyBarOpen = false
+    @State private var keyboardDraft = ""
     @State private var toolbarDimmed = false
     @State private var dimWork: DispatchWorkItem?
     @State private var lastToolbarWake: TimeInterval = 0
@@ -22,7 +23,6 @@ struct SessionView: View {
     @State private var topControlsBottom: CGFloat = 0
     @State private var hooksOwner = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         ZStack {
@@ -33,21 +33,23 @@ struct SessionView: View {
                     model: model,
                     controller: screen,
                     active: model.layer == .fullscreen,
-                    topCoveredInset: keyBarOpen ? max(0, topControlsBottom - geo.frame(in: .global).minY) : 0,
-                    keyboardFrame: keyBarOpen ? keyboardFrame : nil,
+                    topCoveredInset: keyBarOpen && isStreaming ? max(0, topControlsBottom - geo.frame(in: .global).minY) : 0,
+                    keyboardFrame: keyBarOpen && isStreaming ? keyboardFrame : nil,
                     onToggleKeyboard: { toggleKeyBar() },
                     onReleaseModifiers: { modifiers.releaseArmed() },
                     onScreenInteraction: { dimToolbar() },
                     latchedModifier: { scan in modifiers.state(scan) != .off }
                 )
-                .onAppear { model.updateViewport(geo.size, scale: displayScale) }
-                .onChange(of: geo.size) { size in model.updateViewport(size, scale: displayScale) }
             }
             .ignoresSafeArea()
 
             // The animation is scoped to the overlay, so the wheels and toolbar are not faded.
             ZStack {
-                if !isStreaming {
+                if model.hasNoDisplay {
+                    Rectangle().fill(.black.opacity(0.8)).ignoresSafeArea()
+                    NoDisplayHintContent(model: model)
+                        .padding(.horizontal, Theme.Spacing.xl)
+                } else if !isStreaming {
                     ConnectingOverlay(model: model)
                 }
             }
@@ -61,13 +63,14 @@ struct SessionView: View {
                         SessionToolbar(
                             model: model,
                             screen: screen,
-                            keyBarOpen: keyBarOpen,
-                            dimmed: toolbarDimmed,
+                            keyBarOpen: keyBarOpen && isStreaming,
+                            dimmed: toolbarDimmed && isStreaming,
+                            isStreaming: isStreaming,
                             onTouch: { wakeToolbar() },
                             onKeyboard: { toggleKeyBar() }
                         )
-                        if keyBarOpen {
-                            KeyBar(model: model, modifiers: modifiers, onClose: { closeKeyBar() }, onReleaseFocus: { screen.focusScreen() })
+                        if keyBarOpen && isStreaming {
+                            KeyBar(model: model, modifiers: modifiers, draft: $keyboardDraft, onClose: { closeKeyBar() }, onReleaseFocus: { screen.focusScreen() })
                                 .glassMaterializeTransition(fallback: keyBarFallbackTransition)
                         }
                     }
@@ -124,6 +127,9 @@ struct SessionView: View {
             if isKeyboardNotificationForScreen(note) { keyboardFrame = nil }
         }
         .onChange(of: keyBarOpen) { _ in wakeToolbar() }
+        .onChange(of: isStreaming) { streaming in
+            if !streaming && keyBarOpen { closeKeyBar(restoreFocus: false) }
+        }
     }
 
     /// Bottom left: pan wheel while zoomed. Bottom right: scroll wheel. Both stay up while typing.
@@ -132,6 +138,7 @@ struct SessionView: View {
             if screen.zoomed {
                 PanWheel(
                     onPan: { nx, ny, dt in
+                        guard isStreaming else { return }
                         dimToolbar()
                         screen.panStep(nx: nx, ny: ny, dt: dt)
                     },
@@ -143,10 +150,12 @@ struct SessionView: View {
             Spacer(minLength: 0)
             ScrollWheel(
                 onStart: {
+                    guard isStreaming else { return }
                     dimToolbar()
                     screen.prepareWheel()
                 },
                 onStep: { delta, horizontal in
+                    guard isStreaming else { return }
                     dimToolbar()
                     model.bridge.wheel(delta, horizontal: horizontal)
                 }
@@ -161,7 +170,7 @@ struct SessionView: View {
 
     /// True once the session is connected and the first video frame has arrived.
     private var isStreaming: Bool {
-        model.phase == .connected && model.hasFirstFrame
+        model.canSendSessionInput
     }
 
     /// Before iOS 26 the key bar slides down from the toolbar; under Reduce Motion it only fades.
@@ -175,6 +184,7 @@ struct SessionView: View {
     }
 
     private func toggleKeyBar() {
+        guard isStreaming else { return }
         if keyBarOpen {
             closeKeyBar()
         } else {
@@ -184,13 +194,13 @@ struct SessionView: View {
         }
     }
 
-    private func closeKeyBar() {
+    private func closeKeyBar(restoreFocus: Bool = true) {
         withAnimation(keyBarAnimation) {
             keyBarOpen = false
         }
         keyboardFrame = nil
         modifiers.releaseAll()
-        screen.focusScreen()
+        if restoreFocus { screen.focusScreen() }
     }
 
     private func wakeToolbar() {

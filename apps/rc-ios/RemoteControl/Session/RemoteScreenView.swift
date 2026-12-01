@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -34,14 +35,20 @@ final class ScreenController: ObservableObject {
 ///
 /// Direct mode: tap = left click at the finger, drag = left drag (auto-pans at the edges),
 /// hold and lift / 2-finger tap = right click, 2-finger parallel drag = scroll, pinch = zoom,
-/// 3-finger tap = key bar. On a virtual display direct mode passes up to 10 fingers through
-/// as Windows touch input.
+/// 3-finger tap = key bar. Direct mode sends mouse and wheel input on all displays.
 final class RemoteScreenView: UIView {
     // Inputs from SwiftUI.
     var streamSize = CGSize(width: 1920, height: 1080) { didSet { if streamSize != oldValue { relayout() } } }
     var monitorSize: CGSize?
-    var touchMode: TouchMode = .trackpad { didSet { if touchMode != oldValue { relayout() } } }
-    var virtualDisplayActive = false
+    var touchMode: TouchMode = .trackpad {
+        didSet {
+            guard touchMode != oldValue else { return }
+            cancelGesture()
+            trackpad.cancelPendingTap()
+            relayout()
+        }
+    }
+    var currentDisplayIsVirtual = false
     var cursorGlyph: CursorGlyph? { didSet { updateCursor() } }
     var cursorVisible = true { didSet { if cursorVisible != oldValue { updateCursor() } } }
     var cursorMetaKind = 0
@@ -59,12 +66,19 @@ final class RemoteScreenView: UIView {
     /// Keyboard frame in the screen's coordinate space.
     var keyboardFrame: CGRect? { didSet { if keyboardFrame != oldValue { setNeedsLayout() } } }
     var isActive = false
+    var inputEnabled = false { didSet { if oldValue && !inputEnabled { cancelInput() } } }
     weak var controller: ScreenController?
 
     private let bridge = RcBridge.shared
     private let video: VideoPipeline
     private weak var model: AppModel?
     private let cursorLayer = CALayer()
+    private var hostCursorObservation: AnyCancellable?
+    private var hostCursorPosition: CGPoint?
+
+    private var canSendInput: Bool {
+        inputEnabled && model?.canSendSessionInput == true && UIApplication.shared.applicationState == .active
+    }
 
     // Local view of the picture.
     private var zoom: CGFloat = 1
@@ -85,7 +99,7 @@ final class RemoteScreenView: UIView {
     private let doubleTapMaxDist: CGFloat = 44
     private let autoPanMargin: CGFloat = 28
 
-    private enum Route { case none, trackpad, direct, native }
+    private enum Route { case none, trackpad, direct }
 
     private var active: [UITouch] = []
     private var route = Route.none
@@ -106,14 +120,6 @@ final class RemoteScreenView: UIView {
     )
     private lazy var direct = DirectGestureController(touchSlop: touchSlop, pinchSlopPx: pinchSlop, callbacks: self)
 
-    // Native touch passthrough on a virtual display: slot per finger (0…9).
-    private var slots: [ObjectIdentifier: Int] = [:]
-    private var slotNorm: [Int: CGPoint] = [:]
-    private var nativeStart = CGPoint.zero
-    private var nativeDownMs: Double = 0
-    private var nativeMaxTravel: CGFloat = 0
-    private var nativeMulti = false
-
     // Apple Pencil and iPad trackpad / mouse.
     private var penTouch: UITouch?
     private var pointerTouch: UITouch?
@@ -124,6 +130,7 @@ final class RemoteScreenView: UIView {
     private var scrollRemainder = CGPoint.zero
     /// Last iPad pointer position in the view, for panning at the edges while zoomed.
     private var pointerPos = CGPoint.zero
+    private var pointerHovering = false
     private var pointerEdgeTimer: Timer?
     private var pointerInteraction: UIPointerInteraction?
     /// The iPad's own pointer is hidden while the host cursor is drawn (trackpad mode).
@@ -184,6 +191,13 @@ final class RemoteScreenView: UIView {
         fallbackCursorLayer.isHidden = true
         layer.addSublayer(fallbackCursorLayer)
 
+        // Cursor updates can arrive every frame. Update the layer without invalidating SwiftUI.
+        hostCursorObservation = model.hostCursor.$position.sink { [weak self] position in
+            guard let self else { return }
+            self.hostCursorPosition = position
+            self.updateCursor()
+        }
+
         // The remote desktop is one element that takes touches directly under VoiceOver, and
         // video (not UI) under Smart Invert.
         isAccessibilityElement = true
@@ -221,18 +235,12 @@ final class RemoteScreenView: UIView {
 
     /// Going to the background: a held-back tap must not click later, nothing stays pressed.
     @objc private func appWillLeave() {
-        cancelGesture()
-        trackpad.cancelPendingTap()
-        pendingTapTimer?.invalidate()
-        pendingTapTimer = nil
-        releasePointer()
-        releaseHardwareKeys()
+        cancelInput()
     }
 
-    /// Spotlight, the app switcher, a system alert: UIKit may never end the presses that were
-    /// down, so the computer gets their key ups now (a held-back Cmd is dropped).
+    /// Spotlight or a system alert can interrupt input without ending the UIKit touches.
     @objc private func appWillResignActive() {
-        releaseHardwareKeys()
+        cancelInput()
     }
 
     deinit {
@@ -350,7 +358,7 @@ final class RemoteScreenView: UIView {
         let inputs = FocusInputs(
             target: windowTarget,
             currentMonitor: focusMonitor,
-            virtualDisplay: virtualDisplayActive,
+            virtualDisplay: currentDisplayIsVirtual,
             container: container,
             stream: streamSize
         )
@@ -359,7 +367,7 @@ final class RemoteScreenView: UIView {
         guard !userAdjustedViewport else { return }
         // No window, a window without bounds, on another monitor, or a virtual display (whose
         // picture is not the window's monitor): the whole picture.
-        guard let win = windowTarget, Self.hasBounds(win.bounds), win.monitor == focusMonitor, !virtualDisplayActive else {
+        guard let win = windowTarget, Self.hasBounds(win.bounds), win.monitor == focusMonitor, !currentDisplayIsVirtual else {
             if zoom != 1 || pan != .zero {
                 zoom = 1
                 pan = .zero
@@ -378,6 +386,8 @@ final class RemoteScreenView: UIView {
     }
 
     func prepareWheel() {
+        guard canSendInput else { return }
+        trackpad.flushPendingTap()
         if touchMode == .direct { bridge.mouseMove(lastTapNorm.x, lastTapNorm.y) }
     }
 
@@ -393,12 +403,23 @@ final class RemoteScreenView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let drawn = touchMode == .trackpad && cursorVisible
-        if drawn != systemPointerHidden {
-            systemPointerHidden = drawn
+        // Local input draws immediately, without waiting for a round trip to the host.
+        // Direct mode keeps the system pointer and may also show the actual host cursor.
+        let useLocalCursor = touchMode == .trackpad && (route == .trackpad || pointerHovering || pointerTouch != nil)
+        let position: CGPoint?
+        if let hostCursorPosition, !useLocalCursor {
+            position = hostCursorPosition
+        } else if touchMode == .trackpad && (cursorVisible || hostCursorPosition != nil) {
+            position = cursorNorm
+        } else {
+            position = nil
+        }
+        let hideSystemPointer = touchMode == .trackpad && position != nil
+        if hideSystemPointer != systemPointerHidden {
+            systemPointerHidden = hideSystemPointer
             pointerInteraction?.invalidate()
         }
-        guard drawn, let pos = toScreen(cursorNorm) else {
+        guard let position, let pos = toScreen(position) else {
             cursorLayer.isHidden = true
             fallbackCursorLayer.isHidden = true
             return
@@ -602,7 +623,7 @@ final class RemoteScreenView: UIView {
     /// Slides the zoomed picture. In trackpad mode the cursor keeps its spot on this screen, so
     /// it moves across the desktop by the same amount (Android's VirtualPanJoystick).
     func panByWheel(nx: CGFloat, ny: CGFloat, dt: CGFloat) {
-        guard zoom > 1.02, container.width > 0, container.height > 0 else { return }
+        guard canSendInput, zoom > 1.02, container.width > 0, container.height > 0 else { return }
         userAdjustedViewport = true
         let maxSpeed = max(container.width, container.height) * 0.92
         let dx = -nx * maxSpeed * dt
@@ -628,6 +649,7 @@ final class RemoteScreenView: UIView {
     }
 
     func panWheelEnded() {
+        guard canSendInput else { return }
         // The last position that throttling may have skipped.
         if touchMode == .trackpad { bridge.mouseMove(cursorNorm.x, cursorNorm.y) }
     }
@@ -635,6 +657,7 @@ final class RemoteScreenView: UIView {
     // MARK: - UIKit touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard canSendInput else { return }
         onScreenInteraction()
         // From now on window updates leave the view where the person puts it.
         userAdjustedViewport = true
@@ -643,30 +666,31 @@ final class RemoteScreenView: UIView {
         for t in touches where t.type == .pencil {
             penBegan(t)
         }
-        var added: [UITouch] = []
+        var added = false
         for t in touches where t.type != .pencil {
             if t.type == .indirectPointer {
                 pointerBegan(t, event: event)
             } else if penTouch == nil {
                 active.append(t)
-                added.append(t)
+                added = true
             }
             // While the pen is down a palm or finger is ignored, as on Android.
         }
-        guard !added.isEmpty else { return }
+        guard added else { return }
         if route == .none {
             beginGesture()
             // Fingers that land together arrive in one call: the state machine must see them
             // all, or a two-finger tap reads as a one-finger tap.
-            if active.count > 1 { update(changed: added) }
+            if active.count > 1 { updateGesture() }
         } else {
-            update(changed: added)
+            updateGesture()
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard canSendInput else { return }
         onScreenInteraction()
-        var moved: [UITouch] = []
+        var moved = false
         for t in touches {
             if t === penTouch {
                 // Apple Pencil samples at up to 240 Hz; send every sample, not one per frame.
@@ -679,10 +703,10 @@ final class RemoteScreenView: UIView {
             } else if isPointerTouch(t) {
                 pointerMoved(t, event: event)
             } else if active.contains(where: { $0 === t }) {
-                moved.append(t)
+                moved = true
             }
         }
-        if !moved.isEmpty && route != .none { update(changed: moved) }
+        if moved && route != .none { updateGesture() }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -694,27 +718,29 @@ final class RemoteScreenView: UIView {
     }
 
     private func lifted(_ touches: Set<UITouch>, event: UIEvent?, cancelled: Bool) {
+        guard canSendInput else {
+            cancelInput()
+            return
+        }
         onScreenInteraction()
-        var gone: [UITouch] = []
+        var fingerLifted = false
         for t in touches {
-            if t === penTouch { penEnded(t, cancelled: cancelled) }
-            else if isPointerTouch(t) { pointerLifted(t, event: event) }
-            else if let i = active.firstIndex(where: { $0 === t }) {
+            if t === penTouch {
+                penEnded(t, cancelled: cancelled)
+            } else if isPointerTouch(t) {
+                if cancelled { releasePointer() } else { pointerLifted(t, event: event) }
+            } else if let i = active.firstIndex(where: { $0 === t }) {
                 active.remove(at: i)
-                gone.append(t)
+                fingerLifted = true
             }
         }
-        guard !gone.isEmpty, route != .none else { return }
+        guard fingerLifted, route != .none else { return }
         if cancelled {
             // The system took the touches (a notification, a system gesture): nothing stays held.
             cancelGesture()
             return
         }
-        if route == .native {
-            nativeLifted(gone)
-        } else {
-            update(changed: gone)
-        }
+        updateGesture()
     }
 
     private func beginGesture() {
@@ -725,11 +751,6 @@ final class RemoteScreenView: UIView {
         mediumHaptic.prepare()
         if touchMode == .direct {
             trackpad.flushPendingTap()
-            if virtualDisplayActive {
-                route = .native
-                nativeBegan(first)
-                return
-            }
             route = .direct
             direct.onFirstDown(pos: pos, nowMs: now)
             scheduleLongPress(direct.longPressRemainingMs(nowMs: now))
@@ -741,7 +762,7 @@ final class RemoteScreenView: UIView {
     }
 
     /// Feeds the fingers still down to the state machine; ends the gesture when none are left.
-    private func update(changed: [UITouch]) {
+    private func updateGesture() {
         let now = Self.nowMsInt()
         let pressed = points()
         switch route {
@@ -749,8 +770,6 @@ final class RemoteScreenView: UIView {
             if trackpad.onPointerUpdate(pressed: pressed, nowMs: now) { endGesture() }
         case .direct:
             if direct.onPointerUpdate(pressed: pressed, nowMs: now) { endGesture() }
-        case .native:
-            nativeMoved(changed)
         case .none:
             break
         }
@@ -761,6 +780,7 @@ final class RemoteScreenView: UIView {
         longPressTimer = nil
         stopEdgeTimer()
         route = .none
+        updateCursor()
         if let focus = pendingDirectFocus {
             pendingDirectFocus = nil
             lastTapNorm = focus
@@ -775,6 +795,10 @@ final class RemoteScreenView: UIView {
     }
 
     func flushPendingTap() {
+        guard canSendInput else {
+            trackpad.cancelPendingTap()
+            return
+        }
         trackpad.flushPendingTap()
     }
 
@@ -785,7 +809,6 @@ final class RemoteScreenView: UIView {
         trackpad.cancelPendingTap()
         finishPenStroke(at: lastPenNorm, tilt: (0, 0), cancelled: true)
         releasePointer()
-        stopPointerEdgeTimer()
         releaseHardwareKeys()
     }
 
@@ -794,7 +817,6 @@ final class RemoteScreenView: UIView {
         switch route {
         case .trackpad: trackpad.onGestureFinally()
         case .direct: direct.onGestureFinally()
-        case .native: cancelNativeTouches()
         case .none: break
         }
         active.removeAll()
@@ -813,6 +835,7 @@ final class RemoteScreenView: UIView {
 
     @objc private func longPressFired() {
         longPressTimer = nil
+        guard canSendInput else { return }
         switch route {
         case .trackpad: trackpad.onLongPressTimeout()
         case .direct: direct.onLongPressTimeout()
@@ -822,6 +845,10 @@ final class RemoteScreenView: UIView {
 
     @objc private func pendingTapFired(_ timer: Timer) {
         pendingTapTimer = nil
+        guard canSendInput else {
+            trackpad.cancelPendingTap()
+            return
+        }
         guard let token = timer.userInfo as? Int64 else { return }
         trackpad.onPendingTapTimeout(token: token)
     }
@@ -837,90 +864,11 @@ final class RemoteScreenView: UIView {
     }
 
     @objc private func edgeTick() {
+        guard canSendInput else {
+            stopEdgeTimer()
+            return
+        }
         if edgeAutoPan(dragPos) { mouseTo(dragPos) }
-    }
-
-    // MARK: - Native touch on a virtual display (up to 10 fingers as Windows touch input)
-
-    private func allocSlot(_ t: UITouch) -> Int? {
-        let key = ObjectIdentifier(t)
-        if let s = slots[key] { return s }
-        let used = Set(slots.values)
-        guard let free = (0..<10).first(where: { !used.contains($0) }) else { return nil }
-        slots[key] = free
-        return free
-    }
-
-    private func nativeBegan(_ first: UITouch) {
-        nativeStart = first.location(in: self)
-        nativeDownMs = Self.nowMs()
-        nativeMaxTravel = 0
-        nativeMulti = false
-        slots = [:]
-        slotNorm = [:]
-        nativeDown(first)
-    }
-
-    private func nativeDown(_ t: UITouch) {
-        guard let slot = allocSlot(t), let n = toStream(t.location(in: self)) else { return }
-        slotNorm[slot] = n
-        bridge.touch(id: slot, phase: 0, n.x, n.y)
-    }
-
-    private func nativeMoved(_ changed: [UITouch]) {
-        if active.count >= 2 {
-            nativeMulti = true
-        } else if !nativeMulti, let f = active.first {
-            let p = f.location(in: self)
-            nativeMaxTravel = max(nativeMaxTravel, hypot(p.x - nativeStart.x, p.y - nativeStart.y))
-        }
-        for t in changed {
-            guard let slot = slots[ObjectIdentifier(t)] else {
-                nativeDown(t)
-                continue
-            }
-            // One finger still inside the touch slop holds where it went down, so the PC sees
-            // a clean tap, not a tiny drag.
-            if !nativeMulti && nativeMaxTravel <= touchSlop { continue }
-            guard let n = toStream(t.location(in: self)) else { continue }
-            if let prev = slotNorm[slot], abs(prev.x - n.x) < 1e-5, abs(prev.y - n.y) < 1e-5 { continue }
-            slotNorm[slot] = n
-            bridge.touch(id: slot, phase: 1, n.x, n.y)
-        }
-    }
-
-    private func nativeLifted(_ gone: [UITouch]) {
-        let stillTap = !nativeMulti && nativeMaxTravel <= touchSlop
-        for t in gone {
-            guard let slot = slots.removeValue(forKey: ObjectIdentifier(t)) else { continue }
-            // A tap lifts where it went down: finger jitter must not turn it into a drag.
-            var end = CGPoint(x: 0.5, y: 0.5)
-            if stillTap, let held = slotNorm[slot] {
-                end = held
-            } else if let here = toStream(t.location(in: self)) {
-                end = here
-            } else if let last = slotNorm[slot] {
-                end = last
-            }
-            bridge.touch(id: slot, phase: 2, end.x, end.y)
-            slotNorm.removeValue(forKey: slot)
-        }
-        guard active.isEmpty else { return }
-        if stillTap && Self.nowMs() - nativeDownMs <= 350, let n = toStream(nativeStart) {
-            pendingDirectFocus = n
-            releaseModifiersHandler()
-        }
-        cancelNativeTouches()
-        endGesture()
-    }
-
-    private func cancelNativeTouches() {
-        for (_, slot) in slots {
-            let n = slotNorm[slot] ?? CGPoint(x: 0.5, y: 0.5)
-            bridge.touch(id: slot, phase: 3, n.x, n.y)
-        }
-        slots = [:]
-        slotNorm = [:]
     }
 
     // MARK: - Apple Pencil (pen input with pressure, tilt, and double-tap eraser toggle)
@@ -937,7 +885,7 @@ final class RemoteScreenView: UIView {
         guard penTouch == nil, let n = toStream(t.location(in: self)) else { return }
         trackpad.flushPendingTap()
         // The pen owns the screen, as on Android: a finger gesture in progress ends (buttons
-        // come up, native contacts are cancelled) and fingers are ignored until the pen lifts.
+        // come up) and fingers are ignored until the pen lifts.
         if route != .none { cancelGesture() }
         penTouch = t
         lastPenNorm = n
@@ -1060,7 +1008,10 @@ final class RemoteScreenView: UIView {
     private func releasePointer() {
         setPointerButtons([])
         pointerTouch = nil
+        pointerHovering = false
         extraPointerTouches.removeAll()
+        stopPointerEdgeTimer()
+        updateCursor()
     }
 
     /// While zoomed in, the iPad pointer at an edge slides the picture, so the whole desktop
@@ -1086,7 +1037,7 @@ final class RemoteScreenView: UIView {
     }
 
     @objc private func pointerEdgeTick() {
-        guard edgeAutoPan(pointerPos, margin: autoPanMargin) else {
+        guard canSendInput, edgeAutoPan(pointerPos, margin: autoPanMargin) else {
             stopPointerEdgeTimer()
             return
         }
@@ -1100,18 +1051,24 @@ final class RemoteScreenView: UIView {
     @objc private func onHover(_ g: UIHoverGestureRecognizer) {
         switch g.state {
         case .began, .changed:
+            guard canSendInput else { return }
+            pointerHovering = true
             onScreenInteraction()
             pointerAt(g.location(in: self))
         default:
             // The pointer left the screen view (onto a control, or away).
+            pointerHovering = false
             stopPointerEdgeTimer()
+            updateCursor()
         }
     }
 
     @objc private func onScroll(_ g: UIPanGestureRecognizer) {
+        guard canSendInput else { return }
         switch g.state {
         case .began:
             onScreenInteraction()
+            trackpad.flushPendingTap()
             if pendingWin != nil { pendingWinUsed = true }
             scrollRemainder = .zero
             // A trackpad or mouse wheel scrolls the pane under the pointer, so the host cursor
@@ -1194,20 +1151,30 @@ final class RemoteScreenView: UIView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard canSendInput else {
+            super.pressesBegan(presses, with: event)
+            return
+        }
         var unhandled = Set<UIPress>()
-        var flushed = false
-        for p in presses {
-            let s = Self.scan(p)
-            guard s != 0 else {
-                unhandled.insert(p)
-                continue
+        var scans: [Int] = []
+        for press in presses {
+            let scan = Self.scan(press)
+            if scan == 0 {
+                unhandled.insert(press)
+            } else {
+                scans.append(scan)
             }
-            if !flushed {
-                // A trackpad tap held back for a double tap reaches the computer first.
-                trackpad.flushPendingTap()
-                flushed = true
+        }
+        if !scans.isEmpty {
+            // A trackpad tap held back for a double tap reaches the computer first.
+            trackpad.flushPendingTap()
+            // UIKit delivers an unordered set. Arm Cmd before processing other modifiers,
+            // then send ordinary keys so a same-batch Cmd+E becomes Win down followed by E.
+            for scan in scans where Self.winScans.contains(scan) { hardwareKeyDown(scan) }
+            for scan in scans where Self.modifierScans.contains(scan) && !Self.winScans.contains(scan) {
+                hardwareKeyDown(scan)
             }
-            hardwareKeyDown(s)
+            for scan in scans where !Self.modifierScans.contains(scan) { hardwareKeyDown(scan) }
         }
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
@@ -1221,6 +1188,11 @@ final class RemoteScreenView: UIView {
     }
 
     private func keysUp(_ presses: Set<UIPress>, event: UIPressesEvent?, cancelled: Bool) {
+        guard canSendInput else {
+            releaseHardwareKeys()
+            if cancelled { super.pressesCancelled(presses, with: event) } else { super.pressesEnded(presses, with: event) }
+            return
+        }
         var unhandled = Set<UIPress>()
         var keyUp = false
         var flushed = false
@@ -1333,7 +1305,7 @@ final class RemoteScreenView: UIView {
 
     /// Another key down without an up: Windows treats it as the key's auto-repeat.
     @objc private func keyRepeatTick() {
-        guard repeatingScan != 0, heldKeys.contains(repeatingScan) else {
+        guard canSendInput, repeatingScan != 0, heldKeys.contains(repeatingScan) else {
             stopKeyRepeat()
             return
         }
@@ -1346,7 +1318,11 @@ final class RemoteScreenView: UIView {
 extension RemoteScreenView: TrackpadCallbacks {
     func currentCursor() -> CGPoint { cursorNorm }
 
-    func isVirtualDisplayActive() -> Bool { virtualDisplayActive }
+    func syncCursorForGestureStart() {
+        guard let hostCursorPosition else { return }
+        cursorNorm = hostCursorPosition
+        updateCursor()
+    }
 
     func sendMouseMove(nx: CGFloat, ny: CGFloat) {
         bridge.mouseMove(nx, ny)
@@ -1360,10 +1336,6 @@ extension RemoteScreenView: TrackpadCallbacks {
 
     func applyTrackpadDelta(dx: CGFloat, dy: CGFloat, dtMs: CGFloat, forceSend: Bool) {
         moveCursorBy(dx, dy, dtMs: dtMs, force: forceSend)
-    }
-
-    func sendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int) {
-        bridge.touchpad(phase: phase, dx: dx, dy: dy, scaleMilli: scaleMilli)
     }
 
     func sendWheel(delta: Int, horizontal: Bool) {
@@ -1482,6 +1454,7 @@ struct RemoteScreen: UIViewRepresentable {
 
     func updateUIView(_ v: RemoteScreenView, context: Context) {
         v.isActive = active
+        v.inputEnabled = active && model.canSendSessionInput
         if active && model.layer == .fullscreen {
             RcBridge.shared.video.claimHost(v)
         }
@@ -1501,7 +1474,7 @@ struct RemoteScreen: UIViewRepresentable {
         v.cursorMetaKind = model.cursorMetaKind
         v.cursorVisible = model.cursorVisible
         v.touchMode = model.touchMode
-        v.virtualDisplayActive = model.virtualDisplay.active
+        v.currentDisplayIsVirtual = model.currentDisplayIsVirtual
         if v.cursorGlyph?.image !== model.cursor?.image {
             v.cursorGlyph = model.cursor
         }

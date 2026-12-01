@@ -485,6 +485,14 @@ pub(crate) mod hub {
                 .remove_if(&endpoint_id, |_, active| active.connection_id == connection_id);
         }
 
+        /// Drops `endpoint_id`'s UDP downlink route if it belongs to `connection_id`
+        /// (that connection was replaced; its token stays valid).
+        pub(crate) fn deactivate_endpoint(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
+            self.0
+                .by_endpoint
+                .remove_if(&endpoint_id, |_, active| active.connection_id == connection_id);
+        }
+
         /// Immediately drops the active UDP downlink route for `token` without revoking the token.
         fn pause_by_token(&self, token: &[u8; TOKEN_LEN]) {
             let Some(entry) = self.0.tokens.get(token) else {

@@ -9,11 +9,13 @@ struct SessionToolbar: View {
     @ObservedObject var screen: ScreenController
     let keyBarOpen: Bool
     let dimmed: Bool
+    let isStreaming: Bool
     let onTouch: () -> Void
     let onKeyboard: () -> Void
 
     @State private var showingOptions = false
     @State private var rotateAfterDismiss = false
+    @State private var createDisplayAfterDismiss = false
     @Namespace private var glassNamespace
     @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -162,6 +164,7 @@ struct SessionToolbar: View {
             iconLabel("键盘", systemImage: keyBarOpen ? "keyboard.chevron.compact.down" : "keyboard")
         }
         .buttonStyle(.plain)
+        .disabled(!isStreaming)
         .accessibilityAddTraits(keyBarOpen ? .isSelected : [])
         .accessibilityHint(keyBarOpen ? "收起键盘栏" : "打开快捷键、文字输入和电脑键盘")
     }
@@ -169,12 +172,13 @@ struct SessionToolbar: View {
     private var moreMenu: some View {
         Button {
             onTouch()
+            model.setSessionSheetPresented(true)
             showingOptions = true
         } label: {
             iconLabel("更多选项", systemImage: "ellipsis")
         }
         .buttonStyle(.plain)
-        .accessibilityHint("连接信息、画质、显示器、只走中转和断开连接")
+        .accessibilityHint("连接信息、显示器、画质、声音和断开连接")
     }
 
     private var optionsForm: some View {
@@ -187,33 +191,21 @@ struct SessionToolbar: View {
                 }
                 SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry)
             }
+            if model.phase == .connected {
+                SessionMonitorSection(model: model, onSelect: hideOptions, onCreate: createDisplay)
+            }
             Section("画质") {
                 qualityPicker("分辨率", options: QualityPrefs.resOptions, value: resBinding)
                 qualityPicker("帧率", options: QualityPrefs.fpsOptions, value: fpsBinding)
                 qualityPicker("码率上限", options: QualityPrefs.mbpsOptions, value: mbpsBinding)
             }
-            if model.monitors.count > 1 {
-                Section("显示器") {
-                    ForEach(model.monitors) { monitor in
-                        Button {
-                            onTouch()
-                            model.selectMonitor(monitor.index)
-                        } label: {
-                            if monitor.index == model.currentMonitor {
-                                Label(monitorName(monitor), systemImage: "checkmark")
-                            } else {
-                                Text(monitorName(monitor))
-                            }
-                        }
-                        .accessibilityAddTraits(monitor.index == model.currentMonitor ? .isSelected : [])
-                    }
-                }
+            if model.phase == .connected {
+                SessionAudioSection(model: model)
             }
             Section {
                 if showRouteOption {
                     Toggle("只走中转", isOn: relayOnlyBinding)
                 }
-                Toggle("播放电脑声音", isOn: audioEnabledBinding)
                 Toggle("显示帧率与延迟", isOn: statsHudBinding)
                 Button {
                     rotateAfterDismiss = true
@@ -292,10 +284,6 @@ struct SessionToolbar: View {
         model.ownRelayCount > 0 || model.activeDevice?.hasSelfHostedRelay == true
     }
 
-    private func monitorName(_ m: MonitorInfo) -> String {
-        m.shortRes.isEmpty ? m.title : "\(m.title) · \(m.shortRes)"
-    }
-
     private func qualityPicker(_ title: String, options: [QualityPrefs.Option], value: Binding<Int>) -> some View {
         Picker(title, selection: value) {
             ForEach(options) { option in
@@ -339,13 +327,6 @@ struct SessionToolbar: View {
         })
     }
 
-    private var audioEnabledBinding: Binding<Bool> {
-        Binding(get: { model.audioEnabled }, set: {
-            onTouch()
-            model.setAudioEnabled($0)
-        })
-    }
-
     private var statsHudBinding: Binding<Bool> {
         Binding(get: { model.showStatsHud }, set: {
             onTouch()
@@ -359,9 +340,25 @@ struct SessionToolbar: View {
         model.disconnect()
     }
 
+    private func hideOptions() {
+        onTouch()
+        showingOptions = false
+    }
+
+    private func createDisplay() {
+        createDisplayAfterDismiss = true
+        hideOptions()
+    }
+
     private func optionsDismissed() {
-        guard rotateAfterDismiss, model.layer == .fullscreen else { return }
+        let rotate = rotateAfterDismiss
+        let create = createDisplayAfterDismiss
         rotateAfterDismiss = false
+        createDisplayAfterDismiss = false
+        guard model.layer == .fullscreen else { return }
+        model.setSessionSheetPresented(false)
+        if create && !model.createVirtualDisplayOpen { model.openCreateVirtualDisplay() }
+        guard rotate else { return }
         onTouch()
         let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
         model.toggleOrientation(in: scene)

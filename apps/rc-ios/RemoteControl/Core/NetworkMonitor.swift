@@ -56,7 +56,10 @@ final class NetworkMonitor {
     /// Only the path in use counts, as on Android (the default network): while on Wi-Fi a
     /// cellular bearer coming and going is not a network change.
     private static func key(_ path: NWPath) -> String {
-        let primary = path.availableInterfaces.first.map { "\($0.type)-\($0.name)" } ?? "-"
+        let primary = path.availableInterfaces
+            .filter { path.usesInterfaceType($0.type) }
+            .map { "\($0.type)-\($0.name)" }
+            .sorted().joined(separator: ",")
         let active = NetEnvCollector.transportName(for: path)
         let vpn = path.status == .satisfied && NetEnvCollector.vpnActive()
         let prefixes: [String]

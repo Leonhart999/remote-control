@@ -37,8 +37,7 @@ use windows::{
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
-                D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile,
-                ID3DBlob,
+                D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_SHADER_RESOURCE,
@@ -71,10 +70,10 @@ use windows::{
             SetClassLongPtrW, SetWindowLongPtrW, WM_ERASEBKGND, WNDPROC,
         },
     },
-    core::{Interface, PCSTR, s},
+    core::{Interface, s},
 };
 
-use crate::theme;
+use crate::{gpu::compile_hlsl, theme};
 
 const _: () = assert!(size_of::<epaint::Vertex>() == 20);
 const _: () = assert!(size_of::<Color32>() == 4);
@@ -238,37 +237,6 @@ struct Renderer {
     scratch_indices: Vec<u32>,
 }
 
-fn compile_hlsl(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        if let Err(e) = D3DCompile(
-            HLSL.as_ptr() as *const _,
-            HLSL.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        ) {
-            let msg = errors.map(|b| {
-                let p = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                String::from_utf8_lossy(p).into_owned()
-            });
-            bail!("egui shader compile failed: {e} {}", msg.unwrap_or_default());
-        }
-        code.context("no compiled shader bytecode")
-    }
-}
-
-fn blob_bytes(b: &ID3DBlob) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
-}
-
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL)> {
     let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
     let mut last_err = None;
@@ -340,14 +308,14 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
 
     let rtv = create_rtv(&device, &swap)?;
 
-    let vs_blob = compile_hlsl(s!("vs_main"), s!("vs_4_0"))?;
-    let ps_blob = compile_hlsl(s!("ps_main"), s!("ps_4_0"))?;
+    let vs_blob = compile_hlsl(HLSL, s!("vs_main"), s!("vs_4_0"))?;
+    let ps_blob = compile_hlsl(HLSL, s!("ps_main"), s!("ps_4_0"))?;
 
     let (vs, ps, input_layout, blend, rast, cbuf) = unsafe {
         let mut vs = None;
-        device.CreateVertexShader(blob_bytes(&vs_blob), None, Some(&mut vs)).context("CreateVertexShader")?;
+        device.CreateVertexShader(&vs_blob, None, Some(&mut vs)).context("CreateVertexShader")?;
         let mut ps = None;
-        device.CreatePixelShader(blob_bytes(&ps_blob), None, Some(&mut ps)).context("CreatePixelShader")?;
+        device.CreatePixelShader(&ps_blob, None, Some(&mut ps)).context("CreatePixelShader")?;
 
         let elements = [
             D3D11_INPUT_ELEMENT_DESC {
@@ -380,7 +348,7 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
         ];
         let mut input_layout = None;
         device
-            .CreateInputLayout(&elements, blob_bytes(&vs_blob), Some(&mut input_layout))
+            .CreateInputLayout(&elements, &vs_blob, Some(&mut input_layout))
             .context("CreateInputLayout")?;
 
         let mut blend_desc = D3D11_BLEND_DESC::default();
@@ -1103,12 +1071,10 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             let now = Instant::now();
             if when <= now {
                 host.next_repaint = None;
+                // Hidden in the tray or minimized: no frame until shown again
+                // (showing paints it).
                 if host.is_window_drawable() {
                     host.window.request_redraw();
-                } else {
-                    // Window is hidden in the tray or minimized: keep periodic
-                    // state checks (e.g. self-update ready) without spinning.
-                    host.next_repaint = Some(now + Duration::from_secs(1));
                 }
             }
         }

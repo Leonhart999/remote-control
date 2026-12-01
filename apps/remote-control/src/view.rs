@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -153,10 +153,6 @@ struct Shared {
     hint: std::sync::atomic::AtomicU8,
     /// When the host said Ctrl+Alt+Del did not go through.
     no_sas: Mutex<Option<Instant>>,
-    /// Currently streamed host monitor index (-1 if unknown).
-    current_monitor: AtomicI32,
-    /// Monitor index to restore after a handoff reconnect (-1 if none pending).
-    restore_monitor: AtomicI32,
 }
 
 /// How long "Ctrl+Alt+Del did not go through" stays up.
@@ -379,7 +375,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
                 0
             }
             Err(_) => 0,
-        };
+        } | crate::proto::CAN_NO_WINDOWS;
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {
@@ -491,17 +487,14 @@ fn spawn_ctrl_read(
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
             match m {
-                Msg::Info { width, height, encoder, streaming } => {
-                    if let Some(s) = streaming {
-                        log!(
-                            "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
-                            s.fps,
-                            s.max_kbps as f64 / 1000.0,
-                            if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
-                        );
-                    }
-                    crate::video_rx::HOST_RESENDS.store(streaming.is_some_and(|s| s.resends), Ordering::Relaxed);
-                    crate::quality::set_streaming((width as u32, height as u32), streaming);
+                Msg::Info { width, height, encoder, streaming: s } => {
+                    log!(
+                        "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
+                        s.fps,
+                        s.max_kbps as f64 / 1000.0,
+                        if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
+                    );
+                    crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
@@ -522,6 +515,7 @@ fn spawn_ctrl_read(
                 Msg::Hint { what } => {
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
                     sh.hint.store(what, Ordering::SeqCst);
+                    window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
                 }
                 Msg::Pong { t_us } => {
                     sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
@@ -534,18 +528,26 @@ fn spawn_ctrl_read(
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
                         .collect();
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
-                    sh.current_monitor.store(current as i32, Ordering::SeqCst);
                     window::set_monitors(current as usize, &list);
-                    let want = sh.restore_monitor.swap(-1, Ordering::SeqCst);
-                    if want >= 0 && want as usize != current as usize && (want as usize) < list.len() {
-                        let _ = sh.ctrl.send(Msg::SelectMonitor { index: want as u8 });
-                    }
                 }
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
+                Msg::CursorPos { visible, x, y } => {
+                    window::set_host_cursor(if visible { Some((x, y)) } else { None });
+                }
+                Msg::VirtualDisplayDriverStatus { status, error } => {
+                    window::set_vdriver_status(status, error);
+                }
+                Msg::VirtualDisplayError { message } => {
+                    log!("virtual display error: {message}");
+                    window::set_vdisplay_error(message);
+                }
                 Msg::ClipOffer { seq, .. } => {
                     if let Some(c) = &clip {
                         c.on_offer(seq);
                     }
+                }
+                Msg::HostAudioState { volume, muted } => {
+                    crate::audio::config::on_host_audio_state(volume, muted);
                 }
                 _ => {}
             }
@@ -703,11 +705,9 @@ fn run_connected(
         paused: AtomicBool::new(false),
         hint: Default::default(),
         no_sas: Mutex::default(),
-        current_monitor: AtomicI32::new(-1),
-        restore_monitor: AtomicI32::new(-1),
     });
     let id = a.id.to_string();
-    let (_, init_quality) = crate::quality::start(&id, a.fps, a.mbps);
+    crate::quality::start(&id, a.fps, a.mbps);
     crate::quality::line_used(route.relay_only, !a.relay_only);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
     if !route.link.own().is_empty() {
@@ -744,14 +744,11 @@ fn run_connected(
         let streams = match rt.block_on(conn.open_bi()) {
             Ok((mut send, recv)) => {
                 let choice = crate::quality::choice();
-                // Hosts before the 画面 menu read only the first two: 自动 was their 20 Mbps.
-                let old_kbps = if choice.mbps == 0 { 20_000 } else { choice.mbps as u32 * 1000 };
                 let hello = Msg::Hello {
-                    max_kbps: old_kbps,
-                    fps: init_quality.fps,
                     caps,
                     proof: proof.clone(),
-                    quality: Some(choice.quality(init_screen)),
+                    quality: choice.quality(init_screen),
+                    vdisplay: crate::quality::build_vdisp_hello(&id, a.view_only),
                 };
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
@@ -885,6 +882,10 @@ fn run_connected(
         let frames_wake = frames.clone();
         window::set_resize_wake(Arc::new(move || frames_wake.wake()));
     }
+    {
+        let frames_wake = frames.clone();
+        window::set_cursor_wake(Arc::new(move || frames_wake.wake()));
+    }
 
     let render = {
         let (sh, frames) = (sh.clone(), frames.clone());
@@ -927,6 +928,8 @@ fn run_connected(
         );
         let sim_loss = a.sim_loss;
         let sim_burst = a.sim_burst;
+        let view_only = a.view_only;
+        let dev_id = id.clone();
         let rt_handle = rt.handle().clone();
         rt.spawn(async move {
             let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone());
@@ -935,7 +938,6 @@ fn run_connected(
                     reason = conn.closed() => Err(reason),
                     Some(want) = line_rx.recv() => Ok(want),
                 };
-                let prev_monitor = sh.current_monitor.load(Ordering::SeqCst);
                 let handoff_wait = switch_to.is_err();
                 let mut rejoin: Option<Rejoin> = None;
                 match switch_to {
@@ -1080,18 +1082,16 @@ fn run_connected(
                     };
 
                     let choice = crate::quality::choice();
-                    let old_kbps = if choice.mbps == 0 { 20_000 } else { choice.mbps as u32 * 1000 };
                     let screen = match crate::quality::screen() {
                         s if s.size == (0, 0) => init_screen,
                         s => s,
                     };
                     let quality = choice.quality(screen);
                     let hello = Msg::Hello {
-                        max_kbps: old_kbps,
-                        fps: quality.fps,
                         caps,
                         proof: proof.clone(),
-                        quality: Some(quality),
+                        quality,
+                        vdisplay: crate::quality::build_vdisp_hello(&dev_id, view_only),
                     };
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
@@ -1111,7 +1111,6 @@ fn run_connected(
                     sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
                     sh.waiting.store(false, Ordering::SeqCst);
                     sh.paused.store(false, Ordering::SeqCst);
-                    sh.restore_monitor.store(prev_monitor, Ordering::SeqCst);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let new_clip = match ClipSync::start_clip(&new_conn, ctrl_tx.clone(), false, false) {
                         Ok(c) => Some(c),
@@ -1339,9 +1338,8 @@ fn decode_batch(
     dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
     last_size: Option<(u32, u32)>,
     last_key_req: &mut Option<Instant>,
-) -> (Option<DecodedFrame>, bool) {
+) -> Option<DecodedFrame> {
     let mut newest = None;
-    let mut switched = false;
     for f in batch {
         let size = (f.header.width as u32, f.header.height as u32);
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
@@ -1355,7 +1353,6 @@ fn decode_batch(
             match Decoder::new(&gpu.device, size.0, size.1, codec) {
                 Ok(d) => {
                     *dec = Some((d, size, codec, f.header.yuv444));
-                    switched = true;
                     if last_size.is_some_and(|l| l != size) {
                         log!("stream now {}x{}", size.0, size.1);
                     }
@@ -1390,7 +1387,20 @@ fn decode_batch(
             }
         }
     }
-    (newest, switched)
+    newest
+}
+
+/// After a failed present: a new device and swap chain (the old ones may be
+/// lost); the caller drops its decoder and asks for a key frame.
+fn rebuild(gpu: &mut Gpu, pres: &mut Presenter, hwnd: HWND) {
+    if let Ok(g) = Gpu::default_adapter()
+        && let Ok(np) = Presenter::new(&g, hwnd)
+    {
+        *gpu = g;
+        *pres = np;
+    } else {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Decodes every frame (delta frames depend on each other) and presents the newest.
@@ -1404,7 +1414,6 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     let mut last: Option<(Picture, (u32, u32))> = None;
     let mut last_shown: Option<Instant> = None;
     let mut last_key_req: Option<Instant> = None;
-    let mut dec_switched = false;
     let mut pending_present = false;
     const MINIMIZE_THROTTLE_AFTER: Duration = Duration::from_secs(2);
     const MINIMIZE_THROTTLE_FPS: u8 = 5;
@@ -1449,44 +1458,26 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
 
         let mut newest = None;
         if !batch.is_empty() {
-            let (d, switched) = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
-            if switched {
-                dec_switched = true;
-            }
-            newest = d;
+            newest = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
         }
 
         if let Some(mut f) = newest {
             if minimized {
                 last = Some((f.pic, f.size));
                 pending_present = true;
-                if dec_switched {
-                    pres.clear_cache();
-                    dec_switched = false;
-                }
                 continue;
             }
             if !pres.wait_ready(100) {
                 last = Some((f.pic, f.size));
                 pending_present = true;
-                if dec_switched {
-                    pres.clear_cache();
-                    dec_switched = false;
-                }
                 continue;
             }
             // Swapchain is ready now; drain any newer frames that arrived during the wait.
             if let Some(more) = frames.take_wait(Duration::ZERO)
                 && !more.is_empty()
+                && let Some(n) = decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req)
             {
-                let (newer, switched) =
-                    decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
-                if switched {
-                    dec_switched = true;
-                }
-                if let Some(n) = newer {
-                    f = n;
-                }
+                f = n;
             }
             match show(&mut pres, &gpu, &f.pic, f.size, hwnd) {
                 Ok(Show::Shown) => {
@@ -1519,29 +1510,15 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     dec = None;
                     last = None;
                     pending_present = false;
-                    dec_switched = false;
-                    pres.clear_cache();
-                    if let Ok(g) = Gpu::default_adapter()
-                        && let Ok(np) = Presenter::new(&g, hwnd)
-                    {
-                        gpu = g;
-                        pres = np;
-                    } else {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    rebuild(&mut gpu, &mut pres, hwnd);
                     maybe_request_key(sh, &mut last_key_req, Instant::now());
                     continue;
                 }
             }
             last = Some((f.pic, f.size));
-            if dec_switched {
-                // Drop SRVs cached for the previous decoder's `last` picture.
-                pres.clear_cache();
-                dec_switched = false;
-            }
         } else if !minimized
             && let Some((p, s)) = &last
-            && (pending_present || pres.resized())
+            && (pending_present || pres.resized() || window::take_host_cursor_dirty())
         {
             match show(&mut pres, &gpu, p, *s, hwnd) {
                 Ok(Show::Shown) => {
@@ -1559,17 +1536,8 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     dec = None;
                     last = None;
                     pending_present = false;
-                    dec_switched = false;
-                    pres.clear_cache();
-                    if let Ok(g) = Gpu::default_adapter()
-                        && let Ok(np) = Presenter::new(&g, hwnd)
-                    {
-                        gpu = g;
-                        pres = np;
-                        maybe_request_key(sh, &mut last_key_req, Instant::now());
-                    } else {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    rebuild(&mut gpu, &mut pres, hwnd);
+                    maybe_request_key(sh, &mut last_key_req, Instant::now());
                 }
             }
         }
@@ -1577,7 +1545,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,shrunk_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved";
+const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved";
 
 #[allow(clippy::too_many_arguments)]
 async fn stats_loop(
@@ -1614,9 +1582,10 @@ async fn stats_loop(
             continue;
         }
         let conn = sh.active_conn.lock().unwrap().clone();
-        // The task waiting on `closed()` shows why and closes the window.
-        if conn.close_reason().is_some() {
-            if is_handoff_close(&conn) {
+        // The task waiting on `closed()` shows why and closes the window, or
+        // rejoins: then keep going even if it has not set `reconnecting` yet.
+        if let Some(reason) = conn.close_reason() {
+            if rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() {
                 continue;
             }
             return Ok(());
@@ -1638,7 +1607,6 @@ async fn stats_loop(
         let total = host_ms + net_ms + local_ms;
         let (in50, in95) = (percentile(&inp, 50.0), percentile(&inp, 95.0));
         let skipped = host.skipped_pm as f64 / 10.0;
-        let shrunk = host.shrunk_pm as f64 / 10.0;
         let mbps = k.bytes as f64 * 8.0 / 1e6;
         let rate_mbps = host.rate_kbps as f64 / 1000.0;
         let decode_ms = percentile(&r.decode_ms, 50.0);
@@ -1690,7 +1658,7 @@ async fn stats_loop(
         }
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
         println!(
-            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% shrunk {shrunk:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
+            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
             r.presented,
             path.label(),
             ms(host.encode_p50_us),
@@ -1708,7 +1676,7 @@ async fn stats_loop(
         if let Some(f) = file.as_mut() {
             writeln!(
                 f,
-                "{t},{},{mbps:.2},{rate_mbps:.2},{},{path_rtt:.2},{frame_rtt:.2},{:.2},{host_ms:.2},{:.2},{:.2},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skipped:.1},{shrunk:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{}",
+                "{t},{},{mbps:.2},{rate_mbps:.2},{},{path_rtt:.2},{frame_rtt:.2},{:.2},{host_ms:.2},{:.2},{:.2},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skipped:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{}",
                 r.presented,
                 path.label(),
                 ms(host.frame_rtt_p95_us),

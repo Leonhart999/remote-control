@@ -27,9 +27,7 @@
 //! home and not told to others.
 //!
 //! A relay is this computer's own once it joined it with one of the relay's
-//! codes; nothing hands a relay on to other computers. Hellos and welcomes
-//! still carry an empty `grant`, so an older version on the other side
-//! drops a relay it was once given here.
+//! codes; nothing hands a relay on to other computers.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,6 +66,8 @@ pub struct Options {
     /// Answer LAN discovery and look for devices on the LAN.
     pub lan: bool,
     pub pipe: PipeConfig,
+    /// Own the SudoVDA virtual display manager (true for helper/lobby/host; false for short-lived CLI/tests).
+    pub manage_vdisplays: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +254,11 @@ struct St {
     /// (`relay_watch_loop`): its round trip in ms, None when it did not answer.
     /// Missing: not probed yet.
     relay_up: BTreeMap<String, Option<u32>>,
+    /// Active reachable address for each multi-address own relay group (keyed
+    /// by `g[0].to_string()`), so when `g[0]` (e.g. IPv6) fails we fail over to
+    /// a working alternate address (e.g. `g[1]` IPv4) while keeping one
+    /// endpoint connection per relay.
+    relay_active: BTreeMap<String, RelayUrl>,
     /// Active hosting authorization carried across service handoff.
     handoff_host: Option<(EndpointId, String, Instant)>,
 }
@@ -288,6 +293,10 @@ struct Shared {
     watching: Mutex<BTreeSet<Vec<RelayUrl>>>,
     /// No own relay answers: the public relays are in the endpoint's map.
     fallback: std::sync::atomic::AtomicBool,
+    /// Wakes `fallback_loop` to probe the relays now (re-test, relay list changed).
+    fallback_wake: Notify,
+    /// Host virtual display manager (present when `opts.manage_vdisplays` is true).
+    vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
 }
 
 #[derive(Clone)]
@@ -318,9 +327,6 @@ const REDIAL_CAP: Duration = Duration::from_secs(120);
 const FORGOTTEN_TRIES: u32 = 2;
 /// At start, the devices are tried this far apart, not all at once.
 const START_STAGGER: Duration = Duration::from_millis(250);
-/// A peer whose home is a self-hosted relay is looked for at the public
-/// relays too only every this many failed tries.
-const PUBLIC_EVERY_SELF_HOSTED: u32 = 4;
 /// Hello on a connection while the device has a newer one to this computer:
 /// this long for the answer before the newer one shows the card.
 const RIVAL_ASK_WAIT: Duration = Duration::from_secs(2);
@@ -365,21 +371,6 @@ fn redial_wait(fails: u32) -> Duration {
     REDIAL_FIRST.saturating_mul(1 << fails.saturating_sub(1).min(16)).min(REDIAL_CAP)
 }
 
-/// Whether try number `round` (0: the first) of a peer at `home` goes to
-/// the public relays too: always when its home is unknown, every other try
-/// when its home is a public relay, every `PUBLIC_EVERY_SELF_HOSTED` when it
-/// is at a self-hosted relay (it falls back to the public ones only when
-/// that relay is gone).
-fn public_round(home: &[RelayUrl], round: u32) -> bool {
-    if home.is_empty() {
-        true
-    } else if home.iter().any(|h| net::public_index(h).is_none()) {
-        round % PUBLIC_EVERY_SELF_HOSTED == PUBLIC_EVERY_SELF_HOSTED - 1
-    } else {
-        round % 2 == 1
-    }
-}
-
 fn short(id: &EndpointId) -> String {
     format!("{} {}", crate::i18n::tr("设备", "Device"), &id.to_string()[..6])
 }
@@ -412,11 +403,23 @@ fn first_of(group: &[RelayUrl], first: &RelayUrl) -> Vec<RelayUrl> {
     v
 }
 
-/// The own relays the endpoint stays connected to: every one, at its first
-/// address (one connection per relay: a second one from the same key would
-/// push the first off). Others reach this computer through any of them.
-fn own_map(s: &Settings) -> Option<Vec<RelayUrl>> {
-    let v: Vec<RelayUrl> = s.relays.iter().filter_map(|g| g.first().cloned()).collect();
+/// The address currently used for relay group `g`: the last reachable
+/// override from `relay_watch_loop` if still in `g`, else `g[0]`.
+fn active_url(g: &[RelayUrl], active: &BTreeMap<String, RelayUrl>) -> Option<RelayUrl> {
+    let key = g.first()?.to_string();
+    if let Some(u) = active.get(&key)
+        && g.contains(u)
+    {
+        return Some(u.clone());
+    }
+    g.first().cloned()
+}
+
+/// The own relays the endpoint stays connected to: every one, at its active
+/// reachable address (one connection per relay: a second one from the same key
+/// would push the first off). Others reach this computer through any of them.
+fn own_map(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> Option<Vec<RelayUrl>> {
+    let v: Vec<RelayUrl> = s.relays.iter().filter_map(|g| active_url(g, active)).collect();
     (!v.is_empty()).then_some(v)
 }
 
@@ -427,8 +430,8 @@ fn primary_of(s: &Settings) -> Option<&Vec<RelayUrl>> {
 
 /// Every own relay gets the guest list (`guests_loop`), and the endpoint is
 /// at all of them.
-fn relays_of(s: &Settings) -> net::Relays {
-    net::Relays { own: own_map(s).unwrap_or_default(), public: s.public_relays, theirs: Vec::new(), token: None, keep: true }
+fn relays_of(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> net::Relays {
+    net::Relays { own: own_map(s, active).unwrap_or_default(), public: s.public_relays, theirs: Vec::new(), token: None, keep: true }
 }
 
 /// The relays in the endpoint's map for `r` (public fallback aside).
@@ -653,7 +656,8 @@ impl Shared {
         for p in st.peers.values() {
             p.wake.notify_one();
         }
-        let after = relays_of(&st.settings);
+        st.relay_active.retain(|k, u| st.settings.relays.iter().any(|g| g.first().is_some_and(|f| f.to_string() == *k) && g.contains(u)));
+        let after = relays_of(&st.settings, &st.relay_active);
         net::set_primary(primary_of(&st.settings).cloned().unwrap_or_default());
         let (old, new) = (map_urls(&before), map_urls(&after));
         if old.iter().any(|u| !new.contains(u)) {
@@ -666,6 +670,7 @@ impl Shared {
         if before != after {
             let ep = self.ep();
             tokio::spawn(async move { apply_relays(&ep, &before, &after).await });
+            self.fallback_wake.notify_one();
         }
     }
 
@@ -869,7 +874,7 @@ impl Shared {
 
     /// Where to look for `id`: its addresses, and relays (its home, this
     /// computer's own relay, and the public ones every other round when its
-    /// home is unknown or did not work; only every `PUBLIC_EVERY_SELF_HOSTED`
+    /// home is unknown or did not work; only every `net::PUBLIC_EVERY_SELF_HOSTED`
     /// rounds when its home is a self-hosted relay).
     fn dial_plan(&self, st: &St, id: &EndpointId, round: u32) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let p = st.peers.get(id);
@@ -899,8 +904,8 @@ impl Shared {
             None => d.map(|d| d.relays.clone()).unwrap_or_default(),
         };
         relays.extend(home.iter().filter(|h| public_ok || net::public_index(h).is_none()).cloned());
-        relays.extend(own_map(&st.settings).unwrap_or_default());
-        if public_ok && public_round(&home, round) {
+        relays.extend(own_map(&st.settings, &st.relay_active).unwrap_or_default());
+        if public_ok && net::public_round(&home, round) {
             relays.extend(net::public_relays());
         }
         let mut seen = BTreeSet::new();
@@ -1037,7 +1042,7 @@ impl Shared {
         let event = self.wish(st, id);
         let home = url_list(&self.home_list(st));
         let token = st.peers.get(id).and_then(|p| p.token);
-        (Msg::MeetHi { name: st.settings.shown_name(), home, token, event, grant: Some(String::new()), platform: proto::PLATFORM_PC }, event)
+        (Msg::MeetHi { name: st.settings.shown_name(), home, token, event, platform: proto::PLATFORM_PC }, event)
     }
 
     /// Status of a connected device from its connection's selected path.
@@ -1204,7 +1209,6 @@ impl Shared {
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
-            grant: Some(String::new()),
             event,
             platform: proto::PLATFORM_PC,
         };
@@ -1241,8 +1245,12 @@ impl Shared {
         }
         let open = self.lobby_open(&st);
         let known = |st: &St| self.knows(st, &from);
+        // A device met on the LAN takes its code too: then it stays when the
+        // LAN no longer shows it.
+        let lan_met = st.peers.get(&from).is_some_and(|p| p.met == Some(Met::Lan));
         if let Some(t) = token
-            && !known(&st)
+            && st.store.get(&from).is_none()
+            && (lan_met || !known(&st))
         {
             let refuse = match st.codes.iter().find(|c| c.token == t) {
                 _ if !open => Some(meet::REFUSE_CODE_UNKNOWN),
@@ -1252,18 +1260,22 @@ impl Shared {
                 Some(_) => None,
             };
             if let Some(r) = refuse {
-                log!("{} ({name}) brought a code: refused ({})", from.fmt_short(), meet::refusal_text(r));
-                return Msg::MeetRefuse { reason: r };
+                // Welcome without it all the same when known on the LAN.
+                if !known(&st) {
+                    log!("{} ({name}) brought a code: refused ({})", from.fmt_short(), meet::refusal_text(r));
+                    return Msg::MeetRefuse { reason: r };
+                }
+            } else {
+                if let Some(c) = st.codes.iter_mut().find(|c| c.token == t) {
+                    c.by = Some(from);
+                }
+                log!("{} ({name}) used a connection code", from.fmt_short());
+                if st.store.is_forgotten(&from) {
+                    st.store.remove(&from);
+                    self.save(&mut st);
+                }
+                st.peers.entry(from).or_insert_with(Peer::new).met = Some(Met::Code);
             }
-            if let Some(c) = st.codes.iter_mut().find(|c| c.token == t) {
-                c.by = Some(from);
-            }
-            log!("{} ({name}) used a connection code", from.fmt_short());
-            if st.store.is_forgotten(&from) {
-                st.store.remove(&from);
-                self.save(&mut st);
-            }
-            st.peers.entry(from).or_insert_with(Peer::new).met = Some(Met::Code);
         }
         if st.store.is_forgotten(&from) {
             return Msg::MeetRefuse { reason: meet::REFUSE_FORGOTTEN };
@@ -1278,6 +1290,8 @@ impl Shared {
             p.met = Some(Met::Lan);
             if let Some(a) = lan_direct {
                 p.reached_at = Some(a);
+                // Or its peer task, started below, finds it off the LAN and drops it.
+                p.lan = Some((a, Instant::now()));
             }
         }
         {
@@ -1518,7 +1532,7 @@ impl Node {
         let handoff = load_handoff(&handoff_path(&opts.key));
         let detoured = net::ipv6_detour().is_some();
         net::set_primary(primary_of(&settings).cloned().unwrap_or_default());
-        let ep = net::node_endpoint(secret.clone(), &relays_of(&settings)).await?;
+        let ep = net::node_endpoint(secret.clone(), &relays_of(&settings, &BTreeMap::new())).await?;
         let me = ep.id();
         log!("node: device id {me}{}", if opts.service { " (service)" } else { "" });
         for a in ep.bound_sockets() {
@@ -1567,8 +1581,16 @@ impl Node {
             suggest: None,
             relay_ok: BTreeMap::new(),
             relay_up: BTreeMap::new(),
+            relay_active: BTreeMap::new(),
             handoff_host,
         };
+        let vdisplay = opts.manage_vdisplays.then(|| {
+            crate::vdisplay::VirtualDisplayManager::new(
+                me.to_string(),
+                crate::vdisplay::config_path(&opts.key),
+                None,
+            )
+        });
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             detoured: detoured.into(),
             meets: Mutex::default(),
@@ -1580,7 +1602,21 @@ impl Node {
             resync: Mutex::default(),
             watching: Mutex::default(),
             fallback: Default::default(),
+            fallback_wake: Notify::new(),
+            vdisplay,
         });
+        if let Some(vd) = &sh.vdisplay {
+            let weak = Arc::downgrade(&sh);
+            vd.set_on_change(Arc::new(move || {
+                if let Some(sh) = weak.upgrade() {
+                    sh.changed();
+                }
+            }));
+            let vd_restore = vd.clone();
+            let _ = std::thread::Builder::new()
+                .name("vdisplay-restore".into())
+                .spawn(move || vd_restore.restore_persistent());
+        }
         {
             // One after the other, not all at once (public relays rate-limit
             // a burst): devices met before first, deleted ones last.
@@ -1604,6 +1640,12 @@ impl Node {
         tokio::spawn(keep_loop(sh.clone()));
         tokio::spawn(v6_loop(sh.clone()));
         Ok(Node { sh })
+    }
+
+    /// Returns the host's virtual display manager when enabled on this node.
+    #[allow(dead_code)]
+    pub fn vdisplay(&self) -> Option<crate::vdisplay::VirtualDisplayManager> {
+        self.sh.vdisplay.clone()
     }
 
     /// Goes offline for good (the service takes over): sessions end, the
@@ -1642,6 +1684,12 @@ impl Node {
         // The device key stays taken until the endpoint and its relay
         // connections are gone: the helper waits for it before it goes online.
         self.sh.close_endpoint(HANDOFF_CLOSE_WAIT).await;
+        // After the sessions on them are gone, and before the service may
+        // start: it would not know the controllers' displays (they would
+        // never expire), and the persistent ones need pings until it does.
+        if let Some(vd) = &self.sh.vdisplay {
+            vd.shutdown(true);
+        }
         self.sh.st.lock().unwrap().hosting = None;
         self.sh.lock.lock().unwrap().take();
         log!("node stopped for handoff");
@@ -1693,6 +1741,16 @@ impl Node {
         }
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
         self.sh.close_endpoint(left).await;
+        if let Some(vd) = &self.sh.vdisplay {
+            // In service mode, helper stops on user switch / logoff are followed
+            // by a new helper within ~0.5s: keeping the persistent displays
+            // avoids flicker and lets the new helper renew the 3s watchdog; on
+            // real service stop SudoVDA's 3s watchdog auto-cleans them. The
+            // controllers' displays go at once (the new helper would not know
+            // them). On shutdown or non-service exit, all go.
+            let keep = self.sh.opts.service && code != net::CLOSE_SHUTDOWN;
+            vd.shutdown(keep);
+        }
     }
 
     /// One request from the lobby (see the module comment and `lobby`).
@@ -1703,6 +1761,10 @@ impl Node {
         let r = match f[0] {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
             "peek" => Ok(self.snapshot(false, None)),
+            "relay-probe" => {
+                self.sh.fallback_wake.notify_one();
+                Ok(String::new())
+            }
             "lobby-closed" => Ok(self.lobby_closing(f.get(1).copied().unwrap_or(""))),
             "log" => self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)),
             "code" => self.issue_code(),
@@ -1756,6 +1818,21 @@ impl Node {
                 self.sh.st.lock().unwrap().suggest = None;
                 Ok(String::new())
             }
+            "vdisplay-status" => self.vdisplay_status(),
+            "vdisplay-list" => self.vdisplay_list(),
+            "vdisplay-add" => match (
+                f.get(1).and_then(|s| s.parse::<u16>().ok()),
+                f.get(2).and_then(|s| s.parse::<u16>().ok()),
+            ) {
+                (Some(w), Some(h)) => {
+                    let hz: u16 = f.get(3).and_then(|s| s.parse().ok()).unwrap_or(crate::vdisplay::DEFAULT_HZ);
+                    self.vdisplay_add(w, h, hz)
+                }
+                _ => Err(anyhow!("bad dimensions")),
+            },
+            "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
+            "vdisplay-install" => self.vdisplay_install(),
+            "vdisplay-uninstall" => self.vdisplay_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
         self.sh.changed();
@@ -1840,7 +1917,8 @@ impl Node {
                 (_, Some(None)) if primary => ("pdown", stand_in.clone()),
                 (_, Some(None)) => ("down", None),
             };
-            out += &format!("relay\t{}\t{state}\t{}\n", url_list(g), via.unwrap_or_default());
+            let ms = up(g).flatten().map_or_else(String::new, |m| m.to_string());
+            out += &format!("relay\t{}\t{state}\t{}\t{ms}\n", url_list(g), via.unwrap_or_default());
         }
         if let Some(h) = &st.hosting {
             out += &format!("hosting\t{}\t{}\n", h.id, h.name);
@@ -1878,7 +1956,74 @@ impl Node {
         for r in rows {
             out += &r;
         }
+        if let Some(vd) = &sh.vdisplay {
+            let (state, err) = format_driver_state(&vd.driver_state(false));
+            let (lw, lh, lhz) = vd.last_local_spec();
+            out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
+            for d in vd.list() {
+                out += &format_vdisp_row(&d);
+            }
+        }
         out
+    }
+
+    fn vdisplay_mgr(&self) -> Result<&crate::vdisplay::VirtualDisplayManager> {
+        self.sh
+            .vdisplay
+            .as_ref()
+            .ok_or_else(|| anyhow!("virtual display manager is disabled on this node"))
+    }
+
+    fn vdisplay_status(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let (state, err) = format_driver_state(&vd.driver_state(true));
+        let count = vd.list().len();
+        let (lw, lh, lhz) = vd.last_local_spec();
+        Ok(format!("{state}\t{count}\t{lw}\t{lh}\t{lhz}\t{err}"))
+    }
+
+    fn vdisplay_list(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let mut out = String::new();
+        for d in vd.list() {
+            out += &format_vdisp_row(&d);
+        }
+        Ok(out)
+    }
+
+    fn vdisplay_add(&self, w: u16, h: u16, hz: u16) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let info = vd.add_persistent(w, h, hz)?;
+        Ok(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            info.slot, info.id, info.device_name, info.width, info.height, info.hz
+        ))
+    }
+
+    fn vdisplay_close(&self, target: &str) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(anyhow!("missing virtual display slot or id"));
+        }
+        let removed = if let Ok(slot) = target.parse::<u8>() {
+            vd.close_by_slot(slot)?
+        } else {
+            vd.close_by_id(target)?
+        };
+        Ok(format!("{}\t{}", removed.slot, removed.id))
+    }
+
+    fn vdisplay_install(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        vd.install_driver()?;
+        Ok(String::new())
+    }
+
+    fn vdisplay_uninstall(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        vd.uninstall_driver()?;
+        Ok(String::new())
     }
 
     fn issue_code(&self) -> Result<String> {
@@ -2038,6 +2183,8 @@ impl Node {
     fn remove_relay(&self, urls: &str) -> Result<String> {
         let relay = self.own_relay(urls)?;
         self.settings(|s| {
+            // The next one does not become the primary by moving up.
+            s.primary &= s.relays.first() != Some(&relay);
             s.relays.retain(|g| *g != relay);
         });
         Ok(String::new())
@@ -2062,7 +2209,7 @@ impl Node {
     /// addresses gives way to it.
     fn put_relay(&self, relay: Vec<RelayUrl>, primary: bool) {
         let mut st = self.sh.st.lock().unwrap();
-        let before = relays_of(&st.settings);
+        let before = relays_of(&st.settings, &st.relay_active);
         let at = st.settings.relays.iter().position(|g| *g == relay || g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
         st.settings.relays.retain(|g| *g != relay && !g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
         if primary {
@@ -2175,7 +2322,7 @@ impl Node {
             relays.retain(|r| net::public_index(r).is_none());
         }
         let own_relays: Vec<String> =
-            own_map(&st.settings).unwrap_or_default().iter().map(|r| r.to_string()).collect();
+            own_map(&st.settings, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
         format!(
             "{}\t{}\t{}\t{}\t{}",
             list(addrs.iter().map(|a| a.to_string()).collect()),
@@ -2188,7 +2335,7 @@ impl Node {
 
     fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
         let mut st = self.sh.st.lock().unwrap();
-        let before = relays_of(&st.settings);
+        let before = relays_of(&st.settings, &st.relay_active);
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
@@ -2249,6 +2396,39 @@ fn relay_error(e: anyhow::Error) -> anyhow::Error {
             anyhow!("{prefix}{e:#}")
         }
     }
+}
+
+fn format_driver_state(s: &crate::vdisplay::DriverState) -> (&'static str, String) {
+    match s {
+        crate::vdisplay::DriverState::Installed => ("installed", String::new()),
+        crate::vdisplay::DriverState::NotInstalled => ("not_installed", String::new()),
+        crate::vdisplay::DriverState::Installing => ("installing", String::new()),
+        crate::vdisplay::DriverState::Failed(msg) => ("failed", msg.replace(['\t', '\r', '\n'], " ")),
+    }
+}
+
+fn format_vdisp_row(d: &crate::vdisplay::VirtualDisplayInfo) -> String {
+    let (src_kind, src_name) = match &d.source {
+        crate::vdisplay::DisplaySource::Local => ("local", String::new()),
+        crate::vdisplay::DisplaySource::Remote { peer_name, .. } => {
+            ("remote", peer_name.replace(['\t', '\r', '\n'], " "))
+        }
+    };
+    let expires = d.expires_in_secs().map(|s| s.to_string()).unwrap_or_default();
+    format!(
+        "vdisp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        d.slot,
+        d.id,
+        d.device_name,
+        d.width,
+        d.height,
+        d.hz,
+        d.dpi_percent,
+        d.kind.as_str(),
+        src_kind,
+        src_name,
+        expires,
+    )
 }
 
 /// One `dev` line of the snapshot.
@@ -2447,6 +2627,8 @@ fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
 async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
     // When `conn` last answered a hello.
     let mut answered: Option<Instant> = None;
+    let mut warmup = 8u32;
+    let mut last_settle = Instant::now();
     loop {
         if conn.close_reason().is_some() {
             return false;
@@ -2525,9 +2707,9 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
         }
         // Hello again now and then: when only this side can call, the other
         // side's news (a request to remember) comes back in the welcome.
-        // Poll every 500 ms for the first 4 s so initial RTT spikes settle visibly fast.
-        let mut last_settle = Instant::now();
-        let warmup_rounds = 8u32;
+        // Poll every 500 ms for the first 4 s of the connection so initial RTT
+        // spikes settle visibly fast.
+        let warmup_rounds = std::mem::take(&mut warmup);
         let mut rounds = 0u32;
         loop {
             let interval = if rounds < warmup_rounds {
@@ -2551,7 +2733,9 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                     drop(st);
                     sh.changed();
                     rounds += 1;
-                    if rounds >= warmup_rounds + (every.saturating_sub(2)) {
+                    // The 4 s of warmup rounds stand in for two `STATUS_EVERY` rounds.
+                    let target = if warmup_rounds > 0 { warmup_rounds + every.saturating_sub(2) } else { every };
+                    if rounds >= target {
                         break;
                     }
                 }
@@ -2783,7 +2967,7 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         return log!("desktop connection from {}: no control stream", remote.fmt_short());
     };
     let hello = match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await {
-        Ok(Ok(Msg::Hello { max_kbps, fps, caps, proof, quality })) => (host::Hello { max_kbps, fps, caps, quality }, proof),
+        Ok(Ok(Msg::Hello { caps, proof, quality, vdisplay })) => (host::Hello { caps, quality, vdisplay }, proof),
         _ => {
             conn.close(net::CLOSE_NOT_MET.into(), b"expected hello");
             return;
@@ -2807,7 +2991,18 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     };
     log!("{name} ({}) controls this computer now", device.fmt_short());
     sh.changed();
-    let r = host::session(conn.clone(), send, recv, hello.0, sh.opts.pipe, sh.opts.service).await;
+    let r = host::session(
+        conn.clone(),
+        send,
+        recv,
+        hello.0,
+        sh.opts.pipe,
+        sh.opts.service,
+        device.to_string(),
+        name.clone(),
+        sh.vdisplay.clone(),
+    )
+    .await;
     match r {
         Ok(()) => log!("{name} left"),
         Err(e) => log!("session with {name} ended: {e:#}"),
@@ -2884,8 +3079,26 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             return Err(net::CLOSE_NOT_MET);
         }
         let name = sh.shown_name(&st, &device);
+        let listed = st.store.get(&device).cloned();
+        let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
+        hosting_over(&mut st);
         match &st.hosting {
-            Some(h) if h.id != device => return Err(net::CLOSE_BUSY),
+            Some(h) if h.id != device => {
+                if !can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
+                    return Err(net::CLOSE_BUSY);
+                }
+                if !st.settings.lock_control && !desktop::user_desktop_shown() {
+                    return Err(net::CLOSE_LOCKED);
+                }
+                log!(
+                    "yielding idle LINGER for {} to auto-accept device {name} ({})",
+                    h.name,
+                    device.fmt_short()
+                );
+                st.hosting = None;
+                start_hosting(sh, &mut st, device, &name);
+                return Ok(name);
+            }
             // Already let in: one more window, shell or command.
             Some(_) => {
                 start_hosting(sh, &mut st, device, &name);
@@ -2900,11 +3113,10 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             return Ok(shown);
         }
-        let listed = st.store.get(&device).cloned();
         if !st.settings.lock_control && !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
         }
-        if listed.as_ref().is_some_and(|d| d.auto_accept) {
+        if auto_accept {
             start_hosting(sh, &mut st, device, &name);
             return Ok(name);
         }
@@ -2966,6 +3178,13 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
     }
     start_hosting(sh, &mut st, device, &name);
     Ok(name)
+}
+
+/// An idle hosting slot (`uses == 0`, only keeping `LINGER` alive after an
+/// `exec`/copy or dropped session) yields immediately when another saved
+/// "my computer" (`auto_accept`) connects instead of returning `CLOSE_BUSY`.
+fn can_yield_idle_hosting(host_id: EndpointId, uses: u32, incoming: EndpointId, auto_accept: bool) -> bool {
+    host_id != incoming && uses == 0 && auto_accept
 }
 
 fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
@@ -3352,36 +3571,74 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
 async fn fallback_loop(sh: Arc<Shared>) {
     use std::sync::atomic::Ordering::SeqCst;
     let mut down_since: Option<Instant> = None;
+    let mut pending_switch: BTreeMap<String, RelayUrl> = BTreeMap::new();
     loop {
         if sh.is_stopped() {
             return;
         }
-        let (groups, public_ok) = {
+        let (groups, public_ok, cur_active, prev_up) = {
             let st = sh.st.lock().unwrap();
-            (st.settings.relays.clone(), st.settings.public_relays)
+            (
+                st.settings.relays.clone(),
+                st.settings.public_relays,
+                st.relay_active.clone(),
+                st.relay_up.clone(),
+            )
         };
         if groups.is_empty() {
             // No own relay: the public relays are the endpoint's own anyway (`apply_relays`).
             sh.fallback.store(false, SeqCst);
             down_since = None;
-            tokio::time::sleep(RELAY_PROBE_EVERY).await;
+            pending_switch.clear();
+            tokio::select! {
+                _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
+                _ = sh.fallback_wake.notified() => {}
+            }
             continue;
         }
         let mut probes = tokio::task::JoinSet::new();
         for g in groups.iter().cloned() {
+            let key = g[0].to_string();
+            let cur = active_url(&g, &cur_active).unwrap_or_else(|| g[0].clone());
+            let was_up = prev_up.get(&key).copied().flatten().is_some();
             probes.spawn(async move {
-                let rtt = rc_relay::client::ping_rtt(&g, &rc_relay::tls::ca(), RELAY_PROBE_WAIT).await.ok();
-                (g[0].to_string(), rtt.map(|d| d.as_millis().clamp(1, u32::MAX as u128) as u32))
+                let res = rc_relay::client::ping_rtt_url(&g, &rc_relay::tls::ca(), RELAY_PROBE_WAIT).await.ok();
+                let switch = if g.len() > 1
+                    && let Some((winner, _)) = &res
+                    && *winner != cur
+                {
+                    let cur_dead = !was_up
+                        || rc_relay::client::ping_rtt(&[cur.clone()], &rc_relay::tls::ca(), Duration::from_secs(2))
+                            .await
+                            .is_err();
+                    Some((cur, winner.clone(), cur_dead))
+                } else {
+                    None
+                };
+                let ms = res.map(|(_, d)| d.as_millis().clamp(1, u32::MAX as u128) as u32);
+                (key, ms, switch)
             });
         }
         let mut seen = BTreeMap::new();
+        let mut switches = Vec::new();
         while let Some(r) = probes.join_next().await {
-            if let Ok((k, v)) = r {
-                seen.insert(k, v);
+            if let Ok((k, v, sw)) = r {
+                seen.insert(k.clone(), v);
+                if let Some((cur, winner, cur_dead)) = sw {
+                    if cur_dead || pending_switch.get(&k) == Some(&winner) {
+                        pending_switch.remove(&k);
+                        switches.push((k, cur, winner));
+                    } else {
+                        pending_switch.insert(k, winner);
+                    }
+                } else {
+                    pending_switch.remove(&k);
+                }
             }
         }
+        pending_switch.retain(|k, _| seen.contains_key(k));
         let any_up = seen.values().any(Option::is_some);
-        {
+        let relay_swap = {
             let mut st = sh.st.lock().unwrap();
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
             let primary = primary_of(&st.settings).map(|g| g[0].to_string());
@@ -3392,9 +3649,34 @@ async fn fallback_loop(sh: Arc<Shared>) {
                 log!("the primary relay {p} {}", if up { "answers again" } else { "does not answer: connections take the best other relay" });
             }
             st.relay_up = seen;
-            if was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() {
+            let swap = if !switches.is_empty() {
+                let before = relays_of(&st.settings, &st.relay_active);
+                let mut changed = false;
+                for (key, cur, winner) in switches {
+                    let still_in_group = st
+                        .settings
+                        .relays
+                        .iter()
+                        .any(|g| g.first().is_some_and(|f| f.to_string() == key) && g.contains(&winner));
+                    if still_in_group {
+                        log!("relay {key}: switching endpoint address {cur} -> {winner}");
+                        st.relay_active.insert(key, winner);
+                        changed = true;
+                    }
+                }
+                let after = relays_of(&st.settings, &st.relay_active);
+                (changed && before != after).then_some((before, after))
+            } else {
+                None
+            };
+            if was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() || swap.is_some() {
                 sh.changed();
             }
+            swap
+        };
+        if let Some((before, after)) = relay_swap {
+            apply_relays(&sh.ep(), &before, &after).await;
+            wake_all(&sh);
         }
         let on = sh.fallback.load(SeqCst);
         if any_up || (on && !public_ok) {
@@ -3413,7 +3695,10 @@ async fn fallback_loop(sh: Arc<Shared>) {
                 wake_all(&sh);
             }
         }
-        tokio::time::sleep(RELAY_PROBE_EVERY).await;
+        tokio::select! {
+            _ = tokio::time::sleep(RELAY_PROBE_EVERY) => {}
+            _ = sh.fallback_wake.notified() => {}
+        }
     }
 }
 
@@ -3633,7 +3918,7 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
     let relays = {
         let st = sh.st.lock().unwrap();
-        relays_of(&st.settings)
+        relays_of(&st.settings, &st.relay_active)
     };
     // First, so the relay never sees two endpoints with this id. Meet
     // connections end with it; both sides dial again (this one at the
@@ -4293,16 +4578,6 @@ mod handoff_tests {
         assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
     }
 
-    #[test]
-    fn public_relays_rarely_for_a_self_hosted_home() {
-        let own: Vec<RelayUrl> = vec!["https://relay.example.com:7843/".parse().unwrap()];
-        let public = vec![net::public_relays()[0].clone()];
-        let rounds = |home: &[RelayUrl]| (0..8).filter(|&r| public_round(home, r)).collect::<Vec<u32>>();
-        assert_eq!(rounds(&[]), (0..8).collect::<Vec<u32>>(), "home unknown: always");
-        assert_eq!(rounds(&public), [1, 3, 5, 7], "public home: every other try");
-        assert_eq!(rounds(&own), [3, 7], "self-hosted home: every 4th try");
-    }
-
     /// A desktop session lost on the way keeps the permission for the
     /// viewer's reconnect (45 s); one that either side closed does not.
     #[test]
@@ -4657,5 +4932,34 @@ mod handoff_tests {
             nb.goodbye(0).await;
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_url_honors_failover_override_and_ignores_stale_entries() {
+        let v6: RelayUrl = "https://[2001:db8::1]:7843/".parse().unwrap();
+        let v4: RelayUrl = "https://203.0.113.1:7843/".parse().unwrap();
+        let other: RelayUrl = "https://198.51.100.9:7843/".parse().unwrap();
+        let group = vec![v6.clone(), v4.clone()];
+        let mut active = BTreeMap::new();
+        assert_eq!(active_url(&group, &active), Some(v6.clone()));
+        active.insert(v6.to_string(), v4.clone());
+        assert_eq!(active_url(&group, &active), Some(v4.clone()));
+        // Override not in group falls back safely to g[0].
+        active.insert(v6.to_string(), other);
+        assert_eq!(active_url(&group, &active), Some(v6));
+    }
+
+    #[test]
+    fn idle_linger_yields_to_auto_accept_device_only() {
+        let a = id(1);
+        let b = id(2);
+        // Active session (uses > 0) never yields, even to auto-accept.
+        assert!(!can_yield_idle_hosting(a, 1, b, true));
+        // Idle LINGER (uses == 0) does NOT yield to non-auto-accept devices.
+        assert!(!can_yield_idle_hosting(a, 0, b, false));
+        // Idle LINGER (uses == 0) yields immediately to another saved auto-accept device.
+        assert!(can_yield_idle_hosting(a, 0, b, true));
+        // Same device uses the normal re-entry arm rather than yielding.
+        assert!(!can_yield_idle_hosting(a, 0, a, true));
     }
 }

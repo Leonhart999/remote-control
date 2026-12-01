@@ -28,12 +28,12 @@ enum LocalNetworkProbe {
             switch state {
             case .ready:
                 finish(.allowed)
-            case .waiting(let error):
-                if case .dns(let code) = error, code == policyDenied { finish(.denied) }
-            case .failed(let error):
-                if case .dns(let code) = error, code == policyDenied {
+            case .waiting(let error), .failed(let error):
+                if connection.currentPath?.unsatisfiedReason == .localNetworkDenied {
                     finish(.denied)
-                } else {
+                } else if case .dns(let code) = error, code == policyDenied {
+                    finish(.denied)
+                } else if case .failed = state {
                     finish(.unknown)
                 }
             default:

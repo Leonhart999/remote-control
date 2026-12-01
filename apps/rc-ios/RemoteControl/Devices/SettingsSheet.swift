@@ -67,6 +67,16 @@ struct SettingsSheet: View {
                     Text(connectionFooter)
                 }
 
+                Section {
+                    Toggle(isOn: Binding(get: { model.audioEnabled }, set: model.setAudioEnabled)) {
+                        Label("允许播放电脑声音", systemImage: "speaker.wave.2")
+                    }
+                } header: {
+                    Text("声音")
+                } footer: {
+                    Text("开启后可在远程会话中调节本机播放音量。关闭不影响电脑自身的音量。")
+                }
+
                 ownRelaysSection
 
                 NetworkCheckSection(model: model)

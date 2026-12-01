@@ -35,8 +35,12 @@ typedef struct RcCallbacks {
     void (*on_cursor_use)(void *ctx, int32_t id);
     void (*on_cursor_hidden)(void *ctx);
     void (*on_cursor_meta)(void *ctx, int32_t kind);
-    void (*on_text_focus)(void *ctx, bool editable);
-    void (*on_virtual_display)(void *ctx, bool active, int32_t width, int32_t height, int32_t dpi_percent);
+    /// Cursor coordinates are normalized to 0..65535 across the streamed monitor.
+    void (*on_cursor_pos)(void *ctx, bool visible, int32_t x, int32_t y);
+    void (*on_vdriver_status)(void *ctx, int32_t status, const char *error);
+    void (*on_vdisplay_error)(void *ctx, const char *message);
+    void (*on_vdisplay_pref)(void *ctx, const char *pref_json);
+    void (*on_audio_state)(void *ctx, const char *audio_json);
     void (*on_route_changed)(void *ctx, bool relay_only);
     /// codec: 0 = H.264, 1 = HEVC. data is one Annex B access unit.
     void (*on_video_frame)(void *ctx, int32_t codec, bool key, int32_t width, int32_t height, int64_t host_us,
@@ -46,9 +50,9 @@ typedef struct RcCallbacks {
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 20 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 23 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 20 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 23 * sizeof(void *), "Unexpected RcCallbacks layout");
 #endif
 
 void rc_string_free(char *s);
@@ -56,6 +60,8 @@ void rc_string_free(char *s);
 /// Returns "" on success, otherwise the error text.
 char *rc_init(const char *files_dir, const char *device_name, RcCallbacks callbacks);
 void rc_set_broadcasts(const char *csv);
+/// Current LAN interface IPv4 addresses and prefix lengths, comma-separated (e.g. 192.168.1.10/24).
+void rc_set_local_subnets(const char *csv);
 void rc_set_device_name(const char *name);
 void rc_trigger_scan(void);
 /// Sets the primary self-hosted relay by one of its URLs; "" clears it (best relay per connection).
@@ -76,16 +82,29 @@ char *rc_diagnose_network(const char *net_info_json, const char *platform);
 /// Returns JSON {"ok":bool,"kind":str,"message":str,"device_id":str|null}.
 char *rc_paste_code(const char *text);
 /// Returns "" on success, otherwise the error text.
-char *rc_connect(const char *id_hex, int32_t fit_w, int32_t fit_h, int32_t fps, bool relay_only);
+/// screen_w/screen_h are physical pixels; screen_hz is the screen's refresh-rate limit.
+/// watch_windows: 0 off, 1 list and icons, 2 list, icons and thumbnails.
+char *rc_connect(const char *id_hex, int32_t fit_w, int32_t fit_h, int32_t fps, bool relay_only,
+                 int32_t screen_w, int32_t screen_h, int32_t screen_hz, uint8_t watch_windows);
 void rc_set_relay_only(bool relay_only);
 void rc_disconnect(void);
 void rc_select_monitor(int32_t index);
 /// Window updates: 0 off, 1 list and icons, 2 list, icons and thumbnails (default).
 void rc_set_watch_windows(uint8_t mode);
-/// After initialization, enable audio for current and future connections (default false).
+/// App-wide opt-in gate for receiving audio (default false); does not overwrite per-host preferences.
 void rc_set_audio_enabled(bool enabled);
-void rc_focus_window(uint64_t hwnd, int32_t view_width, int32_t view_height);
-void rc_set_virtual_display(bool active, int32_t width, int32_t height, int32_t dpi_percent);
+void rc_set_audio_device_rate(int32_t rate_hz);
+void rc_toggle_audio_enabled(void);
+void rc_set_audio_volume(int32_t volume, bool commit);
+void rc_set_host_audio_volume(int32_t volume, bool commit);
+void rc_toggle_host_audio_mute(void);
+void rc_set_audio_options(bool lossless, int32_t channels);
+/// hwnd 0 returns to the entire desktop.
+void rc_focus_window(uint64_t hwnd);
+void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32_t width, int32_t height,
+                               int32_t hz, bool mark_has_auto, bool is_auto_kind);
+void rc_close_virtual_display(const char *id);
+void rc_install_virtual_display_driver(void);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
                     bool auto_fps);
@@ -93,11 +112,8 @@ void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fp
 /// x, y: 0..65535 across the streamed monitor.
 void rc_send_mouse_move(int32_t x, int32_t y);
 void rc_send_mouse_delta(int32_t dx, int32_t dy);
-/// button: 0 left, 1 right.
+/// button: 0 left, 1 right, 2 middle, 3/4 side.
 void rc_send_mouse_button(int32_t button, bool down);
-/// phase: 0 down, 1 move, 2 up, 3 cancel.
-void rc_send_touch(int32_t id, int32_t phase, int32_t x, int32_t y);
-void rc_send_touchpad(int32_t phase, int32_t dx, int32_t dy, int32_t scale_milli);
 void rc_send_pen(int32_t phase, int32_t x, int32_t y, int32_t pressure, int32_t tilt_x, int32_t tilt_y, int32_t flags);
 /// delta: 120 per notch, positive = up (or right when horizontal).
 void rc_send_wheel(int32_t delta, bool horizontal);

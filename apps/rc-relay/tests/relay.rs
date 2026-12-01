@@ -908,14 +908,29 @@ async fn udp_fast_path_fails_over_quickly_and_survives_tcp_resets() {
     .expect("connect");
     assert!(echo(&conn, Duration::from_secs(5)).await, "first round trip");
 
-    // 1. The UDP fast path comes up and carries data.
+    // 1. The UDP fast path comes up and carries data, including full-size QUIC datagrams.
     let sends = mb.sends();
     traffic_until(&conn, Duration::from_secs(5), "UDP fast path up", || mb.sends() > sends + 2).await;
-    // Packets above what UDP carries go over TCP instead of being dropped, so QUIC's path
-    // MTU discovery gets past the UDP limit.
+    // PLPMTUD climbs above the 1200-byte initial floor, but stays capped at MAX_UDP_PAYLOAD
+    // (1380 B) so max-size datagrams (video shards / probes) stay on UDP instead of silently
+    // spilling onto TCP WebSocket.
     let max_udp = iroh_relay::udp_relay::MAX_UDP_PAYLOAD;
-    traffic_until(&conn, Duration::from_secs(10), "path MTU above the UDP limit", || {
-        conn.max_datagram_size().is_some_and(|n| n > max_udp)
+    traffic_until(&conn, Duration::from_secs(10), "path MTU climbed on UDP", || {
+        conn.max_datagram_size().is_some_and(|n| n > 1250)
+    })
+    .await;
+    let max_dg = conn.max_datagram_size().expect("datagrams enabled");
+    assert!(
+        max_dg <= max_udp,
+        "max_datagram_size ({max_dg}) must stay <= MAX_UDP_PAYLOAD ({max_udp}) to stay on UDP"
+    );
+    let sends_before_dg = mb.sends();
+    let payload = bytes::Bytes::from(vec![0x5au8; max_dg]);
+    for _ in 0..10 {
+        conn.send_datagram(payload.clone()).expect("send max-size datagram");
+    }
+    traffic_until(&conn, Duration::from_secs(5), "max-size datagrams on UDP", || {
+        mb.sends() >= sends_before_dg + 10
     })
     .await;
 
@@ -1029,5 +1044,74 @@ async fn udp_downlink_route_expires_without_ready() {
     .await
     .expect("TCP downlink after the UDP route expired");
     assert_eq!(&got[..], b"stale");
+}
+
+/// A device that reconnects over TCP with the same key (e.g. after a silent network
+/// switch) gets its downlink on the new connection at once, not sent to the old UDP
+/// address until that route expires.
+#[tokio::test]
+async fn udp_downlink_moves_to_a_replacing_connection_at_once() {
+    use iroh_relay::{
+        client::ClientBuilder,
+        protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg},
+        udp_relay::{ServerUdpMsg, bind_client_udp_socket, decode_server_msg, encode_ready},
+    };
+
+    let s = Setup::new("udp-reconn").await;
+    let (ka, kb) = (key(), key());
+    s.claim(&ka).await;
+    s.claim(&kb).await;
+    let tls_cfg = s
+        .ca()
+        .client_config(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .expect("tls client config");
+    let dns = iroh::dns::DnsResolver::new();
+    let connect = |k: &SecretKey| {
+        ClientBuilder::new(s.url.clone(), k.clone(), dns.clone()).tls_client_config(tls_cfg.clone())
+    };
+    let mut ca = connect(&ka).connect().await.unwrap();
+    let cb_old = connect(&kb).connect().await.unwrap();
+    let info_b = cb_old.udp_relay().expect("x-rc-udp");
+    let sock_b = bind_client_udp_socket(info_b.addr).await.unwrap();
+    let mut buf = [0u8; 2048];
+
+    let mut ready = false;
+    for i in 0..5u8 {
+        sock_b.send(&encode_ready(&info_b.token, [i; 8])).await.unwrap();
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(200), sock_b.recv(&mut buf)).await
+            && decode_server_msg(&buf[..n]) == Some(ServerUdpMsg::Pong { nonce: [i; 8] })
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "READY answered");
+
+    let datagram = |to: &SecretKey, what: &'static [u8]| ClientToRelayMsg::Datagrams {
+        dst_endpoint_id: to.public(),
+        datagrams: Datagrams::from(what),
+    };
+    ca.send_msg(datagram(&kb, b"old")).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf)).await.expect("UDP downlink").unwrap();
+    assert!(matches!(decode_server_msg(&buf[..n]), Some(ServerUdpMsg::Recv { payload: b"old", .. })));
+
+    // `cb_old` stays open, so the relay replaces it instead of unregistering it.
+    // Once `ca` hears from `cb_new`, the relay has registered it.
+    let mut cb_new = connect(&kb).connect().await.unwrap();
+    cb_new.send_msg(datagram(&ka, b"hi")).await.unwrap();
+    let recv_datagram = async |c: &mut iroh_relay::client::Client| loop {
+        if let RelayToClientMsg::Datagrams { datagrams, .. } = c.recv_msg().await.expect("open").expect("frame") {
+            return datagrams.contents;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), recv_datagram(&mut ca)).await.expect("cb_new registered");
+
+    // Well within the 3 s UDP route lifetime and with no READY from `cb_new`.
+    ca.send_msg(datagram(&kb, b"new")).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(1), recv_datagram(&mut cb_new))
+        .await
+        .expect("TCP downlink on the new connection");
+    assert_eq!(&got[..], b"new");
+    drop(cb_old);
 }
 

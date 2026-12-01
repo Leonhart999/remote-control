@@ -9,7 +9,7 @@ let threeFingerTapMaxMs: Int64 = 280
 
 enum PadGesture {
     case pending, trackpadMove, tapDragArmed, dragging, longPressed
-    case twoPending, twoPinchRemote, twoPinchLocal, twoScroll, threePending, done
+    case twoPending, twoPinchLocal, twoScroll, threePending, done
 }
 
 enum DirectGesture {
@@ -18,12 +18,11 @@ enum DirectGesture {
 
 protocol TrackpadCallbacks: AnyObject {
     func currentCursor() -> CGPoint
-    func isVirtualDisplayActive() -> Bool
+    func syncCursorForGestureStart()
     func sendMouseMove(nx: CGFloat, ny: CGFloat)
     func sendMouseButton(button: Int, down: Bool)
     func applyTrackpadDelta(dx: CGFloat, dy: CGFloat, dtMs: CGFloat, forceSend: Bool)
     func onLocalPinchPan(centroid: CGPoint, prevCentroid: CGPoint?, span: CGFloat, prevSpan: CGFloat)
-    func sendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int)
     func sendWheel(delta: Int, horizontal: Bool)
     func onTapDragArmedHaptic()
     func onLongPressRightBuzz()
@@ -43,7 +42,7 @@ protocol TrackpadCallbacks: AnyObject {
 /// - A single-finger long press (`longPressTimeoutMs`) right-clicks on lift and never starts a drag.
 /// - A two-finger tap also right-clicks. The cursor stays in place on lift.
 /// - A parallel two-finger drag scrolls naturally on both axes, even when zoomed in.
-/// - A two-finger pinch zooms and pans the canvas or sends a remote PTP pinch on a virtual display.
+/// - A two-finger pinch zooms and pans the canvas, including on virtual displays.
 /// - A three-finger tap toggles the keyboard bar.
 final class TrackpadGestureController {
     private let touchSlop: CGFloat
@@ -73,7 +72,6 @@ final class TrackpadGestureController {
     private var downTime: Int64 = 0
     private var prevSinglePos = CGPoint.zero
     private var prevMoveMs: Int64 = 0
-    private var ptpPinchActive = false
 
     private var multiDownMs: Int64 = 0
     private var multiStartCentroid = CGPoint.zero
@@ -147,7 +145,6 @@ final class TrackpadGestureController {
         prevSinglePos = pos
         prevMoveMs = nowMs
         leftButtonDown = false
-        ptpPinchActive = false
         prevCentroid = nil
         prevPinchSpan = 0
         scrollEmitter.reset()
@@ -159,6 +156,7 @@ final class TrackpadGestureController {
                 // Consume the first tap and hold the button until the second tap drags or lifts.
                 pendingTap = nil
                 callbacks.cancelPendingTapFlush()
+                callbacks.syncCursorForGestureStart()
                 let cursor = callbacks.currentCursor()
                 callbacks.sendMouseMove(nx: cursor.x, ny: cursor.y)
                 callbacks.sendMouseButton(button: 0, down: true)
@@ -169,6 +167,7 @@ final class TrackpadGestureController {
             }
             flushPendingTap()
         }
+        callbacks.syncCursorForGestureStart()
         mode = .pending
     }
 
@@ -190,7 +189,6 @@ final class TrackpadGestureController {
 
         if pressed.count >= 3 {
             releaseLeftIfHeld()
-            endPtpIfActive()
             let centroid = centroidOf(pressed)
             if mode != .threePending && mode != .done {
                 mode = .threePending
@@ -209,7 +207,6 @@ final class TrackpadGestureController {
             let span = distance(pressed[0], pressed[1])
             switch mode {
             case .pending, .trackpadMove, .tapDragArmed, .dragging, .longPressed:
-                endPtpIfActive()
                 mode = .twoPending
                 multiDownMs = nowMs
                 multiStartCentroid = centroid
@@ -223,16 +220,10 @@ final class TrackpadGestureController {
                 if spanDiff > twoDecisionSlop || moveDist > twoDecisionSlop {
                     let isPinch = spanDiff >= moveDist * 0.65 && spanDiff > Float(touchSlop)
                     if isPinch {
-                        if callbacks.isVirtualDisplayActive() {
-                            mode = .twoPinchRemote
-                            callbacks.sendTouchpad(phase: 3, dx: 0, dy: 0, scaleMilli: 1000)
-                            ptpPinchActive = true
-                        } else {
-                            mode = .twoPinchLocal
-                            callbacks.onLocalPinchPan(
-                                centroid: centroid, prevCentroid: prevCentroid, span: span, prevSpan: prevPinchSpan
-                            )
-                        }
+                        mode = .twoPinchLocal
+                        callbacks.onLocalPinchPan(
+                            centroid: centroid, prevCentroid: prevCentroid, span: span, prevSpan: prevPinchSpan
+                        )
                     } else {
                         mode = .twoScroll
                         scrollEmitter.reset()
@@ -242,16 +233,6 @@ final class TrackpadGestureController {
                     prevCentroid = centroid
                     prevPinchSpan = span
                 }
-            case .twoPinchRemote:
-                let ratio: Float
-                if multiStartSpan > 1 {
-                    ratio = min(max(Float(span) / Float(multiStartSpan), 0.25), 4)
-                } else {
-                    ratio = 1
-                }
-                callbacks.sendTouchpad(phase: 4, dx: 0, dy: 0, scaleMilli: truncatedInt(ratio * 1000))
-                prevCentroid = centroid
-                prevPinchSpan = span
             case .twoPinchLocal:
                 callbacks.onLocalPinchPan(
                     centroid: centroid, prevCentroid: prevCentroid, span: span, prevSpan: prevPinchSpan
@@ -276,9 +257,6 @@ final class TrackpadGestureController {
         case .twoPending, .threePending:
             // Wait for the remaining finger to lift so the tap completes.
             break
-        case .twoPinchRemote:
-            endPtpIfActive()
-            mode = .done
         case .twoPinchLocal, .twoScroll:
             mode = .done
         case .done, .longPressed:
@@ -355,8 +333,8 @@ final class TrackpadGestureController {
                 callbacks.onThreeFingerHaptic()
                 callbacks.onToggleKeyboard()
             }
-        case .twoPinchRemote, .twoPinchLocal, .twoScroll, .done:
-            endPtpIfActive()
+        case .twoPinchLocal, .twoScroll, .done:
+            break
         }
         mode = .done
     }
@@ -364,7 +342,6 @@ final class TrackpadGestureController {
     /// Called during cleanup (the Kotlin coroutine's `finally`) if a gesture is cancelled mid-gesture.
     func onGestureFinally() {
         releaseLeftIfHeld()
-        endPtpIfActive()
         mode = .done
     }
 
@@ -372,13 +349,6 @@ final class TrackpadGestureController {
         if leftButtonDown {
             callbacks.sendMouseButton(button: 0, down: false)
             leftButtonDown = false
-        }
-    }
-
-    private func endPtpIfActive() {
-        if ptpPinchActive {
-            callbacks.sendTouchpad(phase: 5, dx: 0, dy: 0, scaleMilli: 1000)
-            ptpPinchActive = false
         }
     }
 }
@@ -398,7 +368,7 @@ protocol DirectCallbacks: AnyObject {
     func onToggleKeyboard()
 }
 
-/// Pure Direct Touch state machine on a physical desktop.
+/// Pure Direct Touch state machine using mouse and wheel on any display.
 /// - A single-finger tap (lift before 350 ms) left-clicks at the finger position.
 /// - Moving past `touchSlop` immediately starts a left-button drag.
 /// - Holding still for 350 ms right-clicks on lift and never switches to a drag.

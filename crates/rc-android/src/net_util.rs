@@ -1,7 +1,7 @@
 //! iroh endpoint configuration and path selection matching the Windows host.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -11,134 +11,14 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     TransportAddr,
     endpoint::{
-        Connection, IdleTimeout, QuicTransportConfig, presets,
+        Connection, presets,
     },
 };
 use rc_proto::proto::{ALPN, MEET_ALPN};
 
-pub const PUBLIC_RELAYS: [&str; 4] = [
-    "https://use1-1.relay.n0.iroh.link./",
-    "https://usw1-1.relay.n0.iroh.link./",
-    "https://euc1-1.relay.n0.iroh.link./",
-    "https://aps1-1.relay.n0.iroh.link./",
-];
-
-pub const SEND_BUFFER: usize = 4 * 1024 * 1024;
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
-const KEEP_ALIVE: Duration = Duration::from_secs(1);
-/// The lobby endpoint pings far less: a lobby link pinging every second kept
-/// the radio awake all day. iroh still pings every path each 5 s on its own,
-/// which keeps NAT bindings and relay paths alive. A computer that vanishes
-/// drops off the list after `MEET_IDLE_TIMEOUT`. Sessions use their own
-/// endpoint with `transport_config()`.
-pub const MEET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
-
-pub fn public_relays() -> Vec<RelayUrl> {
-    PUBLIC_RELAYS
-        .iter()
-        .map(|u| u.parse().expect("valid public relay URL"))
-        .collect()
-}
-
-pub fn public_index(url: &RelayUrl) -> Option<u8> {
-    let host = url.host_str()?.trim_end_matches('.');
-    PUBLIC_RELAYS
-        .iter()
-        .position(|p| p.contains(&format!("//{host}.")))
-        .map(|i| i as u8)
-}
-
-pub fn public_relay(n: u8) -> Option<RelayUrl> {
-    PUBLIC_RELAYS
-        .get(n as usize)
-        .map(|u| u.parse().expect("valid public relay URL"))
-}
-
-/// Desktop sessions (and only they: an idle lobby link would keep the radio
-/// awake) also get fast direct-path failover, so a dead direct path hands over
-/// to the relay in about 2 s (see `vendor/iroh/PATCHES.md`).
-pub fn transport_config() -> QuicTransportConfig {
-    transport(IDLE_TIMEOUT, KEEP_ALIVE)
-}
-
-/// For the lobby endpoint, see [`MEET_IDLE_TIMEOUT`].
-pub fn meet_transport_config() -> QuicTransportConfig {
-    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE)
-}
-
-fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
-    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
-    QuicTransportConfig::builder()
-        .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(rc_proto::cc::factory())
-        .datagram_send_buffer_size(SEND_BUFFER)
-        .max_idle_timeout(Some(
-            IdleTimeout::try_from(idle).expect("idle timeout fits"),
-        ))
-        .keep_alive_interval(keep_alive)
-        .build()
-}
-
-/// Wait briefly for a relay connection when dialing without any direct IP addresses,
-/// so QUIC's initial RTT timer does not absorb the relay TLS/auth setup latency.
-pub async fn wait_relay_if_needed(ep: &Endpoint, has_direct: bool, has_relay: bool) {
-    if !has_direct && has_relay {
-        let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
-    }
-}
-
-/// Fast-drop, single-spike-resistant RTT filter (ms) for UI and session stats.
-#[derive(Clone, Debug, Default)]
-pub struct FastRtt {
-    value: Option<f64>,
-    prev_high: Option<f64>,
-}
-
-impl FastRtt {
-    pub fn push(&mut self, sample_ms: f64) -> f64 {
-        if !sample_ms.is_finite() || sample_ms <= 0.0 {
-            return self.value.unwrap_or(0.0);
-        }
-        let next = match self.value {
-            None => {
-                self.prev_high = None;
-                sample_ms
-            }
-            Some(cur) if sample_ms <= cur => {
-                self.prev_high = None;
-                // Snap/drop quickly toward lower real latency: 2 samples cover >90% of a spike.
-                let w = if sample_ms < cur * 0.5 { 0.8 } else { 0.65 };
-                w * sample_ms + (1.0 - w) * cur
-            }
-            Some(cur) => {
-                // Ignore isolated single-packet spikes; only climb if elevated across consecutive samples.
-                match self.prev_high {
-                    None => {
-                        self.prev_high = Some(sample_ms);
-                        cur
-                    }
-                    Some(prev) => {
-                        let sustained = sample_ms.min(prev);
-                        self.prev_high = Some(sample_ms);
-                        0.25 * sustained + 0.75 * cur
-                    }
-                }
-            }
-        };
-        self.value = Some(next);
-        next
-    }
-
-    pub fn get_i32(&self) -> Option<i32> {
-        self.value.map(|v| v.round() as i32)
-    }
-
-    pub fn reset(&mut self) {
-        self.value = None;
-        self.prev_high = None;
-    }
-}
+// The public relays, the transport settings and the path checks the Windows app uses too.
+pub use rc_proto::net::*;
+pub use rc_proto::select::same_relay;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathKind {
@@ -205,20 +85,6 @@ pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool) -> 
     }
 }
 
-/// Whether `round` (0-based) should also include the public relays as fallback,
-/// matching Windows `node::public_round`.
-pub fn public_round(home: &[RelayUrl], own: &[RelayUrl], round: u32) -> bool {
-    if home.is_empty() && own.is_empty() {
-        return true;
-    }
-    let has_self_hosted = !own.is_empty() || home.iter().any(|u| public_index(u).is_none());
-    if has_self_hosted {
-        round % 4 == 3
-    } else {
-        round % 2 == 1
-    }
-}
-
 pub fn build_session_relay_map(
     own: &[RelayUrl],
     extra: &[RelayUrl],
@@ -252,26 +118,6 @@ pub fn build_session_relay_map(
     }
 }
 
-/// Whether `ip` is a global unicast IPv6 address (2000::/3). ULA (`fc00::/7`),
-/// link-local and the like are not.
-pub fn is_public_v6(ip: &Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xe000) == 0x2000
-}
-
-/// The address IPv6 traffic to the internet would leave from, when that is not
-/// a public one (VPN/TUN apps, a side router or proxy handing out ULA). A
-/// computer dialing such an address never completes the handshake, so this
-/// phone then takes no part in IPv6 for direct paths. Same check as the
-/// Windows app (`net::ipv6_detour`); re-checked on every network change.
-pub fn ipv6_detour() -> Option<Ipv6Addr> {
-    let s = std::net::UdpSocket::bind("[::]:0").ok()?;
-    s.connect("[2001:4860:4860::8888]:53").ok()?;
-    match s.local_addr().ok()? {
-        SocketAddr::V6(a) if !is_public_v6(a.ip()) => Some(*a.ip()),
-        _ => None,
-    }
-}
-
 /// The address this phone's traffic toward `probe` leaves from (no packet is sent).
 fn source_toward(probe: &str, bind: &str) -> Option<IpAddr> {
     let s = std::net::UdpSocket::bind(bind).ok()?;
@@ -284,12 +130,30 @@ fn is_private_v4(ip: &Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 
-/// Whether a private address can be on this phone's current network: same
-/// IPv4 /24 or same IPv6 ULA /48 as the phone's own source address. On mobile
-/// data (carrier-grade NAT 10.x, public IPv6) a computer's home LAN address
-/// never answers, and dialing it only burns radio time and battery.
-fn same_net(a: &IpAddr, here_v4: Option<IpAddr>, here_v6: Option<IpAddr>) -> bool {
+/// The current network's IPv4 subnets (address, prefix length 16..=30) as
+/// Android reports them, set on every network change.
+static LOCAL_V4_SUBNETS: std::sync::Mutex<Vec<(Ipv4Addr, u8)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_local_v4_subnets(subnets: Vec<(Ipv4Addr, u8)>) {
+    *LOCAL_V4_SUBNETS.lock().unwrap() = subnets;
+}
+
+/// Whether a private address can be on this phone's current network: inside
+/// one of its IPv4 `subnets` (a /22 office or /16 campus network too), else in
+/// the same IPv4 /24 or IPv6 ULA /48 as the phone's own source address. On
+/// mobile data (carrier-grade NAT 10.x, public IPv6) a computer's home LAN
+/// address never answers, and dialing it only burns radio time and battery.
+fn same_net(
+    a: &IpAddr,
+    here_v4: Option<IpAddr>,
+    here_v6: Option<IpAddr>,
+    subnets: &[(Ipv4Addr, u8)],
+) -> bool {
     match (a, here_v4, here_v6) {
+        (IpAddr::V4(a), _, _) if !subnets.is_empty() => subnets.iter().any(|&(sub, prefix)| {
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(*a) & mask) == (u32::from(sub) & mask)
+        }),
         (IpAddr::V4(a), Some(IpAddr::V4(h)), _) => {
             is_private_v4(&h) && a.octets()[..3] == h.octets()[..3]
         }
@@ -312,9 +176,10 @@ pub fn usable_here(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     }
     let v4 = source_toward("1.1.1.1:53", "0.0.0.0:0");
     let v6 = source_toward("[2001:4860:4860::8888]:53", "[::]:0");
+    let subnets = LOCAL_V4_SUBNETS.lock().unwrap().clone();
     addrs
         .into_iter()
-        .filter(|a| !private(a) || same_net(&a.ip(), v4, v6))
+        .filter(|a| !private(a) || same_net(&a.ip(), v4, v6, &subnets))
         .collect()
 }
 
@@ -418,38 +283,6 @@ pub fn selected_path(conn: &Connection) -> (PathKind, f64) {
     (PathKind::None, 0.0)
 }
 
-/// Whether the connection has any direct (IP) path open at all (matching Windows `net::has_direct_path`).
-pub fn has_direct_path(conn: &Connection) -> bool {
-    conn.paths()
-        .iter()
-        .any(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))
-}
-
-/// The selected direct IP address, if the connection currently runs direct (matching Windows `net::direct_addr`).
-pub fn direct_addr(conn: &Connection) -> Option<SocketAddr> {
-    for p in conn.paths().iter() {
-        if p.is_selected()
-            && let TransportAddr::Ip(sa) = p.remote_addr()
-        {
-            return Some(*sa);
-        }
-    }
-    None
-}
-
-/// Same relay server, whatever the URL spelling (trailing dot, default port).
-pub fn same_relay(a: &RelayUrl, b: &RelayUrl) -> bool {
-    let host = |u: &RelayUrl| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase());
-    host(a) == host(b) && a.port_or_known_default() == b.port_or_known_default()
-}
-
-/// Whether the connection has a path open through one of `relay`'s addresses.
-pub fn through_relay(conn: &Connection, relay: &[RelayUrl]) -> bool {
-    conn.paths().iter().any(|p| {
-        matches!(p.remote_addr(), TransportAddr::Relay(u) if relay.iter().any(|r| same_relay(r, u)))
-    })
-}
-
 pub fn url_list(urls: &[RelayUrl]) -> String {
     urls.iter()
         .map(ToString::to_string)
@@ -467,34 +300,29 @@ pub fn parse_relay_urls(s: &str) -> Vec<RelayUrl> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FastRtt, is_public_v6, redial_backoff, same_net, same_relay};
-    use std::{net::Ipv6Addr, time::Duration};
+    use super::{redial_backoff, same_net};
+    use std::time::Duration;
 
     #[test]
     fn lan_addresses_only_on_the_same_network() {
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // Home Wi-Fi: the computer's address on the same /24 is kept.
         let wifi = Some(ip("192.168.1.74"));
-        assert!(same_net(&ip("192.168.1.87"), wifi, None));
-        assert!(!same_net(&ip("192.168.100.4"), wifi, None));
+        assert!(same_net(&ip("192.168.1.87"), wifi, None, &[]));
+        assert!(!same_net(&ip("192.168.100.4"), wifi, None, &[]));
         // Mobile data behind carrier NAT: home LAN addresses go.
         let cell = Some(ip("10.79.151.205"));
-        assert!(!same_net(&ip("192.168.1.87"), cell, None));
-        assert!(!same_net(&ip("192.168.1.87"), None, None));
+        assert!(!same_net(&ip("192.168.1.87"), cell, None, &[]));
+        assert!(!same_net(&ip("192.168.1.87"), None, None, &[]));
         // ULA only next to a ULA source on the same /48; link-local never.
         let ula = Some(ip("fd3c:1:2:3::5"));
-        assert!(same_net(&ip("fd3c:1:2:9::7"), None, ula));
-        assert!(!same_net(&ip("fd3c:1:2:9::7"), None, Some(ip("2409:895a::1"))));
-        assert!(!same_net(&ip("fe80::1"), None, ula));
-    }
-
-    #[test]
-    fn same_relay_ignores_spelling() {
-        let u = |s: &str| s.parse::<iroh::RelayUrl>().unwrap();
-        assert!(same_relay(&u("https://relay.example.com/"), &u("https://relay.example.com./")));
-        assert!(same_relay(&u("https://relay.example.com:443/"), &u("https://relay.example.com/")));
-        assert!(!same_relay(&u("https://relay.example.com:8443/"), &u("https://relay.example.com/")));
-        assert!(!same_relay(&u("https://a.example.com/"), &u("https://b.example.com/")));
+        assert!(same_net(&ip("fd3c:1:2:9::7"), None, ula, &[]));
+        assert!(!same_net(&ip("fd3c:1:2:9::7"), None, Some(ip("2409:895a::1")), &[]));
+        assert!(!same_net(&ip("fe80::1"), None, ula, &[]));
+        // The network's own prefix when Android reports it: a /22 office.
+        let office: [(std::net::Ipv4Addr, u8); 1] = [("10.10.1.9".parse().unwrap(), 22)];
+        assert!(same_net(&ip("10.10.2.5"), wifi, None, &office));
+        assert!(!same_net(&ip("10.10.5.9"), wifi, None, &office));
     }
 
     #[test]
@@ -502,42 +330,5 @@ mod tests {
         let secs: Vec<u64> = (0..=9).map(|n| redial_backoff(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
         assert_eq!(redial_backoff(u32::MAX), Duration::from_secs(120));
-    }
-
-    #[test]
-    fn public_v6_is_global_unicast_only() {
-        let v6 = |s: &str| s.parse::<Ipv6Addr>().unwrap();
-        assert!(is_public_v6(&v6("2001:4860:4860::8888")));
-        assert!(is_public_v6(&v6("240e:3b4:1234::1")));
-        assert!(is_public_v6(&v6("3fff::1")));
-        assert!(!is_public_v6(&v6("fd00::1")), "ULA from a VPN/TUN or side router");
-        assert!(!is_public_v6(&v6("fc00::1")));
-        assert!(!is_public_v6(&v6("fe80::1")));
-        assert!(!is_public_v6(&v6("::1")));
-        assert!(!is_public_v6(&v6("::")));
-        assert!(!is_public_v6(&v6("64:ff9b::1")));
-    }
-
-    #[test]
-    fn fast_rtt_drops_quickly_and_rejects_single_spike() {
-        let mut r = FastRtt::default();
-        // Handshake spike at 2000 ms, then real 160 ms samples:
-        assert!((r.push(2000.0) - 2000.0).abs() < 1e-6);
-        let after_one = r.push(160.0);
-        assert!(after_one < 550.0, "expected fast drop after 1st sample, got {after_one}");
-        let after_two = r.push(160.0);
-        assert!(after_two < 250.0, "expected <250ms after 2nd sample, got {after_two}");
-
-        // Settle near 160 ms
-        let steady = r.push(160.0);
-        assert!(steady < 190.0);
-
-        // Single cellular glitch to 1800 ms must NOT jump the displayed RTT.
-        let on_glitch = r.push(1800.0);
-        assert!((on_glitch - steady).abs() < 1e-6, "single spike altered rtt: {on_glitch}");
-
-        // Next sample back at 160 ms keeps it smooth.
-        let recovered = r.push(160.0);
-        assert!(recovered <= steady);
     }
 }

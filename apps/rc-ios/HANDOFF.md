@@ -4,12 +4,12 @@
 
 ## 一句话现状
 
-0.4.4 在 v0.5.6 共享引擎基础上完成了全量代码审查的集中修复与加固：修了只走中转回前台触发 Tokio panic 闪退、多项输入卡键（paused 修饰键、ScrollWheel 取消、Cmd→Win、草稿失焦、拼音修饰键组合、Pencil 手掌防误触、硬件键连发与中侧键映射）、0.4.3 浅色外观残留、窗口卡片跳位与进入全屏自动缩放、视频恢复背压与重试、本地网络权限检测与引导、设备列表 toast 与设置保存；后端按兼容 v0.5.6 主机的原则移植了上游帧队列恢复、传输层修复、Monitors 双格式兼容、WatchWindows、原子写入 `store.json` 以及可选的电脑声音播放（48 kHz Opus→PCM16，通过 `AVAudioEngine` 播放）。CI 固定了 Rust / XcodeGen 版本、分离逻辑测试 scheme 并产出未签名 IPA。
+iOS 0.5.0 以已发布的 Windows / Android v0.5.7 为基准；不要拿其他分支的 `main` 或旧版主机当协议规范。构建和双端实机验收分开记录，步骤见 [0.5.0 验收清单](TESTING-0.5.0.md)。0.4.4 的修复历史保留在 [DEVLOG.md](DEVLOG.md)。
 
 | 项目 | 位置 |
 |---|---|
-| 分支 | `ios-v0.4.4`（基于 0.4.3 `c840ee8`），推到 `Leonhart999/remote-control-ios` |
-| 上游状态 | PR #2 已合入上游 `ios` 分支；`upstream/main` 已进入未发布的后续版本（新增虚拟屏驱动管理与主机音量滑杆等），iOS 保持与已发布 v0.5.6 主机线协议兼容，同时兼容新版 Monitors 格式 |
+| 分支 | `ios-v0.5.0`，从 iOS 0.4.4 `094a7e5` 延续 |
+| 共享核心 / 参考 Android | 上游 tag `v0.5.7`，提交 `fc07ae40c06688fe6552d5ed79b412e20b936a40`。保留 iOS C ABI、存储保护和平台补丁；上游已移除部分旧消息格式，不承诺向下兼容。 |
 | 本地工作目录 | `D:\AI\github\remote-control-ios`（`D:\AI\github\remote-control` 的 git worktree） |
 | IPA | 每次 CI 上传名为 `remote-control-ios-unsigned` 的 artifact，本地下载归档在 `D:\AI\scratch\rc-ios-ipa` |
 
@@ -52,8 +52,7 @@ open RemoteControl.xcodeproj                   # 在 Signing 里选你的 Team�
 
 ## 下一步该做什么
 
-1. **iPad 真机验证 0.4.4**：重点测只走中转回前台、浅色/深色外观切换（含从深色切回跟随系统）、外接键盘 Cmd+Tab/Space、草稿框拼音+修饰键、Pencil 手掌防误触、声音播放开关、窗口卡片双击进全屏自动缩放、以及 0.4.3 审查报告中标注需真机确认的 5 条运行时行为。
-2. 根据真机结果继续打磨；如需与 `upstream/main` 新一轮协议（虚拟屏驱动、主机音量滑杆、CursorPos）对齐，待主机端正式发版后再同步引擎。
+按 [验收清单](TESTING-0.5.0.md) 在 iPad 或 iPhone 和 v0.5.7 Windows 主机上联测。优先测无物理屏时的创建流程、远端断开自动退出全屏、蓝牙切换后的音频恢复、触控板首击，以及从旧版覆盖安装后保留设备身份。
 
 ## 需要知道的坑
 

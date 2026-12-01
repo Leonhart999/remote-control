@@ -24,6 +24,12 @@ struct RemoteControlApp: App {
             }
             .animation(Theme.Motion.fade, value: model.layer)
             .modifier(AppAppearanceModifier())
+            .sheet(isPresented: Binding(
+                get: { model.createVirtualDisplayOpen },
+                set: { if !$0 { model.dismissCreateVirtualDisplay() } }
+            )) {
+                CreateVirtualDisplaySheet(model: model)
+            }
             .onAppear { model.start() }
             .onChange(of: model.layer) { layer in
                 if layer == .devices { model.unlockOrientation() }

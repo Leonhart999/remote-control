@@ -86,13 +86,24 @@ final class RcBridge {
         cb.on_cursor_meta = { ctx, kind in
             RcBridge.main(ctx) { m in if m.cursorMetaKind != Int(kind) { m.cursorMetaKind = Int(kind) } }
         }
-        cb.on_text_focus = { ctx, editable in
-            RcBridge.main(ctx) { m in if m.remoteEditable != editable { m.remoteEditable = editable } }
+        cb.on_cursor_pos = { ctx, visible, x, y in
+            RcBridge.main(ctx) { $0.onCursorPos(visible: visible, x: Int(x), y: Int(y)) }
         }
-        cb.on_virtual_display = { ctx, active, w, h, dpi in
-            RcBridge.main(ctx) {
-                $0.onVirtualDisplay(active: active, width: Int(w), height: Int(h), dpiPercent: Int(dpi))
-            }
+        cb.on_vdriver_status = { ctx, status, error in
+            let message = RcBridge.str(error)
+            RcBridge.main(ctx) { $0.onVdriverStatus(Int(status), error: message) }
+        }
+        cb.on_vdisplay_error = { ctx, message in
+            let s = RcBridge.str(message)
+            RcBridge.main(ctx) { $0.onVdisplayError(s) }
+        }
+        cb.on_vdisplay_pref = { ctx, json in
+            let s = RcBridge.str(json)
+            RcBridge.main(ctx) { $0.onVdisplayPref(s) }
+        }
+        cb.on_audio_state = { ctx, json in
+            let s = RcBridge.str(json)
+            RcBridge.main(ctx) { $0.onAudioState(s) }
         }
         cb.on_route_changed = { ctx, relayOnly in RcBridge.main(ctx) { $0.onRouteChanged(relayOnly) } }
         cb.on_video_frame = { ctx, codec, key, w, h, _, data, len in
@@ -113,6 +124,7 @@ final class RcBridge {
     }
 
     func setLanTargets(_ csv: String) { rc_set_broadcasts(csv) }
+    func setLocalSubnets(_ csv: String) { rc_set_local_subnets(csv) }
     func setDeviceName(_ name: String) { rc_set_device_name(name) }
     func triggerScan() { rc_trigger_scan() }
     func setPrimaryRelay(_ url: String) { rc_set_primary_relay(url) }
@@ -132,16 +144,29 @@ final class RcBridge {
     }
 
     /// Returns an error text, or nil on success.
-    func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool) -> String? {
-        let err = RcBridge.take(rc_connect(id, Int32(fitW), Int32(fitH), Int32(fps), relayOnly))
+    func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool,
+                 screenW: Int = 1920, screenH: Int = 1080, screenHz: Int = 60,
+                 watchWindows: Int = 2) -> String? {
+        let err = RcBridge.take(rc_connect(
+            id, Int32(clamping: fitW), Int32(clamping: fitH), Int32(clamping: fps), relayOnly,
+            Int32(clamping: screenW), Int32(clamping: screenH), Int32(clamping: screenHz),
+            UInt8(min(max(watchWindows, 0), 2))
+        ))
         return err.isEmpty ? nil : err
     }
 
     func setRelayOnly(_ on: Bool) { rc_set_relay_only(on) }
     func disconnect() { rc_disconnect() }
-    func selectMonitor(_ index: Int) { rc_select_monitor(Int32(index)) }
-    func setWatchWindows(_ mode: UInt8) { rc_set_watch_windows(mode) }
+    func selectMonitor(_ index: Int) { rc_select_monitor(Int32(clamping: index)) }
+    func setWatchWindows(_ mode: Int) { rc_set_watch_windows(UInt8(min(max(mode, 0), 2))) }
+    func requestKeyframe() { rc_request_keyframe() }
     func setAudioEnabled(_ enabled: Bool) { rc_set_audio_enabled(enabled) }
+    func setAudioDeviceRate(_ rateHz: Int) { rc_set_audio_device_rate(Int32(clamping: rateHz)) }
+    func toggleAudioEnabled() { rc_toggle_audio_enabled() }
+    func setAudioVolume(_ volume: Int, commit: Bool) { rc_set_audio_volume(Int32(clamping: volume), commit) }
+    func setHostAudioVolume(_ volume: Int, commit: Bool) { rc_set_host_audio_volume(Int32(clamping: volume), commit) }
+    func toggleHostAudioMute() { rc_toggle_host_audio_mute() }
+    func setAudioOptions(lossless: Bool, channels: Int) { rc_set_audio_options(lossless, Int32(clamping: channels)) }
 
     /// Runs on the audio thread. Copy samples before returning if playback is asynchronous.
     func setAudioPCMHandler(_ handler: AudioPCMHandler?) {
@@ -150,16 +175,17 @@ final class RcBridge {
         audioLock.unlock()
     }
 
-    /// `hwnd` 0 goes back to the whole desktop. The view size (pixels) lets the host size a
-    /// virtual display for the window.
-    func focusWindow(_ hwnd: UInt64, viewWidth: Int, viewHeight: Int) {
-        rc_focus_window(hwnd, Int32(viewWidth), Int32(viewHeight))
+    /// `hwnd` 0 goes back to the whole desktop.
+    func focusWindow(_ hwnd: UInt64) { rc_focus_window(hwnd) }
+
+    func createVirtualDisplay(id: String, followController: Bool, width: Int, height: Int,
+                              hz: Int, markHasAuto: Bool, isAutoKind: Bool) {
+        rc_create_virtual_display(id, followController, Int32(clamping: width), Int32(clamping: height),
+                                  Int32(clamping: hz), markHasAuto, isAutoKind)
     }
 
-    /// `phase` as the engine's touchpad message (0 begin … 5); deltas in tenths of a point.
-    func touchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int) {
-        rc_send_touchpad(Int32(phase), Int32(dx), Int32(dy), Int32(scaleMilli))
-    }
+    func closeVirtualDisplay(_ id: String) { rc_close_virtual_display(id) }
+    func installVirtualDisplayDriver() { rc_install_virtual_display_driver() }
 
     func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
         rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), false, autoFps)
@@ -170,11 +196,9 @@ final class RcBridge {
         rc_send_mouse_move(RcBridge.u16(nx), RcBridge.u16(ny))
     }
 
-    func mouseButton(_ button: Int, down: Bool) { rc_send_mouse_button(Int32(button), down) }
+    func mouseDelta(_ dx: Int, _ dy: Int) { rc_send_mouse_delta(Int32(clamping: dx), Int32(clamping: dy)) }
 
-    func touch(id: Int, phase: Int, _ nx: CGFloat, _ ny: CGFloat) {
-        rc_send_touch(Int32(id), Int32(phase), RcBridge.u16(nx), RcBridge.u16(ny))
-    }
+    func mouseButton(_ button: Int, down: Bool) { rc_send_mouse_button(Int32(clamping: button), down) }
 
     /// `phase`: 1 down, 2 move, 3 up. `pressure` 0…1.
     func pen(phase: Int, _ nx: CGFloat, _ ny: CGFloat, pressure: CGFloat,
@@ -200,7 +224,8 @@ final class RcBridge {
     // MARK: - Helpers
 
     private static func u16(_ v: CGFloat) -> Int32 {
-        Int32((min(max(v, 0), 1) * 65535).rounded())
+        guard v.isFinite else { return 0 }
+        return Int32((min(max(v, 0), 1) * 65535).rounded())
     }
 
     fileprivate static func str(_ p: UnsafePointer<CChar>?) -> String {

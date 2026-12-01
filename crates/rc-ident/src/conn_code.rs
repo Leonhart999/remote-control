@@ -9,8 +9,6 @@
 //! Payload: version 2, key, 8-byte token, where to find it (0 nowhere,
 //! 1 relay: URL count, per URL length + UTF-8, 2 public relay number),
 //! address count, per address 4 or 6, the IP and the port (big endian).
-//! Version 1 had a single relay URL (length + UTF-8) after the 1; it is
-//! still read.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -81,16 +79,16 @@ impl ConnCode {
     pub fn decode(code: &str) -> Result<ConnCode, Error> {
         let payload = text::decode(PREFIX, code)?;
         let mut r = Reader::new(&payload);
-        let version = match r.u8()? {
-            v @ (1 | VERSION) => v,
+        match r.u8()? {
+            VERSION => {}
             v => return Err(Error::Version(v)),
-        };
+        }
         let device = PublicKey::from_bytes(&r.array()?).map_err(|_| Error::Field("device key"))?;
         let token = r.array()?;
         let find = match r.u8()? {
             0 => Find::Nowhere,
             1 => {
-                let count = if version == 1 { 1 } else { r.u8()? as usize };
+                let count = r.u8()? as usize;
                 if count == 0 || count > MAX_RELAY_URLS {
                     return Err(Error::Field("relay URL count"));
                 }
@@ -185,25 +183,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_version_1() {
-        let device = SecretKey::from_bytes(&[9; 32]).public();
-        let url = "https://203.0.113.7:7843/";
-        let mut v = vec![1];
-        v.extend_from_slice(device.as_bytes());
-        v.extend_from_slice(&[5; 8]);
-        v.extend_from_slice(&[1, url.len() as u8]);
-        v.extend_from_slice(url.as_bytes());
-        v.extend_from_slice(&[1, 4, 192, 168, 1, 19, 0xc8, 0xdc]);
-        let c = ConnCode::decode(&text::encode(PREFIX, &v)).unwrap();
-        assert_eq!(c.find, Find::Relay(vec![url.parse().unwrap()]));
-        assert_eq!(c.addrs, vec!["192.168.1.19:51420".parse().unwrap()]);
-    }
-
-    #[test]
     fn rejects_other_codes() {
         assert_eq!(ConnCode::decode("rcd1abc"), Err(Error::WrongPrefix));
         let bad = text::encode(PREFIX, &[3]);
         assert_eq!(ConnCode::decode(&bad), Err(Error::Version(3)));
+        assert_eq!(ConnCode::decode(&text::encode(PREFIX, &[1])), Err(Error::Version(1)));
         let mut v = vec![2];
         v.extend_from_slice(SecretKey::from_bytes(&[9; 32]).public().as_bytes());
         v.extend_from_slice(&[0; 8]);

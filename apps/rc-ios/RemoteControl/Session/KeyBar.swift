@@ -11,12 +11,12 @@ import SwiftUI
 struct KeyBar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var modifiers: KeyModifiers
+    @Binding var draft: String
     let onClose: () -> Void
     /// The draft field gave up the keyboard: the remote screen must take the hardware
     /// keyboard back, or its keys go nowhere.
     var onReleaseFocus: () -> Void = {}
 
-    @State private var draft = ""
     @State private var pcKeyboardOpen = false
     @State private var focused = false
     @State private var isComposing = false
@@ -150,8 +150,7 @@ struct KeyBar: View {
         }
     }
 
-    /// 发送 and the Return button. In a narrow window 发送 gives way (the system keyboard's
-    /// Send key does the same), so the draft field keeps its width.
+    /// 窄窗口保留两种操作，避免只能通过发送回车来提交草稿。
     private var sendButtons: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Spacing.s) {
@@ -159,7 +158,16 @@ struct KeyBar: View {
                 returnButton
             }
             .fixedSize(horizontal: true, vertical: false)
-            returnButton
+            Menu {
+                Button("只发送文字", action: sendTyped)
+                    .disabled(draft.isEmpty || isComposing)
+                Button(draft.isEmpty ? "发送回车" : "发送并回车", action: sendWithEnter)
+                    .disabled(isComposing)
+            } label: {
+                Label("发送选项", systemImage: "paperplane")
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+            }
         }
     }
 

@@ -12,7 +12,6 @@ class TouchGestureLogicTest {
     private class FakeTrackpadHost {
         var cursorX = 0.5f
         var cursorY = 0.5f
-        var virtualDisplay = false
         val events = mutableListOf<String>()
         var scheduledToken: Long? = null
         var scheduledDelayMs: Long? = null
@@ -24,7 +23,6 @@ class TouchGestureLogicTest {
 
         val callbacks = object : TrackpadCallbacks {
             override fun currentCursor(): Pair<Float, Float> = cursorX to cursorY
-            override fun isVirtualDisplayActive(): Boolean = virtualDisplay
             override fun sendMouseMove(nx: Float, ny: Float) {
                 events.add("move(%.2f,%.2f)".format(nx, ny))
             }
@@ -39,9 +37,6 @@ class TouchGestureLogicTest {
             }
             override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
                 pinchPanCount++
-            }
-            override fun sendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int) {
-                events.add("ptp($phase,$scaleMilli)")
             }
             override fun sendWheel(delta: Int, horizontal: Boolean) {
                 wheels.add(delta to horizontal)

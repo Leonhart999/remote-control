@@ -52,11 +52,17 @@ final class AppModel: ObservableObject {
     let telemetry = SessionTelemetry()
     @Published var monitors: [MonitorInfo] = []
     @Published var currentMonitor = 0
-    @Published var windows: [RunningWindowItem] = []
+    private var streamWindowList: [RunningWindowItem] = []
+    @Published private(set) var hubWindows: [RunningWindowItem] = []
     @Published var appIcons: [String: UIImage] = [:]
     @Published var windowThumbs: [UInt64: UIImage] = [:]
     @Published var activeWindow: RunningWindowItem?
-    @Published var virtualDisplay = VirtualDisplayState()
+    @Published private(set) var vdriverStatus: VirtualDisplayDriverStatus = .notInstalled
+    @Published private(set) var vdriverError = ""
+    @Published private(set) var vdisplayError: String?
+    @Published private(set) var vdisplayPreferences = VirtualDisplayPreferences()
+    @Published private(set) var createVirtualDisplayOpen = false
+    @Published private(set) var creatingDisplayForNoDisplay = false
     @Published var hintCode = 0
     @Published var hintMessage = ""
     @Published var toast: String?
@@ -67,40 +73,42 @@ final class AppModel: ObservableObject {
     @Published var cursor: CursorGlyph?
     @Published var cursorVisible = true
     @Published var cursorMetaKind = 0
-    @Published var remoteEditable = false
+    let hostCursor = HostCursorState()
     @Published var initError: String?
     @Published var customName = ""
     @Published var relayOnly = false
-    @Published var audioEnabled = false
+    /// Controller-wide audio opt-in, separate from the per-computer stream volume and mute.
+    @Published private(set) var audioEnabled = false
+    @Published private(set) var audio = SessionAudioState()
     @Published var showStatsHud = false
     @Published var quality = QualityPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
     @Published var updatePhase: AppUpdatePhase = .idle
     /// The user denied Local Network access: LAN discovery and same-network direct paths fail.
     @Published var localNetworkDenied = false
+    @Published private(set) var hasLanTargets = false
+    private var lanProbeGeneration = 0
     /// Interface orientations the app allows right now (the ⟳ button locks one).
     @Published private(set) var orientationLock: UIInterfaceOrientationMask = .all
 
     let modelName: String
     let bridge = RcBridge.shared
     private let audioPlayer = AudioPlayer()
+    private var playingAudio = false
+    private let volumeCommands = AudioVolumeCommands()
+    private var sessionGeneration = 0
 
-    /// The touch mode chosen for the physical desktop, and the one for a virtual display (which
-    /// shows one window sized for this device, where direct touch fits better).
-    private var physicalTouchMode: TouchMode = .trackpad
-    private var virtualTouchMode: TouchMode = .direct
-    /// Size of the remote screen view in pixels; the host sizes a virtual display from it.
-    private var viewportPixels = CGSize(width: 2048, height: 1536)
+    private var preferredTouchMode: TouchMode = .trackpad
+    private var controllerSpec = VirtualDisplaySpec()
+    private var hasVdisplayPreferences = false
+    private var autoDisplayPromptHandled = false
+    private var sessionSheetPresented = false
     private var cursorGlyphs: [Int: CursorGlyph] = [:]
     /// Cursor ids, least recently used first. The host keeps 256 shapes by recent use and
     /// only sends an id for a shape it sent before, so the client must keep at least as many.
     private var cursorOrder: [Int] = []
     private static let cursorCacheSize = 256
     private var currentCursorId = 0
-    /// Window cards keep the order they first appeared in. The host sends its list in Z order,
-    /// so focusing a window would otherwise move its card to the front under the user's finger.
-    private var windowOrder: [UInt64: Int] = [:]
-    private var nextWindowRank = 0
     private var started = false
     private var toastWork: DispatchWorkItem?
     private let io = DispatchQueue(label: "rc.io", qos: .userInitiated)
@@ -116,6 +124,8 @@ final class AppModel: ObservableObject {
     private var backgroundSince: Date?
 
     static let maxNameLength = 32
+    static let noDisplayHintCode = 1
+    static let maxVirtualDisplays = 4
     /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
     static let backgroundLimit: TimeInterval = 180
 
@@ -128,9 +138,9 @@ final class AppModel: ObservableObject {
         audioEnabled = defaults.bool(forKey: "audio_enabled")
         showStatsHud = defaults.bool(forKey: "show_stats_hud")
         if let raw = defaults.string(forKey: "touch_mode") {
-            physicalTouchMode = raw == "direct" ? .direct : .trackpad
+            preferredTouchMode = raw == "direct" ? .direct : .trackpad
         }
-        touchMode = physicalTouchMode
+        touchMode = preferredTouchMode
         quality = QualityPrefs(
             resPreset: defaults.integer(forKey: "quality_res"),
             fpsPreset: defaults.integer(forKey: "quality_fps"),
@@ -155,8 +165,17 @@ final class AppModel: ObservableObject {
     /// True while a session exists (dialing, waiting, live or paused).
     var inSession: Bool { layer != .devices }
 
-    /// The default touch mode for new sessions on the physical desktop (Settings).
-    var defaultTouchMode: TouchMode { physicalTouchMode }
+    /// The default touch mode for new sessions (Settings).
+    var defaultTouchMode: TouchMode { preferredTouchMode }
+    var currentDisplayIsVirtual: Bool { monitors.contains { $0.index == currentMonitor && $0.isVirtual } }
+    var virtualDisplayCount: Int { monitors.filter(\.isVirtual).count }
+    var canOpenVirtualDisplay: Bool {
+        (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
+    }
+    // A headless host can send the hint after consent but before it can send stream metadata.
+    var hasNoDisplay: Bool {
+        sessionIsAlive && phase != .paused && hintCode == Self.noDisplayHintCode
+    }
 
     // MARK: - Lifecycle
 
@@ -170,32 +189,41 @@ final class AppModel: ObservableObject {
         networkMonitor.start()
         let dir = Self.filesDir()
         let name = deviceName
+        let audioOptIn = audioEnabled
+        let lan = refreshLanSnapshot()
         io.async {
             if let err = self.bridge.start(filesDir: dir, deviceName: name) {
                 DispatchQueue.main.async { self.initError = err }
                 return
             }
-            self.bridge.setLanTargets(LanTargets.csv())
+            self.bridge.setLocalSubnets(lan.subnets)
+            self.bridge.setLanTargets(lan.csv)
             self.bridge.triggerScan()
-            if self.audioEnabled {
-                self.bridge.setAudioEnabled(true)
-            }
+            self.bridge.setAudioEnabled(audioOptIn)
         }
-        checkLocalNetwork()
     }
 
     /// Probes Local Network access on a LAN address (nothing to probe off Wi-Fi / Ethernet).
     @MainActor
-    func checkLocalNetwork() {
-        guard let host = LanTargets.csv().split(separator: ",").first.map(String.init) else { return }
+    private func refreshLanSnapshot() -> LanTargets.Snapshot {
+        let snapshot = LanTargets.read()
+        let available = !snapshot.csv.isEmpty
+        if hasLanTargets != available { hasLanTargets = available }
+        lanProbeGeneration += 1
+        let generation = lanProbeGeneration
+        guard let host = snapshot.probeHost else {
+            localNetworkDenied = false
+            return snapshot
+        }
         LocalNetworkProbe.probe(host: host) { [weak self] outcome in
-            guard let self else { return }
+            guard let self, self.lanProbeGeneration == generation else { return }
             switch outcome {
             case .denied: self.localNetworkDenied = true
             case .allowed: self.localNetworkDenied = false
             case .unknown: break
             }
         }
+        return snapshot
     }
 
     func openAppSettings() {
@@ -203,10 +231,12 @@ final class AppModel: ObservableObject {
         UIApplication.shared.open(url)
     }
 
+    @MainActor
     func refreshLan() {
-        let lan = LanTargets.csv()
+        let lan = refreshLanSnapshot()
         io.async {
-            self.bridge.setLanTargets(lan)
+            self.bridge.setLocalSubnets(lan.subnets)
+            self.bridge.setLanTargets(lan.csv)
             self.bridge.triggerScan()
         }
     }
@@ -214,12 +244,12 @@ final class AppModel: ObservableObject {
     @MainActor
     private func networkChanged() {
         // Empty too: the old Wi-Fi's addresses are no use on cellular.
-        let lan = LanTargets.csv()
+        let lan = refreshLanSnapshot()
         io.async {
-            self.bridge.setLanTargets(lan)
+            self.bridge.setLocalSubnets(lan.subnets)
+            self.bridge.setLanTargets(lan.csv)
             self.bridge.networkChanged()
         }
-        checkLocalNetwork()
     }
 
     /// The app left the screen. The host pauses the picture at once. iOS has no foreground
@@ -228,14 +258,13 @@ final class AppModel: ObservableObject {
     func didEnterBackground() {
         let live = inSession
         // Release everything before the background notice, in input order.
-        if live {
-            bridge.releaseAll()
-            audioPlayer.stop()
-        }
+        if live { bridge.releaseAll() }
         onReleasedAll()
+        volumeCommands.flushAll()
         io.async { self.bridge.onBackground() }
         guard live else { return }
         backgroundSince = Date()
+        syncAudioPlayback()
         if backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "rc.session") { [weak self] in
                 self?.endBackgroundTask()
@@ -257,17 +286,14 @@ final class AppModel: ObservableObject {
         if inSession && sessionIsAlive && away > Self.backgroundLimit {
             endSessionAfterBackground()
         }
-        let lan = LanTargets.csv()
+        let lan = refreshLanSnapshot()
         io.async {
-            self.bridge.setLanTargets(lan)
+            self.bridge.setLocalSubnets(lan.subnets)
+            self.bridge.setLanTargets(lan.csv)
             self.bridge.onForeground()
         }
-        if inSession && wasBackground {
-            bridge.video.recover()
-            if audioEnabled && sessionIsAlive { audioPlayer.start() }
-        }
-        // The user may be back from Settings with Local Network access changed.
-        checkLocalNetwork()
+        if inSession && sessionIsAlive && wasBackground { awaitNewPicture() }
+        syncAudioPlayback()
     }
 
     /// Dialing, waiting for consent, live or paused: the engine still has the session.
@@ -285,15 +311,8 @@ final class AppModel: ObservableObject {
     }
 
     private func endSessionAfterBackground() {
-        audioPlayer.stop()
         io.async { self.bridge.disconnect() }
-        layer = .hub
-        activeWindow = nil
-        virtualDisplay = VirtualDisplayState()
-        touchMode = physicalTouchMode
-        phase = .disconnected
-        sessionMessage = "切到后台超过 3 分钟，已自动断开连接"
-        hasFirstFrame = false
+        onSessionState("disconnected", "切到后台超过 3 分钟，已自动断开连接")
     }
 
     private static func filesDir() -> String {
@@ -449,65 +468,78 @@ final class AppModel: ObservableObject {
 
     // MARK: - Session
 
-    /// `keepFullscreen`: a reconnect started from fullscreen stays there (the connecting card
-    /// covers the screen until the picture is back) instead of dropping to the hub.
-    func connect(_ device: DeviceItem, keepFullscreen: Bool = false) {
+    func connect(_ device: DeviceItem) {
+        sessionGeneration += 1
+        let generation = sessionGeneration
+        volumeCommands.cancelAll()
         bridge.video.reset()
-        if !(keepFullscreen && layer == .fullscreen) { layer = .hub }
+        layer = .hub
         activeDevice = device
         phase = .connecting
         sessionMessage = "正在连接 \(device.displayName)…"
+        syncAudioPlayback()
+        audio = SessionAudioState()
         monitors = []
         currentMonitor = 0
-        windows = []
-        windowOrder = [:]
-        nextWindowRank = 0
+        streamWindowList = []
+        hubWindows = []
         activeWindow = nil
-        virtualDisplay = VirtualDisplayState()
+        resetVirtualDisplayControls()
         appIcons = [:]
         windowThumbs = [:]
         telemetry.stats = LiveStats()
         hintCode = 0
         hintMessage = ""
         hasFirstFrame = false
-        touchMode = physicalTouchMode
+        touchMode = preferredTouchMode
         cursorGlyphs = [:]
         cursorOrder = []
         cursor = nil
         cursorVisible = true
         cursorMetaKind = 0
-        remoteEditable = false
+        hostCursor.update(nil)
         UIApplication.shared.isIdleTimerDisabled = true
-        let relay = relayOnly
-        let wantAudio = audioEnabled
-        let watchMode: UInt8 = layer == .fullscreen ? 0 : 2
-        if wantAudio { audioPlayer.start() } else { audioPlayer.stop() }
+        let relay = relayOnly && (ownRelayCount > 0 || device.hasSelfHostedRelay)
+        let spec = Self.controllerScreenSpec()
+        controllerSpec = VirtualDisplaySpec.followingController(width: spec.width, height: spec.height, hz: spec.hz)
         io.async {
-            self.bridge.setAudioEnabled(wantAudio)
-            // Start at native resolution up to 4K: people zoom in to read desktop text, and the
-            // host can still step down on slow links because fit_w / fit_h are set.
-            if let err = self.bridge.connect(id: device.id, fitW: 3840, fitH: 2160, fps: 60, relayOnly: relay) {
+            // Native resolution up to 4K, with automatic step-down on weak connections.
+            if let err = self.bridge.connect(
+                id: device.id, fitW: 3840, fitH: 2160, fps: 60, relayOnly: relay,
+                screenW: spec.width, screenH: spec.height, screenHz: spec.hz,
+                watchWindows: WindowWatchMode.full.rawValue
+            ) {
                 DispatchQueue.main.async {
-                    self.audioPlayer.stop()
-                    self.phase = .error
-                    self.sessionMessage = err
+                    guard self.sessionGeneration == generation else { return }
+                    self.onSessionState("error", err)
                 }
             } else {
-                self.bridge.setWatchWindows(watchMode)
-                // Before the handshake goes out: the hub preview starts at its low preset.
-                DispatchQueue.main.async { self.syncHostQuality() }
+                self.sendHostQuality(QualityPrefs.hubPreview)
             }
         }
     }
 
     func reconnect() {
-        if let d = activeDevice { connect(d, keepFullscreen: true) }
+        if let d = activeDevice { connect(d) }
+    }
+
+    private static func controllerScreenSpec() -> VirtualDisplaySpec {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return VirtualDisplaySpec()
+        }
+        let screen = scene.screen
+        return VirtualDisplaySpec(
+            width: Int(screen.nativeBounds.width), height: Int(screen.nativeBounds.height),
+            hz: screen.maximumFramesPerSecond
+        )
     }
 
     /// Ends the session and goes back to the devices list.
     func disconnect() {
+        sessionGeneration += 1
+        volumeCommands.cancelAll()
         bridge.video.reset()
-        audioPlayer.stop()
         io.async {
             self.bridge.releaseAll()
             self.bridge.disconnect()
@@ -515,116 +547,163 @@ final class AppModel: ObservableObject {
         layer = .devices
         activeDevice = nil
         phase = .idle
+        syncAudioPlayback()
         sessionMessage = ""
         monitors = []
-        windows = []
+        streamWindowList = []
+        hubWindows = []
         activeWindow = nil
-        virtualDisplay = VirtualDisplayState()
+        resetVirtualDisplayControls()
         appIcons = [:]
         windowThumbs = [:]
         hasFirstFrame = false
-        touchMode = physicalTouchMode
+        touchMode = preferredTouchMode
         cursor = nil
+        hostCursor.update(nil)
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
     /// Hub -> fullscreen on the whole desktop.
     func enterFullscreen() {
-        guard layer == .hub else { return }
-        if activeWindow != nil || virtualDisplay.active {
-            io.async { self.bridge.focusWindow(0, viewWidth: 0, viewHeight: 0) }
-        }
-        layer = .fullscreen
+        guard layer == .hub, phase == .connected, !hasNoDisplay else { return }
+        let clearWindow = activeWindow != nil
         activeWindow = nil
-        touchMode = physicalTouchMode
-        io.async { self.bridge.setWatchWindows(0) }
+        layer = .fullscreen
+        io.async {
+            if clearWindow { self.bridge.focusWindow(0) }
+            self.bridge.setWatchWindows(WindowWatchMode.off.rawValue)
+        }
         syncHostQuality()
     }
 
-    /// Fullscreen -> hub; a focused window or virtual display goes back to the normal desktop.
+    /// Fullscreen -> hub; restore the desktop and resume window list and thumbnails.
     func returnToHub() {
         guard layer == .fullscreen else { return }
-        let restore = activeWindow != nil || virtualDisplay.active
+        let restore = activeWindow != nil
         bridge.releaseAll()
         onReleasedAll()
-        if restore {
-            io.async { self.bridge.focusWindow(0, viewWidth: 0, viewHeight: 0) }
-        }
+        hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
+        sessionSheetPresented = false
         layer = .hub
         activeWindow = nil
-        virtualDisplay = VirtualDisplayState()
-        touchMode = physicalTouchMode
-        io.async { self.bridge.setWatchWindows(2) }
+        io.async {
+            if restore { self.bridge.focusWindow(0) }
+            self.bridge.setWatchWindows(WindowWatchMode.full.rawValue)
+        }
         syncHostQuality()
     }
 
-    /// First tap brings the window to the front for the hub preview; tapping the selected card
-    /// again enters fullscreen.
+    /// First tap raises the window for the hub preview; tapping the selected card again enters fullscreen.
     func focusWindow(_ window: RunningWindowItem) {
-        let alreadyPreviewing = layer == .hub && activeWindow?.hwnd == window.hwnd
-        let vw = Int(viewportPixels.width)
-        let vh = Int(viewportPixels.height)
-        io.async { self.bridge.focusWindow(window.hwnd, viewWidth: vw, viewHeight: vh) }
-        if monitors.indices.contains(window.monitor) {
+        guard layer == .hub, phase == .connected else { return }
+        let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
+        if monitors.contains(where: { $0.index == window.monitor }) {
             if window.monitor != currentMonitor { awaitNewPicture() }
             currentMonitor = window.monitor
         }
         activeWindow = window
-        touchMode = physicalTouchMode
-        if alreadyPreviewing && phase == .connected {
-            layer = .fullscreen
-            io.async { self.bridge.setWatchWindows(0) }
+        if alreadyPreviewing { layer = .fullscreen }
+        io.async {
+            self.bridge.focusWindow(window.hwnd)
+            if alreadyPreviewing { self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
         }
         syncHostQuality()
     }
 
     func selectMonitor(_ index: Int) {
+        guard phase == .connected, monitors.contains(where: { $0.index == index }) else { return }
         if index != currentMonitor { awaitNewPicture() }
         currentMonitor = index
         activeWindow = nil
         io.async { self.bridge.selectMonitor(index) }
     }
 
-    /// The remote screen view's size in pixels (not while the soft keyboard squeezes it).
-    func updateViewport(_ size: CGSize, scale: CGFloat) {
-        guard size.width > 0, size.height > 0 else { return }
-        viewportPixels = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
-    }
+    func setTouchMode(_ mode: TouchMode) { setDefaultTouchMode(mode) }
 
-    func setTouchMode(_ mode: TouchMode) {
-        touchMode = mode
-        if virtualDisplay.active {
-            virtualTouchMode = mode
-        } else {
-            physicalTouchMode = mode
-            defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
-        }
-    }
-
-    /// Default for new sessions, from Settings.
+    /// Default for new sessions, from Settings or the fullscreen toolbar.
     func setDefaultTouchMode(_ mode: TouchMode) {
-        physicalTouchMode = mode
+        preferredTouchMode = mode
+        touchMode = mode
         defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
-        if !inSession || !virtualDisplay.active { touchMode = mode }
     }
 
     func setRelayOnly(_ on: Bool) {
         guard on != relayOnly else { return }
         relayOnly = on
         defaults.set(on, forKey: "relay_only")
-        io.async { self.bridge.setRelayOnly(on) }
+        if sessionIsAlive { io.async { self.bridge.setRelayOnly(on) } }
     }
 
     func setAudioEnabled(_ on: Bool) {
         guard on != audioEnabled else { return }
         audioEnabled = on
         defaults.set(on, forKey: "audio_enabled")
-        if on && inSession && sessionIsAlive {
-            audioPlayer.start()
-        } else {
-            audioPlayer.stop()
-        }
+        syncAudioPlayback()
         io.async { self.bridge.setAudioEnabled(on) }
+    }
+
+    func toggleStreamAudio() {
+        guard phase == .connected, audioEnabled else { return }
+        volumeCommands.cancel(.local)
+        var next = audio
+        next.enabled.toggle()
+        if next.enabled && next.volume == 0 { next.volume = next.lastNonzeroVol }
+        updateAudio(next)
+        io.async { self.bridge.toggleAudioEnabled() }
+    }
+
+    func setAudioVolume(_ volume: Int, commit: Bool) {
+        guard phase == .connected, audioEnabled else { return }
+        var next = audio
+        next.applyLocalVolume(volume)
+        updateAudio(next)
+        volumeCommands.update(next.volume, for: .local, commit: commit) { [weak self] value, commit in
+            guard let self else { return }
+            self.io.async { self.bridge.setAudioVolume(value, commit: commit) }
+        }
+    }
+
+    func toggleHostAudioMute() {
+        guard phase == .connected else { return }
+        volumeCommands.cancel(.host)
+        var next = audio
+        next.applyHostVolume(next.hostVolume > 0 ? 0 : next.hostLastNonzeroVol)
+        updateAudio(next)
+        io.async { self.bridge.toggleHostAudioMute() }
+    }
+
+    func setHostAudioVolume(_ volume: Int, commit: Bool) {
+        guard phase == .connected else { return }
+        var next = audio
+        next.applyHostVolume(volume)
+        updateAudio(next)
+        volumeCommands.update(next.hostVolume, for: .host, commit: commit) { [weak self] value, commit in
+            guard let self else { return }
+            self.io.async { self.bridge.setHostAudioVolume(value, commit: commit) }
+        }
+    }
+
+    func setAudioOptions(lossless: Bool, channels: Int) {
+        guard phase == .connected, audioEnabled else { return }
+        var next = audio
+        next.lossless = lossless
+        next.channels = channels == 1 ? 1 : 2
+        guard next != audio else { return }
+        let channelCount = next.channels
+        updateAudio(next)
+        io.async { self.bridge.setAudioOptions(lossless: lossless, channels: channelCount) }
+    }
+
+    private func updateAudio(_ next: SessionAudioState) {
+        if next != audio { audio = next }
+        syncAudioPlayback()
+    }
+
+    private func syncAudioPlayback() {
+        let shouldPlay = phase == .connected && backgroundSince == nil && audioEnabled && audio.isAudible
+        guard shouldPlay != playingAudio else { return }
+        playingAudio = shouldPlay
+        if shouldPlay { audioPlayer.start() } else { audioPlayer.stop() }
     }
 
     func setShowStatsHud(_ on: Bool) {
@@ -646,16 +725,86 @@ final class AppModel: ObservableObject {
     /// the main queue and sent in order on `io`, so quick hub / fullscreen toggles end on the latest.
     private func syncHostQuality() {
         let req = layer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
+        io.async { self.sendHostQuality(req) }
+    }
+
+    private func sendHostQuality(_ req: QualityPrefs.HostRequest) {
+        bridge.setQuality(
+            fitW: req.fitW, fitH: req.fitH, shortSide: req.shortSide,
+            fps: req.fps, kbps: req.kbps, autoFps: req.autoFps
+        )
+    }
+
+    // MARK: - Virtual displays
+
+    var followingControllerSpec: VirtualDisplaySpec { controllerSpec }
+
+    func openCreateVirtualDisplay() {
+        guard canOpenVirtualDisplay else { return }
+        vdisplayError = nil
+        creatingDisplayForNoDisplay = hasNoDisplay
+        createVirtualDisplayOpen = true
+    }
+
+    func dismissCreateVirtualDisplay() {
+        if creatingDisplayForNoDisplay { autoDisplayPromptHandled = true }
+        createVirtualDisplayOpen = false
+        creatingDisplayForNoDisplay = false
+    }
+
+    func createVirtualDisplay(followController: Bool, custom: VirtualDisplaySpec?) {
+        guard canOpenVirtualDisplay, createVirtualDisplayOpen, vdriverStatus == .installed,
+              let spec = followController ? controllerSpec : custom, spec.isValid,
+              let id = activeDevice?.id else { return }
+        let specToSend = spec.evenDimensions
+        let forNoDisplay = creatingDisplayForNoDisplay
+        dismissCreateVirtualDisplay()
+        vdisplayError = nil
         io.async {
-            self.bridge.setQuality(
-                fitW: req.fitW,
-                fitH: req.fitH,
-                shortSide: req.shortSide,
-                fps: req.fps,
-                kbps: req.kbps,
-                autoFps: req.autoFps
+            self.bridge.createVirtualDisplay(
+                id: id, followController: followController,
+                width: specToSend.width, height: specToSend.height, hz: specToSend.hz,
+                markHasAuto: forNoDisplay, isAutoKind: forNoDisplay
             )
         }
+    }
+
+    func closeVirtualDisplay(_ monitor: MonitorInfo) {
+        guard phase == .connected, monitor.isVirtual, !monitor.displayID.isEmpty else { return }
+        vdisplayError = nil
+        io.async { self.bridge.closeVirtualDisplay(monitor.displayID) }
+    }
+
+    func installVirtualDisplayDriver() {
+        guard canOpenVirtualDisplay, vdriverStatus == .notInstalled || vdriverStatus == .failed else { return }
+        vdisplayError = nil
+        vdriverError = ""
+        vdriverStatus = .installing
+        io.async { self.bridge.installVirtualDisplayDriver() }
+    }
+
+    func setSessionSheetPresented(_ presented: Bool) {
+        sessionSheetPresented = presented
+        if !presented { maybeOpenNoDisplayPrompt() }
+    }
+
+    private func resetVirtualDisplayControls() {
+        sessionSheetPresented = false
+        createVirtualDisplayOpen = false
+        creatingDisplayForNoDisplay = false
+        vdriverStatus = .notInstalled
+        vdriverError = ""
+        vdisplayError = nil
+        vdisplayPreferences = VirtualDisplayPreferences()
+        hasVdisplayPreferences = false
+        autoDisplayPromptHandled = false
+    }
+
+    private func maybeOpenNoDisplayPrompt() {
+        guard hasNoDisplay, vdriverStatus == .installed, hasVdisplayPreferences,
+              !vdisplayPreferences.hasAuto, !autoDisplayPromptHandled, !createVirtualDisplayOpen,
+              !sessionSheetPresented else { return }
+        openCreateVirtualDisplay()
     }
 
     /// ⟳: lock the other orientation; the system rotates right away.
@@ -710,17 +859,23 @@ final class AppModel: ObservableObject {
     // the same as the screen view's mouse and touch input. Keys and clicks therefore reach the
     // computer in the order they were made: a modifier release cannot land after the next click.
 
+    /// Keyboard and pointer actions can only target a decoded frame for a live display.
+    var canSendSessionInput: Bool { layer == .fullscreen && phase == .connected && hasFirstFrame && hintCode == 0 }
+
     func tapKey(_ scan: Int) {
+        guard canSendSessionInput else { return }
         bridge.key(scan, down: true)
         bridge.key(scan, down: false)
     }
 
     func sendKey(_ scan: Int, down: Bool) {
+        guard !down || canSendSessionInput else { return }
         bridge.key(scan, down: down)
     }
 
     /// Presses `mods`, taps `scan`, then releases the mods in reverse order.
     func chord(_ mods: [Int], _ scan: Int) {
+        guard canSendSessionInput else { return }
         for m in mods { bridge.key(m, down: true) }
         bridge.key(scan, down: true)
         bridge.key(scan, down: false)
@@ -728,7 +883,7 @@ final class AppModel: ObservableObject {
     }
 
     func sendText(_ s: String) {
-        guard !s.isEmpty else { return }
+        guard canSendSessionInput, !s.isEmpty else { return }
         bridge.text(s)
     }
 
@@ -764,9 +919,12 @@ final class AppModel: ObservableObject {
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
     /// clear it and wait (the connecting overlay covers the screen meanwhile).
     private func awaitNewPicture() {
+        if phase == .connected && hasFirstFrame { bridge.releaseAll() }
+        onReleasedAll()
         onPictureChange()
-        bridge.video.reset()
+        hostCursor.update(nil)
         hasFirstFrame = false
+        bridge.video.recover()
     }
 
     func showToast(_ message: String) {
@@ -785,12 +943,7 @@ final class AppModel: ObservableObject {
         localDeviceId = payload.deviceId
         ownRelayCount = payload.ownRelayCount
         ownRelays = payload.ownRelays
-        if ownRelayCount == 0 && relayOnly {
-            relayOnly = false
-            defaults.set(false, forKey: "relay_only")
-            io.async { self.bridge.setRelayOnly(false) }
-        }
-        // Refusal reasons come from the shared engine, which says 手机.
+        // A route can be supplied by the host even if this controller has no own relay.
         devices = payload.devices.map { d in
             var d = d
             if !d.error.isEmpty { d.error = Self.forThisDevice(d.error) }
@@ -802,6 +955,7 @@ final class AppModel: ObservableObject {
     }
 
     func onSessionState(_ state: String, _ message: String) {
+        guard inSession else { return }
         let p: SessionPhase
         switch state {
         case "connecting": p = .connecting
@@ -810,25 +964,44 @@ final class AppModel: ObservableObject {
         case "paused": p = .paused
         case "disconnected": p = .disconnected
         case "error": p = .error
-        default: p = .idle
+        default: return
         }
-        // Paused keeps the connection (the host still injects input and keeps held keys), so
-        // only leaving connected / paused means the host let go of every held key.
-        let wasLive = phase == .connected || phase == .paused
-        let isLive = p == .connected || p == .paused
-        if wasLive && !isLive {
-            onReleasedAll()
+        let previous = phase
+        let redialing = p == .connecting && (previous == .connected || previous == .paused || hasNoDisplay)
+        if previous == .connected && p != .connected {
+            if !redialing { releaseAllInput() }
+            if p == .paused || redialing { volumeCommands.flushAll() }
+            hostCursor.update(nil)
         }
-        let changed = p != phase
+        if redialing {
+            // A redial opens a new control stream. Wait for its picture (or a fresh headless hint).
+            awaitNewPicture()
+            hintCode = 0
+            hintMessage = ""
+            if createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
+            autoDisplayPromptHandled = false
+        }
         phase = p
-        sessionMessage = Self.forThisDevice(message)
-        if p == .connected {
-            syncHostQuality()
-            if audioEnabled { audioPlayer.start() }
-        } else if p == .disconnected || p == .error || p == .idle {
-            audioPlayer.stop()
+        if !(previous == .disconnected && p == .disconnected && message.isEmpty) {
+            sessionMessage = Self.forThisDevice(message)
         }
-        if changed { announceSessionPhase() }
+        if p == .disconnected || p == .error {
+            volumeCommands.cancelAll()
+            if layer == .fullscreen {
+                hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
+                layer = .hub
+            }
+            activeWindow = nil
+            hasFirstFrame = false
+            resetVirtualDisplayControls()
+            telemetry.stats = LiveStats()
+            UIApplication.shared.isIdleTimerDisabled = false
+        } else if p == .connected {
+            syncHostQuality()
+            maybeOpenNoDisplayPrompt()
+        }
+        syncAudioPlayback()
+        if p != previous { announceSessionPhase() }
     }
 
     /// VoiceOver: the layers switch without navigation, so say what happened to the session.
@@ -854,24 +1027,32 @@ final class AppModel: ObservableObject {
     }
 
     func onMonitors(_ json: String, current: Int) {
-        guard let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
-        monitors = list
-        currentMonitor = min(max(current, 0), max(list.count - 1, 0))
+        guard sessionIsAlive, let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
+        let previous = monitors.first { $0.index == currentMonitor }
+        let selected = list.first(where: { $0.index == current }) ?? list.first
+        if let previous, let selected,
+           selected.displayID != previous.displayID || selected.index != previous.index ||
+           selected.width != previous.width || selected.height != previous.height ||
+           selected.rotation != previous.rotation || selected.x != previous.x || selected.y != previous.y {
+            // A host-initiated switch (including virtual display creation/closure) changes input coordinates.
+            awaitNewPicture()
+        }
+        if monitors != list { monitors = list }
+        let nextIndex = selected?.index ?? 0
+        if currentMonitor != nextIndex { currentMonitor = nextIndex }
     }
 
     func onWindows(_ json: String) {
-        guard let list = try? JSONDecoder().decode([RunningWindowItem].self, from: Data(json.utf8)) else { return }
-        let live = Set(list.map(\.hwnd))
-        // New windows join at the end in the host's order; known ones keep their place.
-        for w in list where windowOrder[w.hwnd] == nil {
-            windowOrder[w.hwnd] = nextWindowRank
-            nextWindowRank += 1
+        guard sessionIsAlive, let list = try? JSONDecoder().decode([RunningWindowItem].self, from: Data(json.utf8)) else { return }
+        streamWindowList = list
+        if layer == .hub {
+            let ordered = WindowCardOrder.reconcile(shown: hubWindows, incoming: list)
+            if ordered != hubWindows { hubWindows = ordered }
         }
-        windowOrder = windowOrder.filter { live.contains($0.key) }
-        let sorted = list.sorted { (windowOrder[$0.hwnd] ?? 0) < (windowOrder[$1.hwnd] ?? 0) }
-        // Skip no-op writes: each one redraws the hub and an open options sheet.
-        if sorted != windows { windows = sorted }
-        windowThumbs = windowThumbs.filter { live.contains($0.key) }
+        let live = Set(list.map(\.hwnd))
+        if windowThumbs.keys.contains(where: { !live.contains($0) }) {
+            windowThumbs = windowThumbs.filter { live.contains($0.key) }
+        }
         if let cur = activeWindow {
             let fresh = list.first { $0.hwnd == cur.hwnd }
             if fresh != cur { activeWindow = fresh }
@@ -879,21 +1060,45 @@ final class AppModel: ObservableObject {
     }
 
     func onAppIcon(_ appKey: String, image: UIImage) {
+        guard sessionIsAlive else { return }
         appIcons[appKey] = image
     }
 
     func onWindowThumb(_ hwnd: UInt64, image: UIImage) {
+        guard sessionIsAlive else { return }
         windowThumbs[hwnd] = image
     }
 
-    func onVirtualDisplay(active: Bool, width: Int, height: Int, dpiPercent: Int) {
-        let wasActive = virtualDisplay.active
-        virtualDisplay = VirtualDisplayState(active: active, width: width, height: height, dpiPercent: dpiPercent)
-        if active && !wasActive {
-            touchMode = virtualTouchMode
-        } else if !active && wasActive {
-            touchMode = physicalTouchMode
+    func onVdriverStatus(_ status: Int, error: String) {
+        guard sessionIsAlive else { return }
+        vdriverStatus = VirtualDisplayDriverStatus(rawValue: status) ?? .notInstalled
+        vdriverError = Self.forThisDevice(error)
+        maybeOpenNoDisplayPrompt()
+    }
+
+    func onVdisplayError(_ message: String) {
+        guard sessionIsAlive, !message.isEmpty else { return }
+        let error = Self.forThisDevice(message)
+        vdisplayError = error
+        if vdriverStatus == .installing {
+            vdriverStatus = .failed
+            vdriverError = error
         }
+        showToast(message)
+    }
+
+    func onVdisplayPref(_ json: String) {
+        guard sessionIsAlive,
+              let pref = try? JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8)) else { return }
+        vdisplayPreferences = pref
+        hasVdisplayPreferences = true
+        maybeOpenNoDisplayPrompt()
+    }
+
+    func onAudioState(_ json: String) {
+        guard sessionIsAlive,
+              let next = try? JSONDecoder().decode(SessionAudioState.self, from: Data(json.utf8)) else { return }
+        updateAudio(next)
     }
 
     func onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
@@ -901,8 +1106,18 @@ final class AppModel: ObservableObject {
     }
 
     func onHint(code: Int, message: String) {
+        guard sessionIsAlive else { return }
+        if hintCode == 0 && code != 0 && canSendSessionInput {
+            releaseAllInput()
+            onPictureChange()
+        }
         hintCode = code
         hintMessage = Self.forThisDevice(message)
+        if code != Self.noDisplayHintCode {
+            if creatingDisplayForNoDisplay { dismissCreateVirtualDisplay() }
+            autoDisplayPromptHandled = false
+        }
+        maybeOpenNoDisplayPrompt()
     }
 
     /// The shared engine says 手机 (it was written for Android phones); on an iPad say 设备.
@@ -942,9 +1157,17 @@ final class AppModel: ObservableObject {
         cursorOrder.append(id)
     }
 
+    func onCursorPos(visible: Bool, x: Int, y: Int) {
+        guard phase == .connected, backgroundSince == nil else { return }
+        guard visible else { hostCursor.update(nil); return }
+        func normalized(_ value: Int) -> CGFloat { CGFloat(min(max(value, 0), 65535)) / 65535 }
+        hostCursor.update(CGPoint(x: normalized(x), y: normalized(y)))
+    }
+
     func onCursorHidden() {
         cursorVisible = false
         cursorMetaKind = 0
+        hostCursor.update(nil)
     }
 
     func onRouteChanged(_ relayOnly: Bool) {

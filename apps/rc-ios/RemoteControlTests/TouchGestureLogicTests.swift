@@ -5,7 +5,7 @@ import XCTest
 private final class FakeTrackpadHost: TrackpadCallbacks {
     var cursorX: CGFloat = 0.5
     var cursorY: CGFloat = 0.5
-    var virtualDisplay = false
+    var hostCursor: CGPoint?
     var events: [String] = []
     var scheduledToken: Int64?
     var scheduledDelayMs: Int64?
@@ -19,7 +19,11 @@ private final class FakeTrackpadHost: TrackpadCallbacks {
         CGPoint(x: cursorX, y: cursorY)
     }
 
-    func isVirtualDisplayActive() -> Bool { virtualDisplay }
+    func syncCursorForGestureStart() {
+        guard let hostCursor else { return }
+        cursorX = hostCursor.x
+        cursorY = hostCursor.y
+    }
 
     func sendMouseMove(nx: CGFloat, ny: CGFloat) {
         events.append(String(format: "move(%.2f,%.2f)", Double(nx), Double(ny)))
@@ -39,10 +43,6 @@ private final class FakeTrackpadHost: TrackpadCallbacks {
 
     func onLocalPinchPan(centroid: CGPoint, prevCentroid: CGPoint?, span: CGFloat, prevSpan: CGFloat) {
         pinchPanCount += 1
-    }
-
-    func sendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int) {
-        events.append("ptp(\(phase),\(scaleMilli))")
     }
 
     func sendWheel(delta: Int, horizontal: Bool) {
@@ -603,7 +603,7 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 220))
     }
 
-    // MARK: Cancellation, three-finger tap, remote pinch, stale tap tokens
+    // MARK: Cancellation, three-finger tap, host cursor, stale tap tokens
 
     func testTrackpadGestureFinallyReleasesHeldLeftDuringTapDragArmed() {
         let host = FakeTrackpadHost()
@@ -698,56 +698,28 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(host.keyboardToggleCount, 0)
     }
 
-    func testTrackpadPinchOnVirtualDisplaySendsRemotePtpPinch() {
+    func testTrackpadFirstTapUsesVisibleHostCursorAndPreservesItsTapLocation() throws {
         let host = FakeTrackpadHost()
         defer { withExtendedLifetime(host) {} }
-        host.virtualDisplay = true
-        let ctrl = host.newController(touchSlop: 24, densityScale: 3)
-
-        ctrl.onFirstDown(pos: CGPoint(x: 400, y: 500), nowMs: 100)
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 400, y: 500), CGPoint(x: 520, y: 500)], nowMs: 110)
-        XCTAssertEqual(ctrl.mode, .twoPending)
-
-        // Spread 120 -> 220: a pinch, sent to the computer, not a local zoom.
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 350, y: 500), CGPoint(x: 570, y: 500)], nowMs: 150)
-        XCTAssertEqual(ctrl.mode, .twoPinchRemote)
-        XCTAssertEqual(host.events, ["ptp(3,1000)"])
-        XCTAssertEqual(host.pinchPanCount, 0)
-
-        // The scale is relative to the starting span: 300 / 120 = 2.5.
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 300, y: 500), CGPoint(x: 600, y: 500)], nowMs: 180)
-        XCTAssertEqual(host.events.last, "ptp(4,2500)")
-        // Clamped to 0.25 ... 4.
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 0, y: 500), CGPoint(x: 1000, y: 500)], nowMs: 200)
-        XCTAssertEqual(host.events.last, "ptp(4,4000)")
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 455, y: 500), CGPoint(x: 465, y: 500)], nowMs: 220)
-        XCTAssertEqual(host.events.last, "ptp(4,250)")
-
-        // One finger lifts: the pinch ends once; the final lift sends nothing more.
-        XCTAssertFalse(ctrl.onPointerUpdate(pressed: [CGPoint(x: 455, y: 500)], nowMs: 240))
-        XCTAssertEqual(ctrl.mode, .done)
-        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 260))
-        let expected: [String] = ["ptp(3,1000)", "ptp(4,2500)", "ptp(4,4000)", "ptp(4,250)", "ptp(5,1000)"]
-        XCTAssertEqual(host.events, expected)
-        XCTAssertTrue(host.wheels.isEmpty)
+        host.hostCursor = CGPoint(x: 0.25, y: 0.75)
+        let ctrl = host.newController()
+        ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 100)
+        ctrl.onPointerUpdate(pressed: [], nowMs: 140)
+        host.hostCursor = CGPoint(x: 0.9, y: 0.9)
+        ctrl.onPendingTapTimeout(token: try XCTUnwrap(host.scheduledToken))
+        XCTAssertEqual(host.events, ["rippleL", "move(0.25,0.75)", "L:down", "L:up", "relMod"])
     }
 
-    func testTrackpadGestureFinallyEndsRemotePinch() {
+    func testTrackpadTapDragStartsAtLatestHostCursor() {
         let host = FakeTrackpadHost()
         defer { withExtendedLifetime(host) {} }
-        host.virtualDisplay = true
-        let ctrl = host.newController(touchSlop: 24, densityScale: 3)
-
-        ctrl.onFirstDown(pos: CGPoint(x: 400, y: 500), nowMs: 100)
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 400, y: 500), CGPoint(x: 520, y: 500)], nowMs: 110)
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 350, y: 500), CGPoint(x: 570, y: 500)], nowMs: 150)
-        XCTAssertEqual(ctrl.mode, .twoPinchRemote)
-
-        ctrl.onGestureFinally()
-        XCTAssertEqual(ctrl.mode, .done)
-        XCTAssertEqual(host.events, ["ptp(3,1000)", "ptp(5,1000)"])
-        ctrl.onGestureFinally()
-        XCTAssertEqual(host.events.count, 2, "the pinch ends only once")
+        let ctrl = host.newController()
+        ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 100)
+        ctrl.onPointerUpdate(pressed: [], nowMs: 140)
+        host.hostCursor = CGPoint(x: 0.75, y: 0.25)
+        ctrl.onFirstDown(pos: CGPoint(x: 504, y: 502), nowMs: 240)
+        XCTAssertEqual(ctrl.mode, .tapDragArmed)
+        XCTAssertEqual(host.events, ["rippleL", "move(0.75,0.25)", "L:down"])
     }
 
     func testTrackpadStalePendingTapTokenSendsNothing() throws {

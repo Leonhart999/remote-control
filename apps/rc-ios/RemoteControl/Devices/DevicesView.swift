@@ -92,7 +92,7 @@ struct DevicesView: View {
     /// Scanning only when a scan can find something; otherwise a static empty state.
     private var emptyState: ScanningCard.Kind {
         if model.initError != nil { return .engineDown }
-        if LanTargets.csv().isEmpty { return .noLan }
+        if !model.hasLanTargets { return .noLan }
         if model.localNetworkDenied { return .lanDenied }
         return offline.isEmpty ? .scanning : .nothingOnline
     }

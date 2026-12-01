@@ -12,7 +12,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use rc_android::{
@@ -62,8 +62,11 @@ pub struct RcCallbacks {
     pub on_cursor_use: extern "C" fn(ctx: *mut c_void, id: i32),
     pub on_cursor_hidden: extern "C" fn(ctx: *mut c_void),
     pub on_cursor_meta: extern "C" fn(ctx: *mut c_void, kind: i32),
-    pub on_text_focus: extern "C" fn(ctx: *mut c_void, editable: bool),
-    pub on_virtual_display: extern "C" fn(ctx: *mut c_void, active: bool, width: i32, height: i32, dpi_percent: i32),
+    pub on_cursor_pos: extern "C" fn(ctx: *mut c_void, visible: bool, x: i32, y: i32),
+    pub on_vdriver_status: extern "C" fn(ctx: *mut c_void, status: i32, error: *const c_char),
+    pub on_vdisplay_error: extern "C" fn(ctx: *mut c_void, message: *const c_char),
+    pub on_vdisplay_pref: extern "C" fn(ctx: *mut c_void, pref_json: *const c_char),
+    pub on_audio_state: extern "C" fn(ctx: *mut c_void, audio_json: *const c_char),
     pub on_route_changed: extern "C" fn(ctx: *mut c_void, relay_only: bool),
     /// `codec`: 0 = H.264, 1 = HEVC. `data` is one Annex B access unit.
     pub on_video_frame: extern "C" fn(
@@ -81,14 +84,24 @@ pub struct RcCallbacks {
     )>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 20 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 23 * size_of::<usize>());
 
-struct CCallback(RcCallbacks);
+// SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
+// already in flight even when the table is replaced.
+unsafe impl Send for RcCallbacks {}
+unsafe impl Sync for RcCallbacks {}
 
-// SAFETY: the app promises `ctx` may be used from any thread (it points at a thread-safe
-// object that lives for the rest of the process).
-unsafe impl Send for CCallback {}
-unsafe impl Sync for CCallback {}
+struct CCallback(RwLock<RcCallbacks>);
+
+impl CCallback {
+    fn current(&self) -> RcCallbacks {
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn replace(&self, callbacks: RcCallbacks) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = callbacks;
+    }
+}
 
 /// A C string for a callback argument; interior NULs (never expected) become an empty string.
 fn cs(s: &str) -> CString {
@@ -97,52 +110,62 @@ fn cs(s: &str) -> CString {
 
 impl Callback for CCallback {
     fn on_devices_updated(&self, devices_json: &str) {
+        let cb = self.current();
         let j = cs(devices_json);
-        (self.0.on_devices_updated)(self.0.ctx, j.as_ptr());
+        (cb.on_devices_updated)(cb.ctx, j.as_ptr());
     }
 
     fn on_session_state(&self, state: &str, message: &str) {
+        let cb = self.current();
         let (s, m) = (cs(state), cs(message));
-        (self.0.on_session_state)(self.0.ctx, s.as_ptr(), m.as_ptr());
+        (cb.on_session_state)(cb.ctx, s.as_ptr(), m.as_ptr());
     }
 
     fn on_stream_info(&self, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
+        let cb = self.current();
         let e = cs(encoder);
-        (self.0.on_stream_info)(self.0.ctx, width, height, e.as_ptr(), fps, max_kbps);
+        (cb.on_stream_info)(cb.ctx, width, height, e.as_ptr(), fps, max_kbps);
     }
 
     fn on_monitors(&self, monitors_json: &str, current_index: i32) {
+        let cb = self.current();
         let j = cs(monitors_json);
-        (self.0.on_monitors)(self.0.ctx, j.as_ptr(), current_index);
+        (cb.on_monitors)(cb.ctx, j.as_ptr(), current_index);
     }
 
     fn on_windows(&self, windows_json: &str) {
+        let cb = self.current();
         let j = cs(windows_json);
-        (self.0.on_windows)(self.0.ctx, j.as_ptr());
+        (cb.on_windows)(cb.ctx, j.as_ptr());
     }
 
     fn on_app_icon(&self, app_key: &str, png: &[u8]) {
+        let cb = self.current();
         let k = cs(app_key);
-        (self.0.on_app_icon)(self.0.ctx, k.as_ptr(), png.as_ptr(), png.len());
+        (cb.on_app_icon)(cb.ctx, k.as_ptr(), png.as_ptr(), png.len());
     }
 
     fn on_window_thumb(&self, hwnd: u64, png: &[u8]) {
-        (self.0.on_window_thumb)(self.0.ctx, hwnd, png.as_ptr(), png.len());
+        let cb = self.current();
+        (cb.on_window_thumb)(cb.ctx, hwnd, png.as_ptr(), png.len());
     }
 
     fn on_stats(&self, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
+        let cb = self.current();
         let p = cs(path_kind);
-        (self.0.on_stats)(self.0.ctx, fps, kbps, rtt_ms, p.as_ptr());
+        (cb.on_stats)(cb.ctx, fps, kbps, rtt_ms, p.as_ptr());
     }
 
     fn on_hint(&self, code: i32, message: &str) {
+        let cb = self.current();
         let m = cs(message);
-        (self.0.on_hint)(self.0.ctx, code, m.as_ptr());
+        (cb.on_hint)(cb.ctx, code, m.as_ptr());
     }
 
     fn on_notice(&self, message: &str) {
+        let cb = self.current();
         let m = cs(message);
-        (self.0.on_notice)(self.0.ctx, m.as_ptr());
+        (cb.on_notice)(cb.ctx, m.as_ptr());
     }
 
     fn on_cursor_shape(
@@ -156,8 +179,9 @@ impl Callback for CCallback {
         hot_y: i32,
         rgba: &[u8],
     ) {
-        (self.0.on_cursor_shape)(
-            self.0.ctx,
+        let cb = self.current();
+        (cb.on_cursor_shape)(
+            cb.ctx,
             id,
             width,
             height,
@@ -171,48 +195,89 @@ impl Callback for CCallback {
     }
 
     fn on_cursor_use(&self, id: i32) {
-        (self.0.on_cursor_use)(self.0.ctx, id);
+        let cb = self.current();
+        (cb.on_cursor_use)(cb.ctx, id);
     }
 
     fn on_cursor_hidden(&self) {
-        (self.0.on_cursor_hidden)(self.0.ctx);
+        let cb = self.current();
+        (cb.on_cursor_hidden)(cb.ctx);
     }
 
     fn on_cursor_meta(&self, kind: i32) {
-        (self.0.on_cursor_meta)(self.0.ctx, kind);
+        let cb = self.current();
+        (cb.on_cursor_meta)(cb.ctx, kind);
     }
 
-    fn on_text_focus(&self, editable: bool) {
-        (self.0.on_text_focus)(self.0.ctx, editable);
+    fn on_cursor_pos(&self, visible: bool, x: i32, y: i32) {
+        let cb = self.current();
+        (cb.on_cursor_pos)(cb.ctx, visible, x, y);
     }
 
-    fn on_virtual_display(&self, active: bool, width: i32, height: i32, dpi_percent: i32) {
-        (self.0.on_virtual_display)(self.0.ctx, active, width, height, dpi_percent);
+    fn on_vdriver_status(&self, status: i32, error: &str) {
+        let cb = self.current();
+        let e = cs(error);
+        (cb.on_vdriver_status)(cb.ctx, status, e.as_ptr());
+    }
+
+    fn on_vdisplay_error(&self, message: &str) {
+        let cb = self.current();
+        let m = cs(message);
+        (cb.on_vdisplay_error)(cb.ctx, m.as_ptr());
+    }
+
+    fn on_vdisplay_pref(&self, pref_json: &str) {
+        let cb = self.current();
+        let j = cs(pref_json);
+        (cb.on_vdisplay_pref)(cb.ctx, j.as_ptr());
+    }
+
+    fn on_audio_state(&self, audio_json: &str) {
+        let cb = self.current();
+        let j = cs(audio_json);
+        (cb.on_audio_state)(cb.ctx, j.as_ptr());
     }
 
     fn on_route_changed(&self, relay_only: bool) {
-        (self.0.on_route_changed)(self.0.ctx, relay_only);
+        let cb = self.current();
+        (cb.on_route_changed)(cb.ctx, relay_only);
     }
 
     fn on_video_frame(&self, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]) {
-        (self.0.on_video_frame)(self.0.ctx, codec, key, width, height, host_us, data.as_ptr(), data.len());
+        let cb = self.current();
+        (cb.on_video_frame)(cb.ctx, codec, key, width, height, host_us, data.as_ptr(), data.len());
     }
 
-    fn on_audio_pcm(&self, sample_rate: u32, channels: u8, pcm: &[i16]) {
-        if let Some(callback) = self.0.on_audio_pcm {
-            callback(self.0.ctx, sample_rate, channels, pcm.as_ptr(), pcm.len() / usize::from(channels));
+    fn on_audio_pcm(&self, sample_rate: i32, channels: i32, pcm16: &[u8]) {
+        let cb = self.current();
+        let Some(callback) = cb.on_audio_pcm else { return };
+        let channels = match channels {
+            1 | 2 => channels as u8,
+            _ => return,
+        };
+        let Ok(sample_rate) = u32::try_from(sample_rate) else { return };
+        let bytes_per_frame = 2 * usize::from(channels);
+        if sample_rate == 0 || pcm16.is_empty() || !pcm16.len().is_multiple_of(bytes_per_frame) {
+            return;
         }
+        // The engine supplies little-endian bytes; Swift borrows aligned native i16 samples.
+        let pcm: Vec<i16> = pcm16
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        callback(cb.ctx, sample_rate, channels, pcm.as_ptr(), pcm16.len() / bytes_per_frame);
     }
 }
 
-static ENGINE: OnceLock<Mutex<Option<Arc<Engine>>>> = OnceLock::new();
+type EngineState = (Arc<Engine>, Arc<CCallback>);
+static ENGINE: OnceLock<Mutex<Option<EngineState>>> = OnceLock::new();
 
-fn engine_slot() -> &'static Mutex<Option<Arc<Engine>>> {
+fn engine_slot() -> &'static Mutex<Option<EngineState>> {
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
 fn get_engine() -> Option<Arc<Engine>> {
-    engine_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    engine_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(engine, _)| engine.clone())
 }
 
 /// Run the whole exported call inside the unwind boundary, including argument conversion.
@@ -279,17 +344,17 @@ pub unsafe extern "C" fn rc_init(
     ffi(|| out("Engine initialization panicked"), || {
         let dir = PathBuf::from(unsafe { rstr(files_dir) });
         let name = unsafe { rstr(device_name) };
-        let cb = Arc::new(CCallback(callbacks));
-
         let mut slot = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(eng) = slot.clone() {
+        if let Some((eng, cb)) = slot.clone() {
             drop(slot);
-            eng.replace_callback(cb);
+            cb.replace(callbacks);
+            eng.refresh_devices();
             return out("");
         }
-        match Engine::start(dir, name, cb) {
+        let cb = Arc::new(CCallback(RwLock::new(callbacks)));
+        match Engine::start_with_audio_allowed(dir, name, cb.clone(), false) {
             Ok(eng) => {
-                *slot = Some(Arc::new(eng));
+                *slot = Some((Arc::new(eng), cb));
                 out("")
             }
             Err(e) => out(&format!("{e:#}")),
@@ -489,11 +554,18 @@ pub unsafe extern "C" fn rc_connect(
     fit_h: i32,
     fps: i32,
     relay_only: bool,
+    screen_w: i32,
+    screen_h: i32,
+    screen_hz: i32,
+    watch_windows: u8,
 ) -> *mut c_char {
     ffi(|| out("Engine connection panicked"), || {
         let id = unsafe { rstr(id_hex) };
         let res = match get_engine() {
-            Some(eng) => eng.connect(&id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only),
+            Some(eng) => eng.connect_with_watch_windows(
+                &id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only,
+                u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows,
+            ),
             None => Err(anyhow::anyhow!("引擎尚未初始化")),
         };
         match res {
@@ -534,7 +606,7 @@ pub extern "C" fn rc_select_monitor(index: i32) {
 pub extern "C" fn rc_set_audio_enabled(enabled: bool) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
-            eng.set_audio_enabled(enabled);
+            eng.set_audio_allowed(enabled);
         }
     })
 }
@@ -543,25 +615,36 @@ pub extern "C" fn rc_set_audio_enabled(enabled: bool) {
 pub extern "C" fn rc_set_watch_windows(mode: u8) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
-            eng.set_watch_windows(mode);
+            eng.set_watch_windows(mode.min(2));
         }
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rc_focus_window(hwnd: u64, view_width: i32, view_height: i32) {
+pub extern "C" fn rc_focus_window(hwnd: u64) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
-            eng.focus_window(hwnd, u16c(view_width), u16c(view_height));
+            eng.focus_window(hwnd);
         }
     })
 }
 
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
-pub extern "C" fn rc_set_virtual_display(active: bool, width: i32, height: i32, dpi_percent: i32) {
+pub unsafe extern "C" fn rc_create_virtual_display(
+    id_hex: *const c_char,
+    follow_controller: bool,
+    width: i32,
+    height: i32,
+    hz: i32,
+    mark_has_auto: bool,
+    is_auto_kind: bool,
+) {
     ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
         if let Some(eng) = get_engine() {
-            eng.set_virtual_display(active, u16c(width), u16c(height), u16c(dpi_percent));
+            eng.create_virtual_display(&id, follow_controller, u16c(width), u16c(height), u16c(hz), mark_has_auto, is_auto_kind);
         }
     })
 }
@@ -629,25 +712,6 @@ pub extern "C" fn rc_send_mouse_button(button: i32, down: bool) {
     })
 }
 
-/// `phase`: 0 down, 1 move, 2 up, 3 cancel. `x`, `y`: 0..=65535.
-#[unsafe(no_mangle)]
-pub extern "C" fn rc_send_touch(id: i32, phase: i32, x: i32, y: i32) {
-    ffi(|| (), || {
-        if let Some(eng) = get_engine() {
-            eng.send_touch(id.clamp(0, 9) as u8, phase.clamp(0, 3) as u8, u16c(x), u16c(y));
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rc_send_touchpad(phase: i32, dx: i32, dy: i32, scale_milli: i32) {
-    ffi(|| (), || {
-        if let Some(eng) = get_engine() {
-            eng.send_touchpad(phase.clamp(0, 5) as u8, i16c(dx), i16c(dy), u16c(scale_milli));
-        }
-    })
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_pen(phase: i32, x: i32, y: i32, pressure: i32, tilt_x: i32, tilt_y: i32, flags: i32) {
     ffi(|| (), || {
@@ -708,30 +772,52 @@ pub extern "C" fn rc_release_all() {
     })
 }
 
-macro_rules! id_call {
-    ($(#[$doc:meta])* $name:ident => $method:ident) => {
-        $(#[$doc])*
-        ///
+macro_rules! string_call {
+    ($name:ident => $method:ident) => {
         /// # Safety
-        /// `id_hex` must be a valid NUL-terminated string.
+        /// `value` must be a valid NUL-terminated string.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(id_hex: *const c_char) {
+        pub unsafe extern "C" fn $name(value: *const c_char) {
             ffi(|| (), || {
-                let id = unsafe { rstr(id_hex) };
+                let value = unsafe { rstr(value) };
                 if let Some(eng) = get_engine() {
-                    eng.$method(&id);
+                    eng.$method(&value);
                 }
             })
         }
     };
 }
 
-id_call!(rc_remember_device => remember_device);
-id_call!(rc_forget_device => forget_device);
-id_call!(rc_agree_remember => agree_remember);
-id_call!(rc_refuse_remember => refuse_remember);
-id_call!(rc_cancel_remember => cancel_remember);
-id_call!(rc_retry_device => retry_device);
+string_call!(rc_close_virtual_display => close_virtual_display);
+string_call!(rc_set_local_subnets => set_local_subnets);
+
+macro_rules! engine_call {
+    ($name:ident($($arg:ident: $ty:ty),*) => $method:ident) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name($($arg: $ty),*) {
+            ffi(|| (), || {
+                if let Some(eng) = get_engine() {
+                    eng.$method($($arg),*);
+                }
+            })
+        }
+    };
+}
+
+engine_call!(rc_install_virtual_display_driver() => install_virtual_display_driver);
+engine_call!(rc_set_audio_device_rate(rate_hz: i32) => set_audio_device_rate);
+engine_call!(rc_toggle_audio_enabled() => toggle_audio_enabled);
+engine_call!(rc_set_audio_volume(volume: i32, commit: bool) => set_audio_volume);
+engine_call!(rc_set_host_audio_volume(volume: i32, commit: bool) => set_host_audio_volume);
+engine_call!(rc_toggle_host_audio_mute() => toggle_host_audio_mute);
+engine_call!(rc_set_audio_options(lossless: bool, channels: i32) => set_audio_options);
+
+string_call!(rc_remember_device => remember_device);
+string_call!(rc_forget_device => forget_device);
+string_call!(rc_agree_remember => agree_remember);
+string_call!(rc_refuse_remember => refuse_remember);
+string_call!(rc_cancel_remember => cancel_remember);
+string_call!(rc_retry_device => retry_device);
 
 #[cfg(test)]
 mod tests {
@@ -756,8 +842,11 @@ mod tests {
             offset_of!(RcCallbacks, on_cursor_use),
             offset_of!(RcCallbacks, on_cursor_hidden),
             offset_of!(RcCallbacks, on_cursor_meta),
-            offset_of!(RcCallbacks, on_text_focus),
-            offset_of!(RcCallbacks, on_virtual_display),
+            offset_of!(RcCallbacks, on_cursor_pos),
+            offset_of!(RcCallbacks, on_vdriver_status),
+            offset_of!(RcCallbacks, on_vdisplay_error),
+            offset_of!(RcCallbacks, on_vdisplay_pref),
+            offset_of!(RcCallbacks, on_audio_state),
             offset_of!(RcCallbacks, on_route_changed),
             offset_of!(RcCallbacks, on_video_frame),
             offset_of!(RcCallbacks, on_audio_pcm),

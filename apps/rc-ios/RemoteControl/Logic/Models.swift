@@ -176,13 +176,34 @@ struct RunningWindowItem: Identifiable, Equatable, Decodable {
     }
 }
 
-/// Virtual display state from `on_virtual_display`: the host made a display sized for this
-/// device to show one window.
-struct VirtualDisplayState: Equatable {
-    var active = false
-    var width = 0
-    var height = 0
-    var dpiPercent = 0
+/// `WatchWindows` controls the host's polling and thumbnail capture work.
+enum WindowWatchMode: Int {
+    case off = 0
+    case list = 1
+    case full = 2
+}
+
+enum VirtualDisplayDriverStatus: Int {
+    case notInstalled = 0
+    case installing = 1
+    case installed = 2
+    case failed = 3
+}
+
+enum VirtualDisplayKind: Int {
+    case none = 0
+    case persistent = 1
+    case temporary = 2
+    case automatic = 3
+
+    var title: String? {
+        switch self {
+        case .none: return nil
+        case .persistent: return "常驻"
+        case .temporary: return "临时"
+        case .automatic: return "自动"
+        }
+    }
 }
 
 /// Picture presets chosen in the fullscreen 更多 menu; 0 means 自动 everywhere.
@@ -347,10 +368,24 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
     var height: Int
     var primary: Bool
     var rotation: Int
+    var displayID: String
+    var hz: Int
+    var isVirtual: Bool
+    var kind: VirtualDisplayKind
+    var slot: Int
 
     var id: Int { index }
 
-    var title: String { primary ? "主屏 \(index + 1)" : "副屏 \(index + 1)" }
+    var title: String {
+        if isVirtual { return "虚拟屏 \(slot > 0 ? slot : index + 1)" }
+        return primary ? "主屏 \(index + 1)" : "屏幕 \(index + 1)"
+    }
+
+    var detail: String {
+        var parts = ["\(width)×\(height)", "\(hz) Hz"]
+        if let kind = kind.title { parts.append(kind) }
+        return parts.joined(separator: " · ")
+    }
 
     var shortRes: String {
         let s = min(width, height)
@@ -358,7 +393,10 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
         return s > 0 ? "\(s)p" : ""
     }
 
-    enum CodingKeys: String, CodingKey { case index, name, x, y, width, height, primary, rotation }
+    enum CodingKeys: String, CodingKey {
+        case index, name, x, y, width, height, primary, rotation, hz, kind, slot
+        case displayID = "id", isVirtual = "is_virtual"
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -370,6 +408,11 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
         height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 0
         primary = try c.decodeIfPresent(Bool.self, forKey: .primary) ?? false
         rotation = try c.decodeIfPresent(Int.self, forKey: .rotation) ?? 0
+        displayID = try c.decodeIfPresent(String.self, forKey: .displayID) ?? ""
+        hz = try c.decodeIfPresent(Int.self, forKey: .hz) ?? 60
+        isVirtual = try c.decodeIfPresent(Bool.self, forKey: .isVirtual) ?? false
+        kind = VirtualDisplayKind(rawValue: try c.decodeIfPresent(Int.self, forKey: .kind) ?? 0) ?? .none
+        slot = try c.decodeIfPresent(Int.self, forKey: .slot) ?? 0
     }
 }
 

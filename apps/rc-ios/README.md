@@ -6,9 +6,11 @@ controls a Windows PC running `remote-control.exe`; the phone or tablet is only 
 The network engine is the same Rust code as on Android: `crates/rc-ios` puts a C ABI over the
 engine in `crates/rc-android` (LAN discovery, `rc/meet/1` handshake, QUIC session, input). The UI
 is SwiftUI + UIKit, video is decoded by VideoToolbox through `AVSampleBufferDisplayLayer`.
-To the host the app looks like the Android controller, so existing PCs need no update.
+Use the **v0.5.7 Windows host** with iOS 0.5.0. Upstream removed legacy message layouts and
+native touch injection in this protocol revision. Compatibility with v0.5.6 or older hosts
+is not guaranteed; upgrading the iOS app does not upgrade the PC.
 
-## What works (0.4.4, on the v0.5.6 engine)
+## What works (iOS 0.5.0, host v0.5.7)
 
 - Computer list: LAN computers show up by themselves (with a Local Network permission check
   and Settings shortcut if access was denied); `rc1…` connection codes and `rcr1…` relay codes
@@ -24,10 +26,9 @@ To the host the app looks like the Android controller, so existing PCs need no u
   PCM via `AVAudioEngine`), fps / latency badge, rotation lock.
 - Touch input with the Android gesture state machines (`Logic/TouchGestureLogic.swift`):
   laptop-style trackpad (double click, tap-and-drag, long press = right click, two-finger
-  scroll) and direct touch (tap, immediate drag, two-finger scroll). When the host reports a
-  virtual display, direct mode passes up to 10 fingers through as Windows touch, as on Android
-  (neither app has a control that starts one). Pinch zoom, the bottom-left pan wheel while
-  zoomed, the bottom-right scroll wheel.
+  scroll) and direct touch (tap, immediate drag, two-finger scroll). Both physical and virtual
+  monitors use mouse-based finger gestures; Apple Pencil is a separate pen input. Pinch to zoom
+  locally, pan the zoomed desktop with the bottom-left wheel, or scroll with the bottom-right wheel.
 - Key bar with UIKit draft box (works with Chinese input methods, forwards Backspace / Esc /
   Tab / forward-Delete and modifier chords), shortcut keys, the full PC keyboard, sticky Ctrl /
   Alt / Shift / Win (double tap or VoiceOver action locks), and automatic viewport lift to keep
@@ -70,7 +71,9 @@ open RemoteControl.xcodeproj               # pick your team under Signing, then 
 
 The `iOS` GitHub Actions workflow runs Rust tests, runs Swift logic tests (`RemoteControlLogicTests`
 scheme) on a simulator, builds `RcCore.xcframework`, and uploads an unsigned `remote-control.ipa`
-as the `remote-control-ios-unsigned` artifact.
+as the `remote-control-ios-unsigned` artifact. Verify the downloaded file with
+`python3 -I scripts/verify-ipa.py <ipa> 0.5.0 <run-number>` from this directory.
+For device/host acceptance scenarios, see [the 0.5.0 test checklist](TESTING-0.5.0.md).
 
 ## Installing without a Mac
 

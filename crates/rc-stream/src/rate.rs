@@ -50,12 +50,14 @@ pub struct RateConfig {
     pub max_bps: f64,
     pub start_bps: f64,
     pub min_fec_pct: u32,
+    /// As much parity as data at most: at 30% random loss (cross-border UDP)
+    /// half as much still lost about one 20-shard frame in four.
     pub max_fec_pct: u32,
 }
 
 impl RateConfig {
     pub fn new(min_bps: f64, max_bps: f64) -> Self {
-        RateConfig { min_bps, max_bps, start_bps: max_bps, min_fec_pct: 10, max_fec_pct: 50 }
+        RateConfig { min_bps, max_bps, start_bps: max_bps, min_fec_pct: 10, max_fec_pct: 100 }
     }
 }
 
@@ -103,11 +105,9 @@ const MAX_RANDOM_LOSS: f64 = 0.35;
 /// about `PROBE_ABORT_MS` there.
 const PROBE_EVERY: Duration = Duration::from_secs(5);
 const PROBE_AGAIN: Duration = Duration::from_millis(500);
-/// A probe not answered within this time (or three round trips) is given up;
-/// after `MAX_UNANSWERED` in a row the viewer is taken not to answer probes
-/// at all (an older version).
+/// A probe not answered within this time (or three round trips) is given up,
+/// and the next one waits `PROBE_EVERY`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_UNANSWERED: u32 = 3;
 /// The sender stops a probe early once the round trip has grown this much
 /// since it started: the link is full, and more padding only queues. On a
 /// link that had dropped to a third unseen, a whole probe queued 400 ms.
@@ -165,7 +165,6 @@ pub struct RateController {
     probe_id: u16,
     /// No probe before then (`None`: as soon as the link can be judged).
     next_probe: Option<Instant>,
-    unanswered: u32,
     /// The link before frames last read it lower, and when: tried again by
     /// the next probe (see `lower_link`).
     before_drop: Option<(f64, Instant)>,
@@ -218,7 +217,6 @@ impl RateController {
             probing: None,
             probe_id: 0,
             next_probe: None,
-            unanswered: 0,
             before_drop: None,
             warm: false,
             calm: false,
@@ -284,7 +282,6 @@ impl RateController {
         self.loss = 0.0;
         self.burst_pct = 0.0;
         self.run = 0.0;
-        self.unanswered = 0;
     }
 
     /// A new highest rate (the viewer chose another picture). A higher one is
@@ -332,7 +329,6 @@ impl RateController {
                 return None;
             }
             self.probing = None;
-            self.unanswered += 1;
             self.next_probe = Some(now + PROBE_EVERY);
         }
         let ceiling = self.cfg.max_bps / HEADROOM;
@@ -341,7 +337,7 @@ impl RateController {
             Some(l) => l < ceiling && (retry.is_some() || self.rate >= 0.98 * self.top()),
             None => true,
         };
-        if !(self.warm && self.calm && wanted && self.unanswered < MAX_UNANSWERED && self.next_probe.is_none_or(|t| now >= t)) {
+        if !(self.warm && self.calm && wanted && self.next_probe.is_none_or(|t| now >= t)) {
             return None;
         }
         let bps = match self.link {
@@ -363,7 +359,6 @@ impl RateController {
             return;
         }
         self.probing = None;
-        self.unanswered = 0;
         let retried = self.before_drop.take().is_some();
         // More arriving than was sent is a queue draining (a phone hotspot
         // catching up after a hiccup read 22 Mbps on a 0.7 Mbps probe):
@@ -379,7 +374,12 @@ impl RateController {
             0.0
         };
         let got = (got / (1.0 - loss_comp)).min(sent);
-        let full = got >= PROBE_FULL * sent;
+        // Against what the probe asked for: frames alone may send more (a
+        // 75 Mbps start on a LAN sent 16.6 Mbps for a 4 Mbps first probe),
+        // and a frame still in the pacer at the end counts as sent but lands
+        // after the viewer's window, which read 12.5 got through and cut the
+        // rate to 11 Mbps for 13 s (PETERBOOK, 2026-12-01).
+        let full = got >= PROBE_FULL * sent.min(bps);
         let capped = bps >= 0.999 * self.cfg.max_bps / HEADROOM;
         let before = self.link;
         match self.link {
@@ -408,6 +408,12 @@ impl RateController {
         // hiccup, and the rate cut for it goes back at once.
         if retried && before.is_some_and(|l| got > l) {
             self.rate = self.rate.max(HEADROOM * got);
+        }
+        // Everything got through: the link carries that much, and the rate
+        // need not climb to it at `GROWTH` (after a slow relay gave way to a
+        // direct path, 4% per update took about 6 s from 2 to 20 Mbps).
+        if full && !queueing && !own_limited {
+            self.rate = self.rate.max(0.8 * HEADROOM * got);
         }
         self.rate = self.rate.min(self.top()).max(self.cfg.min_bps);
     }
@@ -1183,22 +1189,6 @@ mod tests {
     }
 
     #[test]
-    fn probes_stop_when_the_viewer_never_answers() {
-        let mut t = Instant::now();
-        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 30.0 * MBPS), t);
-        let mut probes = 0;
-        for _ in 0..600 {
-            t += Duration::from_millis(100);
-            c.on_frame_offered(1_000);
-            c.on_frame_acked(20.0, 1_000);
-            c.update(t);
-            probes += c.probe(t).is_some() as u32;
-        }
-        assert_eq!(probes, MAX_UNANSWERED);
-        assert_eq!(c.bitrate(), 30.0 * MBPS, "nothing measured: the rate is left alone");
-    }
-
-    #[test]
     fn late_ack_counts_delivery_without_polluting_rtt() {
         let mut t = Instant::now();
         let mut c = RateController::new(RateConfig::new(2.0 * MBPS, 20.0 * MBPS), t);
@@ -1435,6 +1425,43 @@ mod tests {
         assert_eq!(c.loss, 0.0);
         assert_eq!(c.burst_pct, 0.0);
         assert_eq!(c.run, 0.0);
-        assert_eq!(c.unanswered, 0);
+    }
+
+    #[test]
+    fn high_loss_gets_up_to_as_much_parity_as_data() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 20.0 * MBPS), t);
+        for _ in 0..20 {
+            c.on_report(&Report { shards_expected: 100, shards_received: 72, frames_recovered: 4, ..Default::default() });
+        }
+        // 10 minimum + 3 x 28% loss.
+        assert_eq!(c.fec_pct(), 94);
+        for _ in 0..20 {
+            c.on_report(&Report { shards_expected: 100, shards_received: 60, ..Default::default() });
+        }
+        assert_eq!(c.fec_pct(), 100);
+    }
+
+    #[test]
+    fn a_full_probe_on_a_new_path_lifts_the_rate_at_once() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 60.0 * MBPS), t);
+        // A slow relay's rate, then a direct path.
+        c.rate = 2.0 * MBPS;
+        c.new_path();
+        c.probing = Some((1, 32.0 * MBPS, t));
+        c.on_probe(t, 1, 32.0 * MBPS, 32.0 * MBPS, false);
+        assert!((c.bitrate() - 0.8 * HEADROOM * 32.0 * MBPS).abs() < 1.0, "{}", c.bitrate());
+    }
+
+    #[test]
+    fn frames_over_a_first_probe_do_not_read_the_link_low() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 75.0 * MBPS), t);
+        let rate = c.bitrate();
+        c.probing = Some((1, 4.0 * MBPS, t));
+        c.on_probe(t, 1, 16.6 * MBPS, 12.5 * MBPS, false);
+        assert!(c.link().is_none(), "{:?}", c.link());
+        assert!(c.bitrate() >= rate, "{} < {rate}", c.bitrate());
     }
 }

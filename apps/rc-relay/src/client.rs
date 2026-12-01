@@ -304,7 +304,8 @@ async fn ping_one_client(client: reqwest::Client, u: RelayUrl) -> Result<Duratio
 /// TCP-ack shortcuts do not skew the result. For a dual-stack domain, races
 /// IPv4 and IPv6 in parallel so a slower first-ranked address family (e.g. IPv4
 /// ranked ahead of ULA IPv6 on Windows) does not skew the measured latency.
-pub async fn ping_rtt(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -> Result<Duration> {
+/// Returns both the winning [`RelayUrl`] and its measured RTT.
+pub async fn ping_rtt_url(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -> Result<(RelayUrl, Duration)> {
     let ca = ca.clone();
     let probe = |u: RelayUrl| {
         let ca = ca.clone();
@@ -348,8 +349,13 @@ pub async fn ping_rtt(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -
             Ok(Ok(ping_one_client(client, u).await?))
         }
     };
-    let rtt = race(relay, probe).await?.1?;
-    Ok(rtt)
+    let (url, rtt) = race(relay, probe).await?;
+    Ok((url, rtt?))
+}
+
+/// Like [`ping_rtt_url`], returning only the measured round-trip duration.
+pub async fn ping_rtt(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -> Result<Duration> {
+    Ok(ping_rtt_url(relay, ca, timeout).await?.1)
 }
 
 #[cfg(test)]

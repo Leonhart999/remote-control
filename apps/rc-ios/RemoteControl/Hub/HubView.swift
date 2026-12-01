@@ -7,6 +7,9 @@ import UIKit
 struct HubView: View {
     @ObservedObject var model: AppModel
     @State private var pinnedApp: String?
+    @State private var showingMonitorManagement = false
+    @State private var createDisplayAfterDismiss = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let padH: CGFloat = 14
     private static let tvRadius: CGFloat = 12
@@ -14,7 +17,7 @@ struct HubView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let apps = DockApp.groups(model.windows)
+            let apps = DockApp.groups(model.hubWindows)
             let showDock = apps.count >= 2
             let dockRoom: CGFloat = showDock ? 80 : 0
             let ratio = mainRatio
@@ -26,9 +29,10 @@ struct HubView: View {
             ).sideBySide
             let compactBar = side && geo.size.height < 520
             VStack(spacing: 0) {
-                HubTopBar(model: model, wide: side, compact: compactBar)
-                if !side && model.monitors.count > 1 {
-                    MonitorPill(model: model)
+                HubTopBar(model: model, wide: side, compact: compactBar, onManageDisplays: showMonitorManagement)
+                if !side && showMonitorControls {
+                    MonitorPill(model: model, onManage: showMonitorManagement)
+                        .disabled(model.phase != .connected)
                         .padding(.top, 2)
                         .padding(.bottom, 6)
                 }
@@ -85,9 +89,51 @@ struct HubView: View {
             .animation(Theme.Motion.quick, value: model.incomingRememberRequest?.id)
         }
         .background(Theme.Colors.canvas.ignoresSafeArea())
-        .onChange(of: model.windows) { list in
+        .sheet(isPresented: $showingMonitorManagement, onDismiss: managementDismissed) {
+            NavigationStack {
+                Form {
+                    SessionMonitorSection(model: model, onSelect: hideManagement, onCreate: createDisplay)
+                        .disabled(model.phase != .connected)
+                }
+                .navigationTitle("管理显示器")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成", action: hideManagement)
+                    }
+                }
+            }
+            .modifier(AppAppearanceModifier())
+        }
+        .onChange(of: model.phase) { phase in
+            if phase != .connected && !model.hasNoDisplay { hideManagement() }
+        }
+        .onChange(of: model.hubWindows) { list in
             if let p = pinnedApp, !list.contains(where: { $0.appKey == p }) { pinnedApp = nil }
         }
+    }
+
+    private var showMonitorControls: Bool {
+        model.phase == .connected || (model.phase == .paused && !model.monitors.isEmpty)
+    }
+
+    private func showMonitorManagement() {
+        model.setSessionSheetPresented(true)
+        showingMonitorManagement = true
+    }
+
+    private func hideManagement() { showingMonitorManagement = false }
+
+    private func createDisplay() {
+        createDisplayAfterDismiss = true
+        hideManagement()
+    }
+
+    private func managementDismissed() {
+        model.setSessionSheetPresented(false)
+        let create = createDisplayAfterDismiss
+        createDisplayAfterDismiss = false
+        if create && !model.createVirtualDisplayOpen { model.openCreateVirtualDisplay() }
     }
 
     /// Layout follows the PC's main monitor only, so switching monitors never moves anything.
@@ -100,15 +146,15 @@ struct HubView: View {
     }
 
     private var orderedWindows: [RunningWindowItem] {
-        guard let p = pinnedApp else { return model.windows }
-        let top = model.windows.filter { $0.appKey == p }
-        if top.isEmpty { return model.windows }
-        return top + model.windows.filter { $0.appKey != p }
+        guard let p = pinnedApp else { return model.hubWindows }
+        let top = model.hubWindows.filter { $0.appKey == p }
+        if top.isEmpty { return model.hubWindows }
+        return top + model.hubWindows.filter { $0.appKey != p }
     }
 
     @ViewBuilder
     private func windowList(layout: HubLayoutResult) -> some View {
-        if model.windows.isEmpty {
+        if model.hubWindows.isEmpty {
             Text(emptyWindowsText(sideBySide: layout.sideBySide))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -131,17 +177,18 @@ struct HubView: View {
                                 selected: model.activeWindow?.hwnd == w.hwnd,
                                 action: { model.focusWindow(w) }
                             )
+                            .disabled(model.phase != .connected)
                             .id(w.hwnd)
                         }
                     }
                     .padding(.top, 4)
                     .padding(.bottom, 4)
-                    .animation(Theme.Motion.gentle, value: orderedWindows.map(\.hwnd))
+                    .animation(reduceMotion ? nil : Theme.Motion.gentle, value: pinnedApp)
                 }
                 .scrollIndicators(.hidden)
                 .onChange(of: pinnedApp) { _ in
                     if let first = orderedWindows.first {
-                        withAnimation(Theme.Motion.gentle) { proxy.scrollTo(first.hwnd, anchor: .top) }
+                        withAnimation(reduceMotion ? nil : Theme.Motion.gentle) { proxy.scrollTo(first.hwnd, anchor: .top) }
                     }
                 }
             }
@@ -164,6 +211,7 @@ struct HubTopBar: View {
     @ObservedObject var model: AppModel
     let wide: Bool
     let compact: Bool
+    let onManageDisplays: () -> Void
 
     @State private var lastBackTap: TimeInterval?
 
@@ -194,8 +242,9 @@ struct HubTopBar: View {
             .accessibilityElement(children: .combine)
             .frame(maxWidth: wide ? nil : .infinity)
 
-            if wide && model.monitors.count > 1 {
-                MonitorPill(model: model)
+            if wide && (model.phase == .connected || (model.phase == .paused && !model.monitors.isEmpty)) {
+                MonitorPill(model: model, onManage: onManageDisplays)
+                    .disabled(model.phase != .connected)
             }
             if wide { Spacer(minLength: 0) }
 
@@ -279,15 +328,25 @@ private struct HubConnectionStatus: View {
     }
 }
 
-/// Monitor switch, shown when the computer has more than one.
+/// A compact display switcher that also exposes virtual-display management when only one screen exists.
 struct MonitorPill: View {
     @ObservedObject var model: AppModel
+    let onManage: () -> Void
 
     var body: some View {
-        // Segments while they fit; a menu when many monitors would overflow the width.
-        ViewThatFits(in: .horizontal) {
-            picker.pickerStyle(.segmented).fixedSize()
-            picker.pickerStyle(.menu)
+        HStack(spacing: Theme.Spacing.s) {
+            if model.monitors.count > 1 {
+                ViewThatFits(in: .horizontal) {
+                    picker.pickerStyle(.segmented).fixedSize()
+                    picker.pickerStyle(.menu)
+                }
+            }
+            Button(action: onManage) {
+                Label("管理显示器", systemImage: "display")
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -302,6 +361,7 @@ struct MonitorPill: View {
     private var selection: Binding<Int> {
         Binding(get: { model.currentMonitor }, set: { model.selectMonitor($0) })
     }
+
 }
 
 /// The desktop preview with its status overlay: connecting, loading, hints, paused or a
@@ -355,7 +415,7 @@ struct HubDesktopTile: View {
         .animation(Theme.Motion.fade, value: showOverlay)
     }
 
-    private var isLive: Bool { model.phase == .connected }
+    private var isLive: Bool { model.phase == .connected && !model.hasNoDisplay }
 
     private var showOverlay: Bool {
         !isLive || !model.hasFirstFrame || model.hintCode != 0
@@ -365,46 +425,53 @@ struct HubDesktopTile: View {
         ZStack {
             Color(red: 0.05, green: 0.05, blue: 0.063).opacity(0.78)
             VStack(spacing: 10) {
-                switch model.phase {
-                case .connecting, .waitingConsent:
-                    ProgressView().tint(.white)
-                    Text(model.sessionMessage.isEmpty ? "正在连接…" : model.sessionMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.white)
-                    if model.phase == .waitingConsent || model.phase == .connecting {
-                        Button("取消", action: model.disconnect)
-                            .glassButtonStyle()
-                    }
-                case .connected:
-                    if model.hintCode != 0 {
-                        Text(model.hintMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    } else {
-                        ProgressView().tint(.white)
-                        Text("正在加载画面…")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.7))
-                    }
-                case .paused:
-                    Text(model.sessionMessage.isEmpty ? "等待直连恢复…" : model.sessionMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
-                case .disconnected, .error:
-                    Text(model.sessionMessage.isEmpty ? "连接已断开" : model.sessionMessage)
-                        .font(.footnote)
-                        .foregroundStyle(model.phase == .error ? Color.red : Color.white.opacity(0.9))
-                    Button(action: model.reconnect) {
-                        Label("重新连接", systemImage: "arrow.clockwise")
-                    }
-                    .glassButtonStyle(prominent: true)
-                case .idle:
-                    EmptyView()
+                if model.hasNoDisplay {
+                    NoDisplayHintContent(model: model)
+                } else {
+                    connectionOverlayContent
                 }
             }
             .multilineTextAlignment(.center)
             .padding(.horizontal, 24)
             .environment(\.colorScheme, .dark)
+        }
+    }
+
+    @ViewBuilder
+    private var connectionOverlayContent: some View {
+        switch model.phase {
+        case .connecting, .waitingConsent:
+            ProgressView().tint(.white)
+            Text(model.sessionMessage.isEmpty ? "正在连接…" : model.sessionMessage)
+                .font(.footnote)
+                .foregroundStyle(.white)
+            Button("取消", action: model.disconnect)
+                .glassButtonStyle()
+        case .connected:
+            if model.hintCode != 0 {
+                Text(model.hintMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            } else {
+                ProgressView().tint(.white)
+                Text("正在加载画面…")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+        case .paused:
+            Text(model.sessionMessage.isEmpty ? "等待直连恢复…" : model.sessionMessage)
+                .font(.footnote)
+                .foregroundStyle(.orange)
+        case .disconnected, .error:
+            Text(model.sessionMessage.isEmpty ? "连接已断开" : model.sessionMessage)
+                .font(.footnote)
+                .foregroundStyle(model.phase == .error ? Color.red : Color.white.opacity(0.9))
+            Button(action: model.reconnect) {
+                Label("重新连接", systemImage: "arrow.clockwise")
+            }
+            .glassButtonStyle(prominent: true)
+        case .idle:
+            EmptyView()
         }
     }
 }

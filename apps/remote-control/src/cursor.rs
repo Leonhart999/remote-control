@@ -26,19 +26,15 @@ use windows::{
             GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         System::{
-            Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
         UI::{
-            Accessibility::{
-                CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_EditControlTypeId, UIA_ValuePatternId,
-            },
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
                 CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSORINFO, CreateIconIndirect, DI_NORMAL, DrawIconEx,
-                GUITHREADINFO, GetCursorInfo, GetGUIThreadInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, IDC_CROSS,
+                GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, IDC_CROSS,
                 IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
                 SM_CXCURSOR,
             },
@@ -53,58 +49,61 @@ use winreg::{
 
 use crate::{log, pipeline::PipeShared, proto::Msg};
 
-/// Largest cursor side sent (256 × 256 × 4 bytes is 256 KB on the control stream).
-pub const MAX_SIDE: u16 = 256;
+/// The cursor image and its size limit are shared with the Android viewer.
+pub use rc_proto::proto::{CursorImage, MAX_CURSOR_SIDE as MAX_SIDE};
 const POLL: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CursorImage {
-    pub width: u16,
-    pub height: u16,
-    pub hot_x: u16,
-    pub hot_y: u16,
-    /// True physical size rendered on the host monitor (accounts for Windows
-    /// Accessibility `CursorBaseSize` and monitor DPI bucket scaling).
-    pub disp_w: u16,
-    pub disp_h: u16,
-    /// 32-bit BGRA rows, top-down; empty for a monochrome cursor.
-    pub color: Vec<u8>,
-    /// 1-bit AND mask rows, each padded to 16 bits as CreateBitmap wants.
-    /// A monochrome cursor has its XOR mask rows after them (2 × height rows).
-    pub mask: Vec<u8>,
-}
-
-impl CursorImage {
-    pub fn stride(width: u16) -> usize {
-        (width as usize).div_ceil(16) * 2
+/// Converts either a color or monochrome cursor into top-down premultiplied
+/// 32-bit BGRA pixels for the D3D11 overlay (blended with `ONE`, see `torgb`).
+pub fn to_bgra(img: &CursorImage) -> Vec<u8> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let stride = CursorImage::stride(img.width);
+    let bit = |row: usize, x: usize| -> bool {
+        img.mask
+            .get(row * stride + x / 8)
+            .is_some_and(|b| (b & (0x80 >> (x % 8))) != 0)
+    };
+    if img.is_color() {
+        let mut out = img.color.clone();
+        let has_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
+        if !has_alpha {
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    if bit(y, x) {
+                        out[i..i + 4].fill(0);
+                    } else {
+                        out[i + 3] = 255;
+                    }
+                }
+            }
+        } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+            // A color above its alpha: straight alpha, premultiply it.
+            for px in out.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                for c in &mut px[..3] {
+                    *c = ((*c as u16 * a + 127) / 255) as u8;
+                }
+            }
+        }
+        return out;
     }
-
-    pub fn is_color(&self) -> bool {
-        !self.color.is_empty()
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let and_b = bit(y, x);
+            let xor_b = bit(h + y, x);
+            let i = (y * w + x) * 4;
+            let px = match (and_b, xor_b) {
+                (false, false) => [0, 0, 0, 255],
+                (false, true) => [255, 255, 255, 255],
+                (true, false) => [0, 0, 0, 0],
+                (true, true) => [220, 220, 220, 220],
+            };
+            out[i..i + 4].copy_from_slice(&px);
+        }
     }
-
-    pub fn mask_rows(&self) -> usize {
-        if self.is_color() { self.height as usize } else { self.height as usize * 2 }
-    }
-
-    pub fn display_size(&self) -> (u16, u16) {
-        let w = if self.disp_w > 0 { self.disp_w } else { self.width };
-        let h = if self.disp_h > 0 { self.disp_h } else { self.height };
-        (w, h)
-    }
-
-    /// Sizes agree and are within limits (the image comes from the network).
-    pub fn valid(&self) -> bool {
-        let (w, h) = (self.width as usize, self.height as usize);
-        (1..=MAX_SIDE as usize).contains(&w)
-            && (1..=MAX_SIDE as usize).contains(&h)
-            && self.hot_x < self.width
-            && self.hot_y < self.height
-            && self.disp_w <= 2048
-            && self.disp_h <= 2048
-            && (self.color.is_empty() || self.color.len() == w * h * 4)
-            && self.mask.len() == Self::stride(self.width) * self.mask_rows()
-    }
+    out
 }
 
 struct Bitmaps(ICONINFO);
@@ -535,11 +534,15 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     let mut base_size = read_console_cursor_base_size();
     let mut last: Option<(bool, isize, u32, u32)> = None;
     let mut last_meta: Option<u8> = None;
+    let mut last_screen_pos: Option<(i32, i32)> = None;
+    let mut host_cursor_shown = false;
+    let mut last_sent_norm: Option<(u16, u16)> = None;
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
     let mut follow_failed = 0u64;
     while !sh.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(POLL);
+        // Nothing to show while the viewer is in the background: look less often.
+        std::thread::sleep(if sh.viewer_away.load(Ordering::Relaxed) { Duration::from_millis(250) } else { POLL });
         poll_ticks = poll_ticks.wrapping_add(1);
         if poll_ticks.is_multiple_of(50) {
             base_size = read_console_cursor_base_size();
@@ -557,6 +560,52 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
             continue;
         }
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+
+        let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+        let pt_changed = last_screen_pos.is_some_and(|p| p != pt_now);
+        last_screen_pos = Some(pt_now);
+        let disp = *sh.display.lock().unwrap();
+        let has_disp = disp.right > disp.left && disp.bottom > disp.top;
+        let inside = showing
+            && has_disp
+            && pt_now.0 >= disp.left
+            && pt_now.0 < disp.right
+            && pt_now.1 >= disp.top
+            && pt_now.1 < disp.bottom;
+        let recently_injected = sh.ms_since_pointer_inject() < 150;
+        if recently_injected {
+            if host_cursor_shown {
+                host_cursor_shown = false;
+                last_sent_norm = None;
+                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                    break;
+                }
+            }
+        } else if pt_changed {
+            if inside {
+                let (nx, ny) = crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1);
+                if !host_cursor_shown || last_sent_norm != Some((nx, ny)) {
+                    host_cursor_shown = true;
+                    last_sent_norm = Some((nx, ny));
+                    if out.send(Msg::CursorPos { visible: true, x: nx, y: ny }).is_err() {
+                        break;
+                    }
+                }
+            } else if host_cursor_shown {
+                host_cursor_shown = false;
+                last_sent_norm = None;
+                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                    break;
+                }
+            }
+        } else if host_cursor_shown && !inside {
+            host_cursor_shown = false;
+            last_sent_norm = None;
+            if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                break;
+            }
+        }
+
         let (sys_metric, mon_metric, key) = if !showing {
             (0, 0, (false, 0, 0, 0))
         } else {
@@ -626,67 +675,6 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         }
     }
     log!("cursor watch stopped: {shapes_sent} shapes sent, {repeats} repeats sent as ids");
-}
-
-/// Returns the foreground thread's active Win32 caret `(hwnd, left, top)` if present.
-pub fn caret_snapshot() -> Option<(isize, i32, i32)> {
-    let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    unsafe {
-        if GetGUIThreadInfo(0, &mut gti).is_err() {
-            return None;
-        }
-    }
-    if !gti.hwndCaret.is_invalid()
-        && (gti.rcCaret.right > gti.rcCaret.left || gti.rcCaret.bottom > gti.rcCaret.top)
-    {
-        Some((gti.hwndCaret.0 as isize, gti.rcCaret.left, gti.rcCaret.top))
-    } else {
-        None
-    }
-}
-
-/// Checks via UI Automation whether the currently focused control is an editable
-/// text field (covers Chrome/Electron/Edge/WeChat inputs even when Windows
-/// hides the mouse cursor during Touch input).
-pub fn is_uia_editable_now() -> bool {
-    use std::cell::RefCell;
-    use windows::core::Interface;
-
-    thread_local! {
-        static UIA_AUTO: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
-    }
-
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let auto: Option<IUIAutomation> = UIA_AUTO.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        if borrow.is_none() {
-            *borrow = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
-        }
-        borrow.clone()
-    });
-    let Some(auto) = auto else {
-        return false;
-    };
-    let Ok(elem) = (unsafe { auto.GetFocusedElement() }) else {
-        return false;
-    };
-    if let Ok(enabled) = unsafe { elem.CurrentIsEnabled() }
-        && !enabled.as_bool()
-    {
-        return false;
-    }
-    if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }
-        && let Ok(vp) = unk.cast::<IUIAutomationValuePattern>()
-        && let Ok(ro) = unsafe { vp.CurrentIsReadOnly() }
-    {
-        return !ro.as_bool();
-    }
-    if let Ok(ct) = unsafe { elem.CurrentControlType() }
-        && ct == UIA_EditControlTypeId
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]

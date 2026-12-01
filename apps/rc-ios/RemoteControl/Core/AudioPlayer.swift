@@ -1,68 +1,195 @@
 import AVFoundation
 import Foundation
+import OSLog
 
-/// Plays the computer's sound: interleaved PCM16 from the engine's audio thread, through
-/// AVAudioEngine. A short queue keeps latency low; when it is full, new audio is dropped
-/// rather than played late.
+/// Plays interleaved PCM16 from the engine's audio worker without building up speaker latency.
 final class AudioPlayer {
-    /// About 0.2 s of audio at 20 ms per packet.
-    private static let maxQueuedBuffers = 10
-
     private let queue = DispatchQueue(label: "rc.audio", qos: .userInteractive)
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    // Used only on `queue`.
-    private var running = false
+    private let log = Logger(subsystem: "com.rc.ios", category: "audio")
+    private var observers: [NSObjectProtocol] = []
+
+    // Called from the native callback, the audio queue, and the session lifecycle.
+    private let admissionLock = NSLock()
+    private var acceptingPackets = false
+    private var generation: UInt64 = 0
+    private var budget = AudioQueueBudget()
+
+    // Audio queue only.
+    private var activeSession = false
+    private var interrupted = false
     private var format: AVAudioFormat?
-    private var queued = 0
+    private var reportedRate = 0
+    private var didLogStartFailure = false
 
     init() {
         engine.attach(player)
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) {
+            [weak self] _ in
+            self?.queue.async { [weak self] in self?.resetForConfigurationChange() }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) {
+            [weak self] _ in
+            self?.queue.async { [weak self] in self?.reportDeviceRate() }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) {
+            [weak self] notification in
+            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            self?.queue.async { [weak self] in self?.handleInterruption(type) }
+        })
     }
 
-    /// Starts playback (idempotent).
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    /// Starts playback (idempotent). The first packet, not a full preroll, starts the node.
     func start() {
-        queue.async { self.startOnQueue() }
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        guard !acceptingPackets else { return }
+        acceptingPackets = true
+        queue.async { self.activateSessionIfNeeded() }
     }
 
     /// Stops playback and drops queued audio (idempotent).
     func stop() {
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        guard acceptingPackets else { return }
+        acceptingPackets = false
+        generation &+= 1
+        budget = AudioQueueBudget()
         queue.async { self.stopOnQueue() }
     }
 
-    /// Engine audio thread: copies the samples and schedules them.
+    /// Reserve before copying or posting work to the audio queue. Otherwise a blocked output
+    /// could leave an unbounded backlog of copied samples outside the player node.
     func enqueue(sampleRate: UInt32, channels: UInt8, samples: UnsafeBufferPointer<Int16>) {
         let ch = Int(channels)
-        guard sampleRate > 0, ch > 0, samples.count >= ch else { return }
-        let copy = Array(samples)
-        queue.async { self.schedule(sampleRate: Double(sampleRate), channels: ch, samples: copy) }
-    }
-
-    private func startOnQueue() {
-        guard !running else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            // Mix with other apps: remote sound should not stop the user's music by surprise.
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-        } catch {
+        guard (1...2).contains(ch), sampleRate > 0, samples.count >= ch,
+              samples.count.isMultiple(of: ch) else { return }
+        let frames = samples.count / ch
+        let durationMs = Double(frames) * 1_000 / Double(sampleRate)
+        admissionLock.lock()
+        guard acceptingPackets, budget.admit(durationMs) else {
+            admissionLock.unlock()
             return
         }
-        running = true
-        // The graph is connected when the first packet tells the format.
+        let epoch = generation
+        admissionLock.unlock()
+
+        let copy = Array(samples)
+        queue.async {
+            self.schedule(sampleRate: Double(sampleRate), channels: ch, samples: copy, durationMs: durationMs, epoch: epoch)
+        }
+    }
+
+    private func activateSessionIfNeeded() {
+        guard !activeSession, !interrupted, wantsPlayback else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            // Remote sound should not stop the user's other audio. Prefer a short I/O cycle;
+            // Bluetooth and USB routes may choose a different hardware buffer duration.
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setPreferredIOBufferDuration(0.01)
+            try session.setActive(true)
+            activeSession = true
+            reportDeviceRate()
+        } catch {
+            logStartFailure(error)
+        }
+    }
+
+    private func reportDeviceRate() {
+        guard activeSession, !interrupted, wantsPlayback else { return }
+        let rate = AVAudioSession.sharedInstance().sampleRate
+        guard rate.isFinite, rate > 0, rate <= Double(Int32.max) else { return }
+        let hz = Int(rate.rounded())
+        guard hz != reportedRate else { return }
+        reportedRate = hz
+        RcBridge.shared.setAudioDeviceRate(hz)
     }
 
     private func stopOnQueue() {
-        guard running else { return }
-        running = false
         player.stop()
         engine.stop()
-        queued = 0
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let wasActive = activeSession
+        activeSession = false
+        reportedRate = 0
+        didLogStartFailure = false
+        if wasActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
-    private func schedule(sampleRate: Double, channels: Int, samples: [Int16]) {
-        guard running else { return }
+    private func resetForConfigurationChange() {
+        // The engine has already stopped on a hardware format change. Do not wait for any
+        // old completion callbacks: their packets do not belong to the new graph.
+        guard !engine.isRunning else { return }
+        invalidatePackets()
+        player.stop()
+        format = nil
+        reportDeviceRate()
+    }
+
+    private func handleInterruption(_ type: AVAudioSession.InterruptionType) {
+        switch type {
+        case .began:
+            interrupted = true
+            activeSession = false
+            invalidatePackets()
+            player.stop()
+            engine.stop()
+        case .ended:
+            interrupted = false
+            activateSessionIfNeeded()
+        @unknown default:
+            break
+        }
+    }
+
+    private var wantsPlayback: Bool {
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        return acceptingPackets
+    }
+
+    private func invalidatePackets() {
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        generation &+= 1
+        budget = AudioQueueBudget()
+    }
+
+    private func isCurrent(_ epoch: UInt64) -> Bool {
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        return acceptingPackets && generation == epoch
+    }
+
+    private func finish(_ durationMs: Double, epoch: UInt64) {
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        // stop()/configuration changes can complete old callbacks after a restart.
+        if generation == epoch { budget.release(durationMs) }
+    }
+
+    private func logStartFailure(_ error: Error) {
+        guard !didLogStartFailure else { return }
+        didLogStartFailure = true
+        log.error("Remote audio could not start: \(error.localizedDescription, privacy: .public)")
+    }
+
+    private func schedule(sampleRate: Double, channels: Int, samples: [Int16], durationMs: Double, epoch: UInt64) {
+        var scheduled = false
+        defer { if !scheduled { finish(durationMs, epoch: epoch) } }
+        guard isCurrent(epoch), !interrupted else { return }
+        activateSessionIfNeeded()
+        guard activeSession else { return }
         if format?.sampleRate != sampleRate || format.map({ Int($0.channelCount) }) != channels {
             guard let f = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: AVAudioChannelCount(channels)) else { return }
             player.stop()
@@ -70,22 +197,20 @@ final class AudioPlayer {
             engine.disconnectNodeOutput(player)
             engine.connect(player, to: engine.mainMixerNode, format: f)
             format = f
-            queued = 0
         }
         guard let format else { return }
         if !engine.isRunning {
             do {
                 try engine.start()
             } catch {
+                logStartFailure(error)
                 return
             }
         }
-        if !player.isPlaying { player.play() }
-        guard queued < Self.maxQueuedBuffers else { return }
+        didLogStartFailure = false
 
         let frames = samples.count / channels
-        guard frames > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
               let planes = buffer.floatChannelData else { return }
         buffer.frameLength = AVAudioFrameCount(frames)
         let scale: Float = 1.0 / 32768.0
@@ -97,10 +222,13 @@ final class AudioPlayer {
                 i += channels
             }
         }
-        queued += 1
-        player.scheduleBuffer(buffer) { [weak self] in
-            guard let self else { return }
-            self.queue.async { self.queued = max(0, self.queued - 1) }
+        guard isCurrent(epoch) else { return }
+        scheduled = true
+        // `dataConsumed` may be reported before audio is rendered. On a route with its own
+        // latency (e.g. Bluetooth), use rendered frames, not the hardware's speaker latency.
+        player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataRendered) { [weak self] _ in
+            self?.finish(durationMs, epoch: epoch)
         }
+        if !player.isPlaying { player.play() }
     }
 }

@@ -3,8 +3,8 @@ import UIKit
 
 /// Lets the key bar act on the draft field, where UIKit owns the caret.
 final class DraftFieldHandle {
-    /// Deletes before the caret (or the selection); false when the field cannot (not editing,
-    /// composing, or empty).
+    /// Handles Backspace at the active caret or selection, even if the caret is at the start.
+    /// False lets the key bar fall back to its unfocused draft.
     var deleteBackward: (() -> Bool)?
 }
 
@@ -41,10 +41,13 @@ struct DraftTextField: UIViewRepresentable {
         field.onEmptyBackspace = { [weak coord = context.coordinator] in
             coord?.handleEmptyBackspace()
         }
+        field.onLocalDeletion = { [weak coord = context.coordinator] field in
+            coord?.editingChanged(field)
+        }
         field.onForwardKey = { [weak coord = context.coordinator] scan in
             coord?.parent.onForwardKey(scan)
         }
-        handle?.deleteBackward = Self.deleteAction(field: field, coordinator: context.coordinator)
+        handle?.deleteBackward = Self.deleteAction(field: field)
         field.placeholder = placeholder
         field.attributedPlaceholder = NSAttributedString(
             string: placeholder,
@@ -95,6 +98,7 @@ struct DraftTextField: UIViewRepresentable {
         field.removeTarget(coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
         field.onEmptyBackspace = {}
         field.onForwardKey = { _ in }
+        field.onLocalDeletion = { _ in }
         coordinator.parent.handle?.deleteBackward = nil
         field.resignFirstResponder()
     }
@@ -102,39 +106,51 @@ struct DraftTextField: UIViewRepresentable {
     /// The key bar's ⌫ while the draft shows: deletes like the keyboard's own Delete, before
     /// the caret or the selection.
     @MainActor
-    private static func deleteAction(field: BackspaceTextField, coordinator: Coordinator) -> () -> Bool {
-        return { [weak field, weak coordinator] in
-            guard let field, let coordinator, field.isFirstResponder, field.markedTextRange == nil else { return false }
-            let before = field.text ?? ""
-            guard !before.isEmpty else { return false }
-            field.deleteBackward()
-            // Programmatic edits may not send .editingChanged; the handler is idempotent.
-            coordinator.editingChanged(field)
-            return (field.text ?? "") != before
+    private static func deleteAction(field: BackspaceTextField) -> () -> Bool {
+        return { [weak field] in
+            guard let field, field.isFirstResponder else { return false }
+            guard field.markedTextRange == nil, !(field.text ?? "").isEmpty else { return true }
+            field.deleteDraftLocally(forward: false)
+            return true
         }
     }
 
     final class BackspaceTextField: UITextField {
         var onEmptyBackspace: () -> Void = {}
         var onForwardKey: (Int) -> Void = { _ in }
-        /// Hardware key presses that went to the computer instead of the field.
-        private var forwardedPresses = Set<UIPress>()
+        var onLocalDeletion: (UITextField) -> Void = { _ in }
+        /// Hardware presses handled here instead of passed to UIKit.
+        private var consumedPresses = Set<UIPress>()
+        /// A hardware Backspace that began in the draft stays local for its entire hold.
+        private var localBackspaces = Set<UIPress>()
 
         // No three-finger undo / copy / paste gestures while typing: three fingers on the
         // remote screen toggle the key bar.
         override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
         override func deleteBackward() {
-            let empty = (text ?? "").isEmpty && markedTextRange == nil
-            if empty {
-                onEmptyBackspace()
-                return
+            if markedTextRange != nil {
+                super.deleteBackward()
+            } else if (text ?? "").isEmpty {
+                if localBackspaces.isEmpty { onEmptyBackspace() }
+            } else {
+                deleteDraftLocally(forward: false)
             }
-            super.deleteBackward()
         }
 
-        /// Esc and Tab always, forward Delete on an empty draft: they are the computer's keys,
-        /// not the field's (Tab would move focus). Never while an input method is composing.
+        func deleteDraftLocally(forward: Bool) {
+            let current = text ?? ""
+            let start = selectedTextRange.map { offset(from: beginningOfDocument, to: $0.start) } ?? -1
+            let end = selectedTextRange.map { offset(from: beginningOfDocument, to: $0.end) } ?? -1
+            guard let span = DraftDeletion.range(in: current, start: start, end: end, forward: forward),
+                  let from = position(from: beginningOfDocument, offset: span.location),
+                  let to = position(from: from, offset: span.length),
+                  let range = textRange(from: from, to: to) else { return }
+            replace(range, withText: "")
+            // UIKit does not always deliver editingChanged for a programmatic replacement.
+            onLocalDeletion(self)
+        }
+
         private func forwardScan(_ press: UIPress) -> Int? {
             guard markedTextRange == nil, let key = press.key else { return nil }
             switch key.keyCode {
@@ -148,9 +164,17 @@ struct DraftTextField: UIViewRepresentable {
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             var rest = Set<UIPress>()
             for p in presses {
+                if p.key?.keyCode == .keyboardDeleteOrBackspace,
+                   (markedTextRange != nil || !(text ?? "").isEmpty) {
+                    localBackspaces.insert(p)
+                }
+                if consumedPresses.contains(p) { continue }
                 if let scan = forwardScan(p) {
-                    forwardedPresses.insert(p)
+                    consumedPresses.insert(p)
                     onForwardKey(scan)
+                } else if markedTextRange == nil, p.key?.keyCode == .keyboardDeleteForward {
+                    consumedPresses.insert(p)
+                    deleteDraftLocally(forward: true)
                 } else {
                     rest.insert(p)
                 }
@@ -159,24 +183,25 @@ struct DraftTextField: UIViewRepresentable {
         }
 
         override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let rest = presses.subtracting(forwardedPresses)
+            let rest = presses.subtracting(consumedPresses)
             if !rest.isEmpty { super.pressesChanged(rest, with: event) }
         }
 
         override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let rest = takeForwarded(presses)
+            let rest = takeConsumed(presses)
             if !rest.isEmpty { super.pressesEnded(rest, with: event) }
         }
 
         override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let rest = takeForwarded(presses)
+            let rest = takeConsumed(presses)
             if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
         }
 
-        /// Forgets the forwarded presses among `presses`; returns the others.
-        private func takeForwarded(_ presses: Set<UIPress>) -> Set<UIPress> {
-            let mine = presses.intersection(forwardedPresses)
-            forwardedPresses.subtract(mine)
+        /// Forgets the consumed presses among `presses`; returns the others.
+        private func takeConsumed(_ presses: Set<UIPress>) -> Set<UIPress> {
+            localBackspaces.subtract(presses)
+            let mine = presses.intersection(consumedPresses)
+            consumedPresses.subtract(mine)
             return presses.subtracting(mine)
         }
     }

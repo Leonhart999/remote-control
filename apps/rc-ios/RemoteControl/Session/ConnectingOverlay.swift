@@ -12,21 +12,11 @@ struct ConnectingOverlay: View {
 
     var body: some View {
         ZStack {
-            if model.hasFirstFrame {
-                // Paused or reconnecting over the last frame: dim it so the card reads clearly.
-                // Input still reaches the frozen picture, as on Android.
-                Color.black.opacity(0.35)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            } else {
-                // No picture yet (connecting, a new monitor's first frame): nothing to aim at,
-                // so touches must not reach the computer blind.
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .accessibilityHidden(true)
-            }
+            // 暂停时保留最后一帧作提示，但不能把触摸送给已变化的桌面。
+            Color.black.opacity(model.hasFirstFrame ? 0.35 : 0.001)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .accessibilityHidden(true)
 
             // Scroll only when the card does not fit (landscape iPhone, large Dynamic Type).
             ViewThatFits(in: .vertical) {

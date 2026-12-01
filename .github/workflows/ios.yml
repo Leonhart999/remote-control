@@ -66,6 +66,21 @@ jobs:
           echo "Using $DEVELOPER_DIR"
           xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Check the Rust, C and Swift bridge surfaces
+        run: python3 -I apps/rc-ios/scripts/check-bridge.py
+
+      - name: Type-check the complete iOS app against its C interface
+        working-directory: apps/rc-ios
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+          sources = sorted(str(p) for p in Path("RemoteControl").rglob("*.swift"))
+          subprocess.run(["xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
+                          "-target", "arm64-apple-ios16.0", "-sdk", sdk, "-I", "RcCore/include", *sources], check=True)
+          PY
+
       - name: Install pinned Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
@@ -124,13 +139,8 @@ jobs:
           mkdir -p build/ipa/Payload
           cp -R "$APP" build/ipa/Payload/
           (cd build/ipa && zip -qry ../remote-control.ipa Payload)
-          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import plistlib, zipfile
-          with zipfile.ZipFile("build/remote-control.ipa") as ipa:
-              info = plistlib.loads(ipa.read("Payload/RemoteControl.app/Info.plist"))
-          for field in ("DTSDKName", "DTXcode", "CFBundleShortVersionString", "CFBundleVersion"):
-              print(f"- {field} = {info[field]}")
-          PY
+          version=$(ruby -ryaml -e 'puts YAML.load_file("project.yml").fetch("settings").fetch("base").fetch("MARKETING_VERSION")')
+          python3 -I scripts/verify-ipa.py build/remote-control.ipa "$version" "$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:

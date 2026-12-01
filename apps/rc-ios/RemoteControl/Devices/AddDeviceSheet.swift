@@ -56,11 +56,15 @@ struct AddDeviceSheet: View {
             .onChange(of: model.pasteFeedback) { feedback in
                 guard let feedback else { return }
                 UIAccessibility.post(notification: .announcement, argument: feedback.message)
-                if feedback.ok {
-                    // Leave VoiceOver time to read the result before the sheet goes away.
-                    let delay: TimeInterval = UIAccessibility.isVoiceOverRunning ? 3 : 0.8
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { dismiss() }
-                }
+            }
+            .task(id: model.pasteFeedback) {
+                guard model.pasteFeedback?.ok == true else { return }
+                // 用户又添加了一个连接码或关闭了弹层时，取消上一次成功后的自动关闭。
+                do {
+                    try await Task.sleep(nanoseconds: UIAccessibility.isVoiceOverRunning ? 3_000_000_000 : 800_000_000)
+                } catch { return }
+                guard !Task.isCancelled else { return }
+                dismiss()
             }
         }
         .presentationDetents([.medium, .large])
