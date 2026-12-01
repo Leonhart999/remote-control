@@ -52,10 +52,13 @@ use super::codec::{
     CODEC_OPUS, CODEC_PCM24, Decoder, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, PcmFormat,
     SAMPLE_RATE, SampleFmt, SilenceGate, decode_pcm24, encode_pcm24, normalize_lossless_rate,
 };
+use rc_proto::audio::{JitterCtrl, volume_gain};
 use crate::{log, proto::HOST_VOL_UNCHANGED};
 
 /// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).
 const MAX_LOSSLESS_FRAME: usize = 65_536;
+/// Playback buffer kept in WASAPI beyond the jitter target.
+const WASAPI_HEADROOM_MS: u32 = 25;
 
 pub struct ComGuard {
     uninit: bool,
@@ -899,125 +902,6 @@ fn fade_out_tail(pcm_queue: &mut VecDeque<f32>, rate: u32, ch: usize) {
     }
 }
 
-/// Lightweight adaptive jitter buffer controller for viewer audio playback.
-struct JitterCtrl {
-    target_ms: u32,
-    last_bump: Option<Instant>,
-    last_decay: Option<Instant>,
-    gap_since: Option<Instant>,
-}
-
-impl JitterCtrl {
-    const BASE_MS: u32 = 10;
-    const MAX_MS: u32 = 45;
-    const STEP_UP_MS: u32 = 10;
-    const DECAY_STEP_MS: u32 = 5;
-    const LOW_BUFFER_MS: u32 = 12;
-    const WASAPI_HEADROOM_MS: u32 = 25;
-    const STABLE_HOLD: Duration = Duration::from_secs(15);
-    const DECAY_INTERVAL: Duration = Duration::from_secs(5);
-
-    fn new() -> Self {
-        Self {
-            target_ms: Self::BASE_MS,
-            last_bump: None,
-            last_decay: None,
-            gap_since: None,
-        }
-    }
-
-    fn target_ms(&self) -> u32 {
-        self.target_ms
-    }
-
-    fn wasapi_ceiling_ms(&self) -> u32 {
-        self.target_ms() + Self::WASAPI_HEADROOM_MS
-    }
-
-    /// Playback starts with `target_ms` of margin: `target_ms` after the first
-    /// packet, or as soon as enough packets are queued to cover it beyond the
-    /// one playing (a burst).
-    fn prime_params(&self, frame_ms: u32) -> (usize, Duration) {
-        let frame_ms = frame_ms.max(1);
-        let packets = self.target_ms.div_ceil(frame_ms) as usize + 1;
-        let timeout = Duration::from_millis(self.target_ms as u64);
-        (packets, timeout)
-    }
-
-    fn max_pending(&self, codec: u8) -> usize {
-        let (base_max, frame_ms) = if codec == CODEC_PCM24 {
-            (10usize, 10u32)
-        } else {
-            (5usize, 20u32)
-        };
-        let extra = self.target_ms.saturating_sub(Self::BASE_MS).div_ceil(frame_ms) as usize;
-        base_max + extra
-    }
-
-    fn on_jitter_event(&mut self, now: Instant) {
-        self.target_ms = (self.target_ms + Self::STEP_UP_MS).min(Self::MAX_MS);
-        self.last_bump = Some(now);
-        self.last_decay = None;
-    }
-
-    fn tick(&mut self, now: Instant) {
-        if self.target_ms <= Self::BASE_MS {
-            return;
-        }
-        let Some(bumped) = self.last_bump else {
-            return;
-        };
-        if now.saturating_duration_since(bumped) < Self::STABLE_HOLD {
-            return;
-        }
-        let due = self
-            .last_decay
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::DECAY_INTERVAL);
-        if due {
-            self.target_ms = self
-                .target_ms
-                .saturating_sub(Self::DECAY_STEP_MS)
-                .max(Self::BASE_MS);
-            self.last_decay = Some(now);
-        }
-    }
-
-    fn should_wait_gap(&mut self, now: Instant, buffered_ms: u32) -> bool {
-        if buffered_ms <= Self::LOW_BUFFER_MS {
-            self.gap_since = None;
-            return false;
-        }
-        let since = *self.gap_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < Duration::from_millis(self.target_ms as u64) {
-            true
-        } else {
-            self.gap_since = None;
-            false
-        }
-    }
-
-    fn clear_gap(&mut self) {
-        self.gap_since = None;
-    }
-
-    fn reset_stream(&mut self) {
-        self.gap_since = None;
-    }
-}
-
-/// Maps UI volume percentage `0..=100` to linear amplitude using a quadratic
-/// perceptual curve (`(v/100)^2`), giving fine control at low background levels.
-fn volume_gain(pct: u8) -> f32 {
-    if pct == 0 {
-        0.0
-    } else if pct >= 100 {
-        1.0
-    } else {
-        let x = pct as f32 / 100.0;
-        x * x
-    }
-}
-
 pub struct Player;
 
 impl Player {
@@ -1349,7 +1233,7 @@ impl Player {
                     let frame_ms = if cur_codec == CODEC_PCM24 { 10 } else { 20 };
                     let (prime_packets, prime_timeout) = jitter.prime_params(frame_ms);
                     let max_pending = jitter.max_pending(cur_codec);
-                    target_wasapi_frames = ((fmt.rate as usize * jitter.wasapi_ceiling_ms() as usize) / 1000)
+                    target_wasapi_frames = ((fmt.rate as usize * (jitter.target_ms() + WASAPI_HEADROOM_MS) as usize) / 1000)
                         .min(buffer_frames as usize);
 
                     if !primed
@@ -1570,15 +1454,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn volume_gain_is_monotonic_and_bounded() {
-        assert_eq!(volume_gain(0), 0.0);
-        assert_eq!(volume_gain(100), 1.0);
-        assert_eq!(volume_gain(255), 1.0);
-        assert!((volume_gain(50) - 0.25).abs() < 1e-6);
-        assert!(volume_gain(20) > 0.0 && volume_gain(20) < volume_gain(50));
-    }
-
-    #[test]
     fn host_volume_target_and_scalar_conversion() {
         assert_eq!(normalize_host_target(0), 0);
         assert_eq!(normalize_host_target(42), 42);
@@ -1623,97 +1498,6 @@ mod tests {
         assert_eq!(effective_lossless_rate(44_100, 48_000), 44_100);
         assert_eq!(effective_lossless_rate(88_200, 48_000), 48_000);
         assert_eq!(effective_lossless_rate(96_000, 0), 96_000);
-    }
-
-    #[test]
-    fn jitter_ctrl_starts_at_base_and_caps_at_max() {
-        let t0 = Instant::now();
-        let mut jc = JitterCtrl::new();
-        assert_eq!(jc.target_ms(), JitterCtrl::BASE_MS);
-        assert_eq!(jc.wasapi_ceiling_ms(), JitterCtrl::BASE_MS + JitterCtrl::WASAPI_HEADROOM_MS);
-        assert_eq!(jc.prime_params(20), (2, Duration::from_millis(10)));
-        assert_eq!(jc.prime_params(10), (2, Duration::from_millis(10)));
-        assert_eq!(jc.max_pending(CODEC_OPUS), 5);
-        assert_eq!(jc.max_pending(CODEC_PCM24), 10);
-
-        jc.on_jitter_event(t0);
-        assert_eq!(jc.target_ms(), 20);
-        jc.on_jitter_event(t0 + Duration::from_millis(10));
-        assert_eq!(jc.target_ms(), 30);
-        jc.on_jitter_event(t0 + Duration::from_millis(20));
-        assert_eq!(jc.target_ms(), 40);
-        jc.on_jitter_event(t0 + Duration::from_millis(30));
-        assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS);
-        jc.on_jitter_event(t0 + Duration::from_millis(40));
-        assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS);
-        assert_eq!(jc.prime_params(20), (4, Duration::from_millis(45)));
-        assert_eq!(jc.prime_params(10), (6, Duration::from_millis(45)));
-        assert_eq!(jc.max_pending(CODEC_OPUS), 7);
-        assert_eq!(jc.max_pending(CODEC_PCM24), 14);
-    }
-
-    #[test]
-    fn jitter_ctrl_decays_slowly_after_stable_period() {
-        let t0 = Instant::now();
-        let mut jc = JitterCtrl::new();
-        jc.on_jitter_event(t0);
-        jc.on_jitter_event(t0);
-        assert_eq!(jc.target_ms(), 30);
-
-        jc.tick(t0 + Duration::from_secs(14));
-        assert_eq!(jc.target_ms(), 30);
-
-        jc.tick(t0 + Duration::from_secs(15));
-        assert_eq!(jc.target_ms(), 25);
-
-        jc.tick(t0 + Duration::from_secs(19));
-        assert_eq!(jc.target_ms(), 25);
-
-        jc.tick(t0 + Duration::from_secs(20));
-        assert_eq!(jc.target_ms(), 20);
-
-        // New event resets stability hold.
-        let t1 = t0 + Duration::from_secs(21);
-        jc.on_jitter_event(t1);
-        assert_eq!(jc.target_ms(), 30);
-        jc.tick(t1 + Duration::from_secs(10));
-        assert_eq!(jc.target_ms(), 30);
-
-        jc.tick(t1 + Duration::from_secs(15));
-        assert_eq!(jc.target_ms(), 25);
-        jc.tick(t1 + Duration::from_secs(20));
-        assert_eq!(jc.target_ms(), 20);
-        jc.tick(t1 + Duration::from_secs(25));
-        assert_eq!(jc.target_ms(), 15);
-        jc.tick(t1 + Duration::from_secs(30));
-        assert_eq!(jc.target_ms(), JitterCtrl::BASE_MS);
-        jc.tick(t1 + Duration::from_secs(40));
-        assert_eq!(jc.target_ms(), JitterCtrl::BASE_MS);
-    }
-
-    #[test]
-    fn jitter_ctrl_gap_wait_respects_buffer_and_deadline() {
-        let t0 = Instant::now();
-        let mut jc = JitterCtrl::new();
-        jc.on_jitter_event(t0);
-        assert_eq!(jc.target_ms(), 20);
-
-        // Buffered audio sufficient (> 12 ms): wait until target_ms expires.
-        assert!(jc.should_wait_gap(t0, 25));
-        assert!(jc.should_wait_gap(t0 + Duration::from_millis(12), 20));
-        assert!(!jc.should_wait_gap(t0 + Duration::from_millis(20), 20));
-
-        // Low buffer (<= 12 ms): release immediately to prevent underrun.
-        let t1 = t0 + Duration::from_millis(30);
-        assert!(jc.should_wait_gap(t1, 25));
-        assert!(!jc.should_wait_gap(t1 + Duration::from_millis(4), 12));
-
-        // Late packet arrival clears gap timer cleanly.
-        let t2 = t0 + Duration::from_millis(50);
-        assert!(jc.should_wait_gap(t2, 25));
-        jc.clear_gap();
-        let t3 = t2 + Duration::from_millis(100);
-        assert!(jc.should_wait_gap(t3, 25));
     }
 
     #[test]

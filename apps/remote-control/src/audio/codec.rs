@@ -3,43 +3,10 @@
 use anyhow::{Result, bail};
 use rusty_opus::{Application, Bandwidth, OpusDecoder, OpusEncoder, SignalType};
 
-pub const SAMPLE_RATE: u32 = 48_000;
-/// 20 ms at 48 kHz.
-pub const FRAME_SAMPLES: usize = 960;
+pub use rc_proto::audio::{CODEC_OPUS, CODEC_PCM24, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
+
 /// Largest Opus packet expected for a 20 ms frame.
 pub const MAX_PACKET_BYTES: usize = 1500;
-pub const CODEC_OPUS: u8 = 0;
-pub const CODEC_PCM24: u8 = 1;
-
-/// Snaps a device sample rate to a clean standard PCM rate for lossless transport.
-pub fn normalize_lossless_rate(rate: u32) -> u32 {
-    match rate {
-        44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000 => rate,
-        _ => SAMPLE_RATE,
-    }
-}
-
-/// Encodes interleaved f32 samples (-1.0..=1.0) into packed 24-bit signed little-endian PCM.
-pub fn encode_pcm24(pcm: &[f32], out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(pcm.len() * 3);
-    for &s in pcm {
-        let q = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
-        let b = q.to_le_bytes();
-        out.extend_from_slice(&b[..3]);
-    }
-}
-
-/// Decodes packed 24-bit signed little-endian PCM into f32 samples.
-pub fn decode_pcm24(bytes: &[u8], out: &mut Vec<f32>) {
-    out.clear();
-    out.reserve(bytes.len() / 3);
-    for tri in bytes.chunks_exact(3) {
-        let sign = if tri[2] & 0x80 != 0 { 0xFF } else { 0x00 };
-        let q = i32::from_le_bytes([tri[0], tri[1], tri[2], sign]);
-        out.push(q as f32 / 8_388_608.0);
-    }
-}
 
 /// Target Opus bitrate (bps) for the given channel count and RED redundancy level.
 ///
@@ -594,20 +561,6 @@ mod tests {
         assert!((4795..=4805).contains(&out_frames), "out_frames={out_frames}");
         for (a, b) in whole.iter().zip(chunked.iter()) {
             assert!((a - b).abs() < 1e-5, "chunked mismatch: {a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn pcm24_round_trip_precision() {
-        let src = [-1.0f32, -0.5, -0.0001, 0.0, 0.0001, 0.25, 0.75, 1.0];
-        let mut encoded = Vec::new();
-        encode_pcm24(&src, &mut encoded);
-        assert_eq!(encoded.len(), src.len() * 3);
-        let mut decoded = Vec::new();
-        decode_pcm24(&encoded, &mut decoded);
-        assert_eq!(decoded.len(), src.len());
-        for (&a, &b) in src.iter().zip(decoded.iter()) {
-            assert!((a - b).abs() < 3e-7, "pcm24 mismatch: {a} vs {b}");
         }
     }
 

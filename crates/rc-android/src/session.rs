@@ -1479,7 +1479,7 @@ async fn run_video_rx(
             d = conn.read_datagram() => {
                 let Ok(d) = d else { return };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                    if let Some(frames) = crate::audio::decode_audio_datagram(&d) {
+                    if let Some(frames) = rc_proto::audio::decode_audio_datagram(&d) {
                         for f in frames {
                             let _ = audio_tx.send(crate::audio::AudioPacket::Opus {
                                 seq: f.seq,

@@ -14,122 +14,17 @@ use std::{
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
-use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
+use rc_proto::audio::{
+    CODEC_OPUS, CODEC_PCM24, FRAME_SAMPLES, JitterCtrl, SAMPLE_RATE, decode_pcm24, normalize_lossless_rate, volume_gain,
+};
 use rusty_opus::OpusDecoder;
 
 use crate::session::Callback;
 
-pub const SAMPLE_RATE: u32 = 48_000;
-/// 20 ms at 48 kHz.
-pub const FRAME_SAMPLES: usize = 960;
-pub const CODEC_OPUS: u8 = 0;
-pub const CODEC_PCM24: u8 = 1;
-
 /// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).
 const MAX_LOSSLESS_FRAME: usize = 65_536;
-
-/// Snaps a device sample rate to a clean standard PCM rate for lossless transport.
-/// Preserves `0` ("unknown / no cap").
-pub fn normalize_lossless_rate(rate_hz: u32) -> u32 {
-    match rate_hz {
-        0 => 0,
-        44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000 => rate_hz,
-        _ => SAMPLE_RATE,
-    }
-}
-
-/// A single decoded Opus frame extracted from a `T_AUDIO` or `T_AUDIO_RED` datagram.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RedFrame {
-    pub seq: u16,
-    pub ch: u8,
-    pub payload: Bytes,
-    /// `false` for the primary (newest) frame in the datagram, `true` for historical copies.
-    pub is_redundant: bool,
-}
-
-/// Decodes a `T_AUDIO` or `T_AUDIO_RED` datagram into frames ordered oldest-to-newest.
-pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
-    let tag = *d.first()?;
-    match tag {
-        T_AUDIO => {
-            if d.len() < 4 {
-                return None;
-            }
-            let seq = u16::from_be_bytes([d[1], d[2]]);
-            let ch = d[3].clamp(1, 2);
-            Some(vec![RedFrame {
-                seq,
-                ch,
-                payload: d.slice(4..),
-                is_redundant: false,
-            }])
-        }
-        T_AUDIO_RED => {
-            if d.len() < 5 {
-                return None;
-            }
-            let seq = u16::from_be_bytes([d[1], d[2]]);
-            let ch = d[3].clamp(1, 2);
-            let count = d[4];
-            if count == 0 || count > 3 {
-                return None;
-            }
-
-            let mut frames = Vec::with_capacity(count as usize);
-            let mut cursor = 5usize;
-            for i in 0..count as usize {
-                if d.len() - cursor < 2 {
-                    return None;
-                }
-                let len = u16::from_be_bytes([d[cursor], d[cursor + 1]]) as usize;
-                cursor += 2;
-                if len == 0 || d.len() - cursor < len {
-                    return None;
-                }
-                frames.push(RedFrame {
-                    seq: seq.wrapping_sub(i as u16),
-                    ch,
-                    payload: d.slice(cursor..cursor + len),
-                    is_redundant: i > 0,
-                });
-                cursor += len;
-            }
-
-            if cursor != d.len() {
-                return None;
-            }
-
-            frames.reverse();
-            Some(frames)
-        }
-        _ => None,
-    }
-}
-
-/// Decodes packed 24-bit signed little-endian PCM into interleaved `f32` samples.
-pub fn decode_pcm24(bytes: &[u8], out: &mut Vec<f32>) {
-    out.clear();
-    out.reserve(bytes.len() / 3);
-    for tri in bytes.chunks_exact(3) {
-        let sign = if tri[2] & 0x80 != 0 { 0xFF } else { 0x00 };
-        let q = i32::from_le_bytes([tri[0], tri[1], tri[2], sign]);
-        out.push(q as f32 / 8_388_608.0);
-    }
-}
-
-/// Maps UI volume percentage `0..=100` to linear amplitude using a quadratic
-/// perceptual curve (`(v/100)^2`), giving fine control at low background levels.
-pub fn volume_gain(pct: u8) -> f32 {
-    if pct == 0 {
-        0.0
-    } else if pct >= 100 {
-        1.0
-    } else {
-        let x = pct as f32 / 100.0;
-        x * x
-    }
-}
+/// Playback buffer kept beyond the jitter target.
+const PLAYOUT_HEADROOM_MS: u32 = 35;
 
 /// Converts interleaved `f32` samples clamped to `[-1.0, 1.0]` into little-endian `i16` bytes.
 pub fn pcm_f32_to_i16_le(samples: &[f32], out: &mut Vec<u8>) {
@@ -276,10 +171,7 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<AudioPacket>) {
         let seq = u16::from_be_bytes([body[1], body[2]]);
         let ch = body[3].clamp(1, 2);
         let raw_rate = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-        let rate = match normalize_lossless_rate(raw_rate) {
-            0 => SAMPLE_RATE,
-            r => r,
-        };
+        let rate = normalize_lossless_rate(raw_rate);
         let payload = Bytes::from(body).slice(8..);
         if tx
             .send(AudioPacket::Pcm24 {
@@ -293,109 +185,6 @@ pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<AudioPacket>) {
             let _ = r.stop(0u32.into());
             break;
         }
-    }
-}
-
-/// Lightweight adaptive jitter buffer controller for viewer audio playback.
-struct JitterCtrl {
-    target_ms: u32,
-    last_bump: Option<Instant>,
-    last_decay: Option<Instant>,
-    gap_since: Option<Instant>,
-}
-
-impl JitterCtrl {
-    const BASE_MS: u32 = 10;
-    const MAX_MS: u32 = 45;
-    const STEP_UP_MS: u32 = 10;
-    const DECAY_STEP_MS: u32 = 5;
-    const LOW_BUFFER_MS: u32 = 12;
-    const PLAYOUT_HEADROOM_MS: u32 = 35;
-    const STABLE_HOLD: Duration = Duration::from_secs(15);
-    const DECAY_INTERVAL: Duration = Duration::from_secs(5);
-
-    fn new() -> Self {
-        Self {
-            target_ms: Self::BASE_MS,
-            last_bump: None,
-            last_decay: None,
-            gap_since: None,
-        }
-    }
-
-    fn target_ms(&self) -> u32 {
-        self.target_ms
-    }
-
-    fn playout_ceiling_ms(&self) -> u32 {
-        self.target_ms() + Self::PLAYOUT_HEADROOM_MS
-    }
-
-    /// Playback starts with `target_ms` of margin: `target_ms` after the first
-    /// packet, or as soon as enough packets are queued to cover it beyond the
-    /// one playing (a burst).
-    fn prime_params(&self, frame_ms: u32) -> (usize, Duration) {
-        let frame_ms = frame_ms.max(1);
-        let packets = self.target_ms.div_ceil(frame_ms) as usize + 1;
-        let timeout = Duration::from_millis(self.target_ms as u64);
-        (packets, timeout)
-    }
-
-    fn max_pending(&self, codec: u8) -> usize {
-        let (base_max, frame_ms) = if codec == CODEC_PCM24 {
-            (10usize, 10u32)
-        } else {
-            (5usize, 20u32)
-        };
-        let extra = self.target_ms.saturating_sub(Self::BASE_MS).div_ceil(frame_ms) as usize;
-        base_max + extra
-    }
-
-    fn on_jitter_event(&mut self, now: Instant) {
-        self.target_ms = (self.target_ms + Self::STEP_UP_MS).min(Self::MAX_MS);
-        self.last_bump = Some(now);
-        self.last_decay = None;
-    }
-
-    fn tick(&mut self, now: Instant) {
-        let Some(bumped) = self.last_bump else {
-            return;
-        };
-        // By the clock (a step when the hold ends, then one per interval), so a
-        // worker that slept through a silence catches up when it wakes.
-        let mut due = self
-            .last_decay
-            .map_or(bumped + Self::STABLE_HOLD, |prev| prev + Self::DECAY_INTERVAL);
-        while self.target_ms > Self::BASE_MS && now >= due {
-            self.target_ms = self
-                .target_ms
-                .saturating_sub(Self::DECAY_STEP_MS)
-                .max(Self::BASE_MS);
-            self.last_decay = Some(due);
-            due += Self::DECAY_INTERVAL;
-        }
-    }
-
-    fn should_wait_gap(&mut self, now: Instant, buffered_ms: u32) -> bool {
-        if buffered_ms <= Self::LOW_BUFFER_MS {
-            self.gap_since = None;
-            return false;
-        }
-        let since = *self.gap_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < Duration::from_millis(self.target_ms as u64) {
-            true
-        } else {
-            self.gap_since = None;
-            false
-        }
-    }
-
-    fn clear_gap(&mut self) {
-        self.gap_since = None;
-    }
-
-    fn reset_stream(&mut self) {
-        self.gap_since = None;
     }
 }
 
@@ -575,10 +364,7 @@ fn run_audio_worker(
                                 CODEC_PCM24,
                                 seq,
                                 ch.clamp(1, 2),
-                                match normalize_lossless_rate(rate) {
-                                    0 => SAMPLE_RATE,
-                                    r => r,
-                                },
+                                normalize_lossless_rate(rate),
                                 payload,
                                 false,
                             ),
@@ -696,7 +482,7 @@ fn run_audio_worker(
         let frame_ms = if cur_codec == CODEC_PCM24 { 10 } else { 20 };
         let (prime_packets, prime_timeout) = jitter.prime_params(frame_ms);
         let max_pending = jitter.max_pending(cur_codec);
-        let playout_ceiling_ms = jitter.playout_ceiling_ms();
+        let playout_ceiling_ms = jitter.target_ms() + PLAYOUT_HEADROOM_MS;
 
         if !primed
             && !pending.is_empty()
@@ -855,117 +641,6 @@ mod tests {
     use super::*;
     use rusty_opus::{Application, Bandwidth, OpusEncoder, SignalType};
 
-    fn encode_pcm24_test(pcm: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(pcm.len() * 3);
-        for &s in pcm {
-            let q = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
-            let b = q.to_le_bytes();
-            out.extend_from_slice(&b[..3]);
-        }
-        out
-    }
-
-    #[test]
-    fn normalize_lossless_rate_accepts_standard_and_zero() {
-        assert_eq!(normalize_lossless_rate(0), 0);
-        for r in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
-            assert_eq!(normalize_lossless_rate(r), r);
-        }
-        assert_eq!(normalize_lossless_rate(32_000), SAMPLE_RATE);
-        assert_eq!(normalize_lossless_rate(64_000), SAMPLE_RATE);
-        assert_eq!(normalize_lossless_rate(384_000), SAMPLE_RATE);
-    }
-
-    #[test]
-    fn decode_audio_datagram_plain_red_wraparound_and_malformed() {
-        // Plain T_AUDIO
-        let plain = Bytes::from_static(&[T_AUDIO, 0x00, 0x0B, 2, b'd', b'e', b'f']);
-        assert_eq!(
-            decode_audio_datagram(&plain),
-            Some(vec![RedFrame {
-                seq: 11,
-                ch: 2,
-                payload: Bytes::from_static(b"def"),
-                is_redundant: false,
-            }])
-        );
-
-        // T_AUDIO_RED with seq=0, count=3 -> oldest-to-newest [u16::MAX - 1, u16::MAX, 0]
-        let mut red = Vec::new();
-        red.push(T_AUDIO_RED);
-        red.extend_from_slice(&0u16.to_be_bytes());
-        red.push(2);
-        red.push(3);
-        // Primary (seq 0)
-        red.extend_from_slice(&2u16.to_be_bytes());
-        red.extend_from_slice(b"f2");
-        // History 1 (seq MAX)
-        red.extend_from_slice(&2u16.to_be_bytes());
-        red.extend_from_slice(b"f1");
-        // History 2 (seq MAX - 1)
-        red.extend_from_slice(&2u16.to_be_bytes());
-        red.extend_from_slice(b"f0");
-
-        let frames = decode_audio_datagram(&Bytes::from(red)).unwrap();
-        assert_eq!(
-            frames,
-            vec![
-                RedFrame {
-                    seq: u16::MAX - 1,
-                    ch: 2,
-                    payload: Bytes::from_static(b"f0"),
-                    is_redundant: true,
-                },
-                RedFrame {
-                    seq: u16::MAX,
-                    ch: 2,
-                    payload: Bytes::from_static(b"f1"),
-                    is_redundant: true,
-                },
-                RedFrame {
-                    seq: 0,
-                    ch: 2,
-                    payload: Bytes::from_static(b"f2"),
-                    is_redundant: false,
-                },
-            ]
-        );
-
-        // Malformed cases
-        assert!(decode_audio_datagram(&Bytes::new()).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[0x00, 0, 1, 2])).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO, 0, 1])).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 0])).is_none());
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 0])).is_none()
-        );
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 1, 9, 99]))
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn decode_pcm24_round_trip_precision() {
-        let src = [-1.0f32, -0.5, -0.0001, 0.0, 0.0001, 0.25, 0.75, 1.0];
-        let encoded = encode_pcm24_test(&src);
-        let mut decoded = Vec::new();
-        decode_pcm24(&encoded, &mut decoded);
-        assert_eq!(decoded.len(), src.len());
-        for (&a, &b) in src.iter().zip(decoded.iter()) {
-            assert!((a - b).abs() < 3e-7, "pcm24 mismatch: {a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn volume_gain_is_quadratic_and_clamped() {
-        assert_eq!(volume_gain(0), 0.0);
-        assert_eq!(volume_gain(100), 1.0);
-        assert_eq!(volume_gain(255), 1.0);
-        assert!((volume_gain(50) - 0.25).abs() < 1e-6);
-        assert!(volume_gain(20) > 0.0 && volume_gain(20) < volume_gain(50));
-    }
-
     #[test]
     fn pcm_f32_to_i16_le_clamps_and_packs_le() {
         let mut out = Vec::new();
@@ -1019,39 +694,6 @@ mod tests {
             pcm_f32_to_i16_le(&out, &mut pcm16);
             assert_eq!(pcm16.len(), FRAME_SAMPLES * ch as usize * 2);
         }
-    }
-
-    #[test]
-    fn jitter_ctrl_adapts_decays_and_waits_gaps() {
-        let t0 = Instant::now();
-        let mut jc = JitterCtrl::new();
-        assert_eq!(jc.target_ms(), JitterCtrl::BASE_MS);
-        assert_eq!(jc.prime_params(20), (2, Duration::from_millis(10)));
-        assert_eq!(jc.max_pending(CODEC_OPUS), 5);
-        assert_eq!(jc.max_pending(CODEC_PCM24), 10);
-
-        jc.on_jitter_event(t0);
-        assert_eq!(jc.target_ms(), 20);
-        for _ in 0..5 {
-            jc.on_jitter_event(t0);
-        }
-        assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS);
-        // Rounds up: 45 ms of 20 ms frames is 3 packets, not 2.
-        assert_eq!(jc.prime_params(20), (4, Duration::from_millis(45)));
-
-        // Decays after STABLE_HOLD (15s) by 5ms every 5s.
-        jc.tick(t0 + Duration::from_secs(14));
-        assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS);
-        jc.tick(t0 + Duration::from_secs(15));
-        assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS - 5);
-
-        // Gap wait releases immediately on low buffer.
-        assert!(jc.should_wait_gap(t0 + Duration::from_secs(16), 30));
-        assert!(!jc.should_wait_gap(t0 + Duration::from_secs(16) + Duration::from_millis(2), 12));
-
-        // A late tick catches up on every step it slept through (20, 25 and 30 s).
-        jc.tick(t0 + Duration::from_secs(30));
-        assert_eq!(jc.target_ms(), JitterCtrl::MAX_MS - 20);
     }
 
     #[test]

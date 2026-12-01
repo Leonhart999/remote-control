@@ -19,6 +19,7 @@ use rc_ident::{
     relay_code::RelayCode,
 };
 use rc_proto::{
+    audio::{SAMPLE_RATE, normalize_lossless_rate},
     discovery,
     proto::{
         AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, HOST_VOL_UNCHANGED,
@@ -31,7 +32,7 @@ use serde::Serialize;
 use tokio::{runtime::Runtime, sync::Notify};
 
 use crate::{
-    audio::{AudioRuntime, SAMPLE_RATE, normalize_lossless_rate},
+    audio::AudioRuntime,
     net_util::{self, PathKind},
     session::{ActiveSession, AudioHook, Callback, LobbyEndpoint, VdisplayHook},
     store::Store,

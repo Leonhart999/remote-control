@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use bytes::Bytes;
 use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
 
+pub use rc_proto::audio::{RedFrame, decode_audio_datagram};
+
 /// Maximum total datagram size (in bytes) when attaching redundant audio copies.
 ///
 /// Fits comfortably inside a single QUIC datagram over the 1380-byte UDP relay ceiling
@@ -16,16 +18,6 @@ const SILENCE_GAP_MS: u64 = 100;
 const DECAY_2_TO_1_MS: u64 = 8000;
 const DECAY_1_TO_0_MS: u64 = 6000;
 const TIMEOUT_ESCALATE_MS: u64 = 2000;
-
-/// A single decoded Opus frame extracted from an audio datagram.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RedFrame {
-    pub seq: u16,
-    pub ch: u8,
-    pub payload: Bytes,
-    /// `false` for the primary (newest) frame in the datagram, `true` for historical copies.
-    pub is_redundant: bool,
-}
 
 /// Stateful encoder that bundles up to 2 prior Opus frames into `T_AUDIO_RED` datagrams,
 /// falling back to plain `T_AUDIO` when redundancy is 0, unavailable, or exceeds MTU.
@@ -131,65 +123,6 @@ impl RedEncoder {
         self.last_ch = Some(ch);
 
         out
-    }
-}
-
-/// Decodes a `T_AUDIO` or `T_AUDIO_RED` datagram into frames ordered oldest-to-newest.
-pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
-    let tag = *d.first()?;
-    match tag {
-        T_AUDIO => {
-            if d.len() < 4 {
-                return None;
-            }
-            let seq = u16::from_be_bytes([d[1], d[2]]);
-            let ch = d[3].clamp(1, 2);
-            Some(vec![RedFrame {
-                seq,
-                ch,
-                payload: d.slice(4..),
-                is_redundant: false,
-            }])
-        }
-        T_AUDIO_RED => {
-            if d.len() < 5 {
-                return None;
-            }
-            let seq = u16::from_be_bytes([d[1], d[2]]);
-            let ch = d[3].clamp(1, 2);
-            let count = d[4];
-            if count == 0 || count > 3 {
-                return None;
-            }
-
-            let mut frames = Vec::with_capacity(count as usize);
-            let mut cursor = 5usize;
-            for i in 0..count as usize {
-                if d.len() - cursor < 2 {
-                    return None;
-                }
-                let len = u16::from_be_bytes([d[cursor], d[cursor + 1]]) as usize;
-                cursor += 2;
-                if len == 0 || d.len() - cursor < len {
-                    return None;
-                }
-                frames.push(RedFrame {
-                    seq: seq.wrapping_sub(i as u16),
-                    ch,
-                    payload: d.slice(cursor..cursor + len),
-                    is_redundant: i > 0,
-                });
-                cursor += len;
-            }
-
-            if cursor != d.len() {
-                return None;
-            }
-
-            frames.reverse();
-            Some(frames)
-        }
-        _ => None,
     }
 }
 
@@ -470,43 +403,6 @@ mod tests {
         let pkt2 = enc2.encode(11, 2, &huge, 2, 20);
         assert_eq!(pkt2[0], T_AUDIO);
         assert_eq!(pkt2.len(), 4 + 700);
-    }
-
-    #[test]
-    fn malformed_packets_return_none() {
-        assert!(decode_audio_datagram(&Bytes::new()).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[0x00, 0, 1, 2])).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO, 0, 1])).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2])).is_none());
-
-        // count == 0 and count == 4
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 0])).is_none());
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[
-                T_AUDIO_RED, 0, 1, 2, 4, 0, 1, 1, 0, 1, 2, 0, 1, 3, 0, 1, 4
-            ]))
-            .is_none()
-        );
-
-        // Zero-length frame inside RED
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 0])).is_none()
-        );
-
-        // Truncated length prefix / truncated payload
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0])).is_none()
-        );
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 3, 1, 2]))
-                .is_none()
-        );
-
-        // Trailing junk bytes after valid RED frames
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 1, 9, 99]))
-                .is_none()
-        );
     }
 
     #[test]
