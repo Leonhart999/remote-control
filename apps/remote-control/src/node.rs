@@ -1957,7 +1957,7 @@ impl Node {
             out += &r;
         }
         if let Some(vd) = &sh.vdisplay {
-            let (state, err) = format_driver_state(&vd.driver_state());
+            let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
             out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
             for d in vd.list() {
@@ -1976,7 +1976,7 @@ impl Node {
 
     fn vdisplay_status(&self) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
-        let (state, err) = format_driver_state(&vd.refresh_driver_state());
+        let (state, err) = format_driver_state(&vd.driver_state(true));
         let count = vd.list().len();
         let (lw, lh, lhz) = vd.last_local_spec();
         Ok(format!("{state}\t{count}\t{lw}\t{lh}\t{lhz}\t{err}"))

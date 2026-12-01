@@ -150,14 +150,6 @@ impl DisplayKind {
             DisplayKind::Auto => "自动",
         }
     }
-
-    pub fn label_en(self) -> &'static str {
-        match self {
-            DisplayKind::Persistent => "Persistent",
-            DisplayKind::Temporary => "Temporary",
-            DisplayKind::Auto => "Auto",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,7 +169,6 @@ pub struct VirtualDisplayInfo {
     pub device_name: String,
     pub adapter_luid: LUID,
     pub target_id: u32,
-    pub rect: RECT,
     pub width: u16,
     pub height: u16,
     pub hz: u16,
@@ -337,23 +328,6 @@ pub fn validate_spec(width: u16, height: u16, hz: u16) -> Result<(u16, u16, u16)
         bail!("刷新率范围：{} 到 {} Hz", MIN_HZ, MAX_HZ);
     }
     Ok((width & !1, height & !1, hz))
-}
-
-/// Clamps an automatic controller-reported specification into the valid range (Plan §3.5).
-pub fn clamp_auto_spec(width: u16, height: u16, hz: u16) -> (u16, u16, u16) {
-    let (w, h) = if width >= height {
-        (
-            width.clamp(MIN_LONG_SIDE, MAX_LONG_SIDE) & !1,
-            height.clamp(MIN_SHORT_SIDE, MAX_SHORT_SIDE) & !1,
-        )
-    } else {
-        (
-            width.clamp(MIN_SHORT_SIDE, MAX_SHORT_SIDE) & !1,
-            height.clamp(MIN_LONG_SIDE, MAX_LONG_SIDE) & !1,
-        )
-    };
-    let hz = hz.clamp(MIN_HZ, MAX_HZ);
-    (w, h, hz)
 }
 
 /// Deterministic GUID for a locally created persistent virtual display (Plan §3.10).
@@ -545,13 +519,17 @@ impl VirtualDisplayManager {
         }
     }
 
-    pub fn driver_state(&self) -> DriverState {
+    /// The driver's state. `fresh` probes the driver now (before acting on
+    /// it); otherwise a probe up to 2 s old serves, so frequent UI snapshots
+    /// don't hit SetupAPI.
+    pub fn driver_state(&self, fresh: bool) -> DriverState {
         {
             let st = self.inner.state.lock().unwrap();
             if let Some(ov) = st.driver_override.clone() {
                 return ov;
             }
-            if let Some((at, installed)) = st.driver_probe_cache
+            if !fresh
+                && let Some((at, installed)) = st.driver_probe_cache
                 && at.elapsed() < Duration::from_secs(2)
             {
                 return if installed {
@@ -570,26 +548,6 @@ impl VirtualDisplayManager {
         }
     }
 
-    pub fn refresh_driver_state(&self) -> DriverState {
-        {
-            let st = self.inner.state.lock().unwrap();
-            if let Some(ov) = st.driver_override.clone() {
-                return ov;
-            }
-        }
-        if self.is_driver_installed() {
-            DriverState::Installed
-        } else {
-            DriverState::NotInstalled
-        }
-    }
-
-    pub fn is_driver_installed(&self) -> bool {
-        let installed = vdisplay_driver::driver_installed();
-        self.inner.state.lock().unwrap().driver_probe_cache = Some((Instant::now(), installed));
-        installed
-    }
-
     pub fn list(&self) -> Vec<VirtualDisplayInfo> {
         let mut list = self.inner.state.lock().unwrap().displays.clone();
         list.sort_by_key(|d| d.slot);
@@ -599,28 +557,6 @@ impl VirtualDisplayManager {
     pub fn last_local_spec(&self) -> (u16, u16, u16) {
         let st = self.inner.state.lock().unwrap();
         (st.config.last_width, st.config.last_height, st.config.last_hz)
-    }
-
-    pub fn find_by_device_name(&self, device_name: &str) -> Option<VirtualDisplayInfo> {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .displays
-            .iter()
-            .find(|d| d.device_name.eq_ignore_ascii_case(device_name))
-            .cloned()
-    }
-
-    pub fn find_by_id(&self, id: &str) -> Option<VirtualDisplayInfo> {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
-            .displays
-            .iter()
-            .find(|d| d.id.eq_ignore_ascii_case(id))
-            .cloned()
     }
 
     /// Creates a locally owned persistent virtual display (Settings page / CLI).
@@ -668,7 +604,6 @@ impl VirtualDisplayManager {
             device_name: hw.device_name,
             adapter_luid: hw.adapter_luid,
             target_id: hw.target_id,
-            rect: hw.rect,
             width: hw.width,
             height: hw.height,
             hz: hw.hz,
@@ -740,7 +675,6 @@ impl VirtualDisplayManager {
             device_name: hw.device_name,
             adapter_luid: hw.adapter_luid,
             target_id: hw.target_id,
-            rect: hw.rect,
             width: hw.width,
             height: hw.height,
             hz: hw.hz,
@@ -909,7 +843,7 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Installs the SudoVDA driver and updates `driver_state()`.
+    /// Installs the SudoVDA driver and updates `driver_state`.
     pub fn install_driver(&self) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         {
@@ -1023,7 +957,6 @@ struct AttachedDisplay {
     device_name: String,
     adapter_luid: LUID,
     target_id: u32,
-    rect: RECT,
     width: u16,
     height: u16,
     hz: u16,
@@ -1114,15 +1047,6 @@ fn attach_sudo_display(
     };
 
     let final_mode = query_display_mode(&settled.device_name);
-    let rect = final_mode.map_or(
-        RECT {
-            left: 0,
-            top: 0,
-            right: w as i32,
-            bottom: h as i32,
-        },
-        |m| m.rect,
-    );
     let actual_w = final_mode.map_or(w, |m| m.width.clamp(2, u16::MAX as u32) as u16);
     let actual_h = final_mode.map_or(h, |m| m.height.clamp(2, u16::MAX as u32) as u16);
     let actual_hz = final_mode.map_or(hz, |m| {
@@ -1141,7 +1065,6 @@ fn attach_sudo_display(
         device_name: settled.device_name,
         adapter_luid: out.adapter_luid,
         target_id: out.target_id,
-        rect,
         width: actual_w,
         height: actual_h,
         hz: actual_hz,
@@ -1521,15 +1444,6 @@ mod tests {
         assert!(validate_spec(3840, 2400, 60).is_err());
         assert!(validate_spec(1920, 1080, 59).is_err());
         assert!(validate_spec(1920, 1080, 241).is_err());
-    }
-
-    #[test]
-    fn clamp_auto_spec_clamps_bounds_and_evens() {
-        assert_eq!(clamp_auto_spec(2412, 1080, 120), (2412, 1080, 120));
-        assert_eq!(clamp_auto_spec(2413, 1081, 300), (2412, 1080, 240));
-        assert_eq!(clamp_auto_spec(800, 600, 30), (1280, 720, 60));
-        assert_eq!(clamp_auto_spec(5120, 2880, 144), (3840, 2160, 144));
-        assert_eq!(clamp_auto_spec(1080, 2412, 120), (1080, 2412, 120));
     }
 
     #[test]

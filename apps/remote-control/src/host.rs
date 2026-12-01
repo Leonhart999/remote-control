@@ -257,7 +257,7 @@ async fn stream(
     let init_driver_state = match &vdisplay {
         Some(vd) => {
             let vd = vd.clone();
-            tokio::task::spawn_blocking(move || vd.refresh_driver_state())
+            tokio::task::spawn_blocking(move || vd.driver_state(true))
                 .await
                 .unwrap_or(DriverState::NotInstalled)
         }
@@ -885,7 +885,7 @@ async fn control_loop(
                     });
                     continue;
                 };
-                let cur_state = vd.refresh_driver_state();
+                let cur_state = vd.driver_state(true);
                 match cur_state {
                     DriverState::Installed => {
                         let _ = wtx.send(driver_status_msg(DriverState::Installed));
@@ -899,7 +899,7 @@ async fn control_loop(
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || {
                                 let r = vd.install_driver();
-                                (r, vd.refresh_driver_state())
+                                (r, vd.driver_state(true))
                             })
                             .await;
                             match res {

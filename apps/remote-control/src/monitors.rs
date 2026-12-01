@@ -252,11 +252,6 @@ pub fn has_physical(sel: &Selection) -> bool {
     sel.0.lock().unwrap().list.iter().any(|m| !m.is_virtual)
 }
 
-pub fn current_id(sel: &Selection) -> Option<String> {
-    let s = sel.0.lock().unwrap();
-    s.list.get(s.current).map(|m| m.id.clone())
-}
-
 /// Probes current displays at session startup (and cleans up stale `Auto` displays
 /// if a physical monitor is already present).
 pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
