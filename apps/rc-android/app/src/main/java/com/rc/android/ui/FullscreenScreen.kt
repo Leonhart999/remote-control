@@ -932,6 +932,11 @@ fun FullscreenScreen(
 
                 // 3. Precision Trackpad Mode (laptop Precision Touchpad: deferred Tap 1 for tap-and-drag,
                 //    no cursor fling, long-press / 2-finger tap = right-click, 2-finger pinch/pan canvas)
+                // The mouse at the computer may have moved the cursor: start from where it shows.
+                hostCursor.value.takeIf { it.visible }?.let {
+                    cursorNormX = it.normX
+                    cursorNormY = it.normY
+                }
                 trackpadCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
                 try {
                     while (true) {
