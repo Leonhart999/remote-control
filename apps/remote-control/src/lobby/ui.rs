@@ -1461,6 +1461,8 @@ enum Lead {
     Icon(char),
     Dot(Color32),
     Spin,
+    /// The network check's heartbeat line.
+    Pulse,
 }
 
 /// A banner (`.banner.red/.blue/.amber`): what is going on now, on a soft
@@ -1499,6 +1501,7 @@ fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, buttons: impl F
                     glyph(ui.painter(), icon_r.center(), ch, 18.0, fg);
                 }
                 Lead::Spin => spin(ui, icon_r.center(), 8.0, 2.0, w_accent_text()),
+                Lead::Pulse => set_pulse(ui.painter(), icon_r.center(), 20.0, fg),
                 Lead::Dot(col) => w_dot(ui.painter(), icon_r.center(), col),
             }
             let text_x = full.left() + 20.0 + 12.0;
@@ -1625,6 +1628,130 @@ fn set_text(ui: &egui::Ui, text: &str, font: FontId, color: Color32, line: f32, 
     ui.painter().layout_job(job)
 }
 
+/// A section's title on the settings page (`.sh`): bold 13px, then a 12px
+/// note in the third text colour, 9px above the card.
+fn set_head(ui: &mut egui::Ui, title: &str, note: Option<&str>) {
+    set_head_with(ui, title, note, 0.0, |_| {});
+}
+
+/// The same with controls `right_h` high at its end, all centred on one line.
+fn set_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right_h: f32, right: impl FnOnce(&mut egui::Ui)) {
+    let c = pal();
+    let w = ui.available_width();
+    let row_h = right_h.max(18.85);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, row_h + 9.0), Sense::hover());
+    let row = Rect::from_min_size(rect.min + vec2(6.0, 0.0), vec2(w - 12.0, row_h));
+    let mut acts = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)));
+    acts.spacing_mut().item_spacing.x = 8.0;
+    right(&mut acts);
+    let end = if acts.min_rect().width() > 0.0 { acts.min_rect().left() - 8.0 } else { row.right() };
+    let p = ui.painter();
+    let t = p.layout_no_wrap(title.to_string(), bold(13.0), c.text);
+    let tw = t.size().x;
+    p.galley(pos2(row.left(), row.center().y - t.size().y / 2.0), t, c.text);
+    if let Some(n) = note {
+        let x = row.left() + tw + 8.0;
+        let g = one_line(ui, n, font(12.0), c.text3, end - x);
+        ui.painter().galley(pos2(x, row.center().y - g.size().y / 2.0), g, c.text3);
+    }
+}
+
+/// The settings page's title (`h1`): bold 28px, 16px above what follows.
+fn set_title(ui: &mut egui::Ui, title: &str) {
+    let c = pal();
+    let g = ui.painter().layout_no_wrap(title.to_string(), bold(28.0), c.text);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.2 + 16.0), Sense::hover());
+    ui.painter().galley(pos2(rect.left(), rect.top() + (32.2 - g.size().y) / 2.0), g, c.text);
+}
+
+/// A text field (`input.field`): the field fill with a 1px line inside;
+/// focused, a brighter fill, a 1.5px accent ring and a 4px tint around
+/// it, both in .2s.
+fn set_field(ui: &mut egui::Ui, edit: TextEdit<'_>, size: Vec2, pad: i8, font: FontId, enabled: bool) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let under = ui.painter().add(egui::Shape::Noop);
+    // Margins are whole pixels: the text sits within half a pixel of the middle.
+    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+    let m = ((size.y - row_h) / 2.0).floor().max(0.0);
+    let inner = rect.shrink2(vec2(0.0, ((size.y - row_h - 2.0 * m) / 2.0).max(0.0)));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+    let frame = Frame::NONE.inner_margin(Margin { left: pad, right: pad, top: m as i8, bottom: m as i8 });
+    let r = child.add_enabled(enabled, edit.font(font).text_color(pal().text).frame(frame).desired_width(size.x));
+    let c = pal();
+    let f = w_anim(ui.ctx(), r.id.with("focus"), r.has_focus() as u8 as f32, 0.2, W_EASE);
+    let radius = if size.y >= 32.0 { 10.0 } else { 9.0 };
+    let mut shapes = Vec::new();
+    if f > 0.0 {
+        shapes.push(egui::Shape::rect_stroke(rect, radius, Stroke::new(4.0 * f, w_accent_tint().gamma_multiply(f)), StrokeKind::Outside));
+    }
+    shapes.push(egui::Shape::rect_filled(rect, radius, c.field.lerp_to_gamma(c.field_focus, f)));
+    shapes.push(egui::Shape::rect_stroke(rect, radius, Stroke::new(1.0 + 0.5 * f, c.stroke.lerp_to_gamma(w_accent(), f)), StrokeKind::Inside));
+    ui.painter().set(under, egui::Shape::Vec(shapes));
+    r
+}
+
+/// Selects all of the text in the field `id`, as `input.select()` does.
+fn set_select_all(ctx: &egui::Context, id: Id, len: usize) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+    st.store(ctx, id);
+}
+
+/// The seg's thumb gliding to the chosen one: a spring that runs a little past.
+const W_GLIDE: WEase = WEase(0.3, 1.3, 0.45, 1.0);
+
+/// A segmented control (`.seg`): a sunk pill track, and a raised thumb
+/// that glides (540ms) under the chosen option. Returns the one clicked.
+fn set_seg(ui: &mut egui::Ui, labels: &[&str], on: usize) -> Option<usize> {
+    let c = pal();
+    let gs: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| ui.painter().layout_no_wrap(l.to_string(), if i == on { bold(12.5) } else { font(12.5) }, Color32::PLACEHOLDER))
+        .collect();
+    let widths: Vec<f32> = gs.iter().map(|g| g.size().x + 28.0).collect();
+    let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 6.0;
+    let (rect, r) = ui.allocate_exact_size(vec2(total, 34.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 17.0, c.field);
+    p.rect_stroke(rect, 17.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+    let mut x = rect.left() + 3.0;
+    let mut rects = Vec::new();
+    for w in &widths {
+        rects.push(Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(*w, 28.0)));
+        x += w + 2.0;
+    }
+    // Animated relative to the track, so scrolling does not set it gliding.
+    let tx = w_anim(ui.ctx(), r.id.with("x"), rects[on].left() - rect.left(), 0.54, W_GLIDE);
+    let tw = w_anim(ui.ctx(), r.id.with("w"), widths[on], 0.54, W_GLIDE);
+    let thumb = Rect::from_min_size(pos2(rect.left() + tx, rect.top() + 3.0), vec2(tw, 28.0));
+    p.add(w_shadow(thumb, 14.0, WShadow::outer(0.0, 2.0, 8.0, 0.0, rgba(0x000000, 0.18))));
+    p.rect_filled(thumb, 14.0, if theme::light() { Color32::WHITE } else { c.fill_hover });
+    p.add(w_shadow(thumb, 14.0, WShadow::inset(0.0, 1.0, 0.0, 0.0, c.btn_rim)));
+    let mut picked = None;
+    for (i, (g, br)) in gs.into_iter().zip(rects).enumerate() {
+        let b = ui.interact(br, r.id.with(i), Sense::click());
+        b.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, i == on, labels[i]));
+        let hot = b.hovered() || b.has_focus();
+        let k = w_anim(ui.ctx(), b.id.with("hot"), (hot || i == on) as u8 as f32, 0.2, W_EASE);
+        let col = c.text2.lerp_to_gamma(c.text, k);
+        ui.painter().galley(br.center() - g.size() / 2.0, g, col);
+        if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && i != on {
+            picked = Some(i);
+        }
+    }
+    picked
+}
+
+/// The demo's `pulse` icon (network check): a heartbeat line, 1.6px.
+fn set_pulse(p: &egui::Painter, at: Pos2, size: f32, color: Color32) {
+    let s = size / 16.0;
+    let pts = [(1.5, 8.5), (4.5, 8.5), (6.3, 4.5), (9.5, 12.5), (11.3, 8.5), (14.5, 8.5)];
+    let points = pts.iter().map(|&(x, y)| at + vec2(x - 8.0, y - 8.0) * s).collect();
+    p.add(egui::Shape::line(points, Stroke::new(1.6 * s, color)));
+}
+
 /// One line of a settings card (`.item`): an icon (or a dot), a title, a
 /// line under it, the controls on the right, all centred on the line.
 struct Item<'a> {
@@ -1721,6 +1848,7 @@ impl<'a> Item<'a> {
             Lead::Icon(ch) => glyph(&p, lead_at, ch, 17.0, w_accent_text()),
             Lead::Dot(col) => w_dot(&p, lead_at, col),
             Lead::Spin => spin(ui, lead_at, 8.0, 2.0, w_accent_text()),
+            Lead::Pulse => set_pulse(&p, lead_at, 18.0, w_accent_text()),
         }
         let x = rect.left() + TEXT_X;
         let y = rect.center().y - text_h / 2.0;
@@ -2174,13 +2302,14 @@ impl App {
         if t != target {
             return 0.0;
         }
-        let p = at.elapsed().as_secs_f32() / 1.1;
+        // `flash-border 1.4s var(--ease)`: from the ring and glow back to the shadow.
+        let p = at.elapsed().as_secs_f32() / 1.4;
         if p >= 1.0 {
             self.highlight_settings = None;
             0.0
         } else {
             ctx.request_repaint();
-            1.0 - easing::cubic_out(p)
+            1.0 - W_EASE.at(p)
         }
     }
 
@@ -3058,14 +3187,13 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, snap: &Snap) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 32.0;
-            ui.label(RichText::new(tr("设置", "Settings")).font(bold(22.0)));
-        });
-        ui.add_space(6.0);
+        // The page spaces its parts itself (the demo's margins); put back at the end.
+        let spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        set_title(ui, tr("设置", "Settings"));
         let b = self.b.clone();
 
-        section_head(ui, tr("本机", "This Device"), None);
+        set_head(ui, tr("本机", "This Device"), None);
         let self_hi = self.settings_highlight(ui.ctx(), SettingsTarget::SelfName);
         let focus_name = std::mem::take(&mut self.focus_name);
         let self_resp = group_highlighted(ui, self_hi, |ui| {
@@ -3076,12 +3204,16 @@ impl App {
                 .first(true)
                 .right_width(276.0)
                 .show(ui, |ui| {
-                    let e = ui.add(TextEdit::singleline(name).hint_text(&snap.name).desired_width(170.0).margin(FIELD_MARGIN));
+                    let hint = RichText::new(&snap.name).color(pal().text3);
+                    let edit = TextEdit::singleline(name).hint_text(hint);
+                    let e = set_field(ui, edit, vec2(200.0, 32.0), 12, font(14.0), true);
                     if !e.has_focus() && !e.lost_focus() {
                         name.clone_from(&snap.set_name);
                     }
                     if focus_name {
+                        // Jumped to from the side pane: ready to type over.
                         e.request_focus();
+                        set_select_all(ui.ctx(), e.id, name.chars().count());
                     }
                     if e.lost_focus() {
                         let cleaned = name.replace(['\t', '\r', '\n'], " ");
@@ -3094,12 +3226,16 @@ impl App {
                             *saved = Some(Instant::now());
                         }
                     }
-                    if let Some(t) = *saved {
-                        let a = 1.0 - ((t.elapsed().as_secs_f32() - 1.4) / 0.3).clamp(0.0, 1.0);
-                        if a > 0.0 {
-                            ui.ctx().request_repaint();
-                            ui.label(RichText::new(tr("✓ 已保存", "✓ Saved")).size(12.0).color(pal().green.gamma_multiply(a)));
-                        }
+                    // `.saved`: pops in (.4s spring) and is gone after 1.8s.
+                    if let Some(t) = saved.map(|t| t.elapsed().as_secs_f32()).filter(|t| *t < 1.8) {
+                        ui.ctx().request_repaint();
+                        let k = W_SPRING.at(t / 0.4);
+                        let text = tr("✓ 已保存", "✓ Saved");
+                        let g = ui.painter().layout_no_wrap(text.to_string(), bold(12.0 * (0.9 + 0.1 * k)), pal().green);
+                        let full = ui.painter().layout_no_wrap(text.to_string(), bold(12.0), pal().green).size();
+                        let (rect, _) = ui.allocate_exact_size(full, Sense::hover());
+                        let at = rect.center() + vec2(0.0, -6.0 * (1.0 - k)) - g.size() / 2.0;
+                        ui.painter().galley(at, g, pal().green.gamma_multiply(k.clamp(0.0, 1.0)));
                     }
                 });
             let cur_lang = i18n::pref();
@@ -3110,35 +3246,21 @@ impl App {
                 ))
                 .right_width(276.0)
                 .show(ui, |ui| {
-                    Frame::new()
-                        .fill(veil(8))
-                        .stroke(Stroke::new(1.0, veil(16)))
-                        .corner_radius(CONTROL_RADIUS + 1)
-                        .inner_margin(Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                for (p, label) in [
-                                    (LangPref::Auto, tr("跟随系统", "Auto")),
-                                    (LangPref::Zh, "简体中文"),
-                                    (LangPref::En, "English"),
-                                ] {
-                                    let look = if cur_lang == p { Look::Soft } else { Look::Ghost };
-                                    if Btn::new(label).look(look).show(ui).clicked() && cur_lang != p {
-                                        b.set_language(p);
-                                    }
-                                }
-                            });
-                        });
+                    let prefs = [LangPref::En, LangPref::Zh, LangPref::Auto];
+                    let labels = ["English", "简体中文", tr("跟随系统", "Auto")];
+                    let on = prefs.iter().position(|p| *p == cur_lang).unwrap_or(2);
+                    if let Some(i) = set_seg(ui, &labels, on) {
+                        b.set_language(prefs[i]);
+                    }
                 });
         });
         if self.scroll_to_settings == Some(SettingsTarget::SelfName) {
             self.scroll_to_settings = None;
-            ui.scroll_to_rect(self_resp.rect, Some(Align::TOP));
+            ui.scroll_to_rect(self_resp.rect, Some(Align::Center));
         }
 
-        ui.add_space(12.0);
-        section_head(ui, tr("网络与发现", "Network & Discovery"), None);
+        ui.add_space(22.0);
+        set_head(ui, tr("网络与发现", "Network & Discovery"), None);
         let net_hi = self.settings_highlight(ui.ctx(), SettingsTarget::NetCheck);
         let (check_running, check_fixing, check_report, check_collapsed) = self.net_check.snapshot();
         let mut start_check = false;
@@ -3196,7 +3318,7 @@ impl App {
             let lead = if check_running || check_fixing.is_some() {
                 Lead::Spin
             } else {
-                Lead::Icon(ic::BOLT)
+                Lead::Pulse
             };
             Item::new(lead, tr("网络检测", "Network Check"))
                 .desc(&check_desc)
@@ -3207,18 +3329,14 @@ impl App {
                     } else if check_running {
                         Btn::new(tr("检测中…", "Checking…")).enabled(false).show(ui);
                     } else if check_report.is_some() {
-                        let (lbl, icon) = if check_collapsed {
-                            (tr("展开", "Expand"), ic::CHEVRON_DOWN)
-                        } else {
-                            (tr("收起", "Collapse"), ic::CHEVRON_UP)
-                        };
-                        if Btn::new(lbl).icon(icon).look(Look::Ghost).show(ui).clicked() {
+                        let lbl = if check_collapsed { tr("展开", "Expand") } else { tr("收起", "Collapse") };
+                        if Btn::new(lbl).look(Look::Ghost).show(ui).clicked() {
                             toggle_collapse = true;
                         }
-                        if Btn::new(tr("重新检测", "Re-test")).icon(ic::REFRESH).show(ui).clicked() {
+                        if Btn::new(tr("重新检测", "Re-test")).show(ui).clicked() {
                             start_check = true;
                         }
-                    } else if Btn::new(tr("开始检测", "Run Check")).look(Look::Primary).show(ui).clicked() {
+                    } else if Btn::new(tr("开始检测", "Run Check")).show(ui).clicked() {
                         start_check = true;
                     }
                 });
@@ -3235,7 +3353,7 @@ impl App {
         }
         if self.scroll_to_settings == Some(SettingsTarget::NetCheck) {
             self.scroll_to_settings = None;
-            ui.scroll_to_rect(net_resp.rect, Some(Align::TOP));
+            ui.scroll_to_rect(net_resp.rect, Some(Align::Center));
         }
         if start_check {
             self.start_net_check(ui.ctx(), snap, None, None);
@@ -3248,13 +3366,13 @@ impl App {
             self.handle_doctor_action(ui.ctx(), snap, act);
         }
 
-        ui.add_space(12.0);
+        ui.add_space(22.0);
         self.relays(ui, snap);
 
-        ui.add_space(12.0);
+        ui.add_space(22.0);
         let other = self.b.service_other();
         let missing = self.b.service_missing();
-        section_head(ui, tr("后台服务", "Background Service"), None);
+        set_head(ui, tr("后台服务", "Background Service"), None);
         group(ui, |ui| {
             let installed = b.service_installed();
             let busy = b.busy();
@@ -3346,10 +3464,10 @@ impl App {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(22.0);
         self.vdisplays(ui, snap);
 
-        ui.add_space(12.0);
+        ui.add_space(22.0);
         enum SkillAct {
             Install,
             Update,
@@ -3365,7 +3483,7 @@ impl App {
             crate::term::SkillState::Outdated => tr("已安装（当前程序路径或版本已变更）", "Installed (executable path or version changed)"),
         };
         if !snap.host_only {
-            section_head(ui, tr("AI 集成", "AI Integration"), None);
+            set_head(ui, tr("AI 集成", "AI Integration"), None);
             group(ui, |ui| {
                 Item::new(Lead::Icon(ic::BOT), tr("配置 AI Skills", "Configure AI Skills"))
                     .desc(skill_desc)
@@ -3391,7 +3509,7 @@ impl App {
                         }
                     });
             });
-            ui.add_space(12.0);
+            ui.add_space(22.0);
         }
         if skill_act.is_some() && super::backend::PREVIEW {
             self.b.preview_only();
@@ -3477,7 +3595,7 @@ impl App {
                 }
             }
         };
-        section_head(ui, tr("关于", "About"), None);
+        set_head(ui, tr("关于", "About"), None);
         group(ui, |ui| {
             Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).first(true).show(ui, |ui| match &phase {
                 UpdatePhase::Idle => {
@@ -3518,6 +3636,7 @@ impl App {
                 }
             });
         });
+        ui.spacing_mut().item_spacing = spacing;
     }
 
     fn start_net_check(&self, ctx: &egui::Context, snap: &Snap, public_override: Option<bool>, lan_override: Option<bool>) {
@@ -3979,7 +4098,7 @@ impl App {
 
     /// 设置 → 虚拟屏: SudoVDA driver state, active virtual displays, and local persistent display form.
     fn vdisplays(&mut self, ui: &mut egui::Ui, snap: &Snap) {
-        section_head(ui, tr("虚拟屏", "Virtual Displays"), None);
+        set_head(ui, tr("虚拟屏", "Virtual Displays"), None);
         let vd_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Vdisplay);
         let vd = snap.vdriver.as_ref();
         let status = vd.map_or("not_installed", |v| v.status.as_str());
