@@ -114,8 +114,6 @@ class VideoDecoder(
     private var outputFormatHeight: Int = 0
     private var lastReportedWidth: Int = 0
     private var lastReportedHeight: Int = 0
-    @Volatile private var expectedWide: Boolean? = null
-    @Volatile private var expectedWideDeadlineMs: Long = 0L
     private var ptsUs: Long = 0L
     private var minInputSizeBytes: Int = 1_572_864
     private var lastErrorReportedMs: Long = 0L
@@ -182,26 +180,6 @@ class VideoDecoder(
         notifyFrameQueuedLocked()
     }
 
-    /**
-     * When switching between monitors of opposite orientations (e.g., 2560x1440 <-> 1440x2560),
-     * drop stale in-flight tail frames of the previous orientation so the very next rendered
-     * GPU frame is guaranteed to be the target monitor's clean keyframe.
-     */
-    fun awaitMonitorOrientation(targetWide: Boolean) {
-        executor.execute {
-            expectedWide = targetWide
-            expectedWideDeadlineMs = SystemClock.uptimeMillis() + 750L
-            waitForKeyframe()
-        }
-    }
-
-    fun clearExpectedOrientation() {
-        executor.execute {
-            expectedWide = null
-            expectedWideDeadlineMs = 0L
-        }
-    }
-
     fun attachSurface(surface: Surface) {
         executor.execute {
             if (!surface.isValid) return@execute
@@ -247,8 +225,6 @@ class VideoDecoder(
             outputFormatHeight = 0
             lastReportedWidth = 0
             lastReportedHeight = 0
-            expectedWide = null
-            expectedWideDeadlineMs = 0L
             waitingForKeyframe = true
             ptsUs = 0L
             minInputSizeBytes = 1_572_864
@@ -287,30 +263,7 @@ class VideoDecoder(
         val surface = activeSurface
         if (surface == null || !surface.isValid) return
 
-        val wantWide = expectedWide
-        if (wantWide != null) {
-            val now = SystemClock.uptimeMillis()
-            val frameWide = width >= height
-            if (now < expectedWideDeadlineMs && frameWide != wantWide) {
-                // Drop stale-orientation tail frames from the previous monitor
-                return
-            }
-            if (frameWide == wantWide) {
-                if (!key) {
-                    return
-                }
-                expectedWide = null
-                expectedWideDeadlineMs = 0L
-            } else {
-                // Timeout elapsed; accept whatever orientation host is sending
-                expectedWide = null
-                expectedWideDeadlineMs = 0L
-            }
-        }
-
         val sizeChanged = configuredWidth != width || configuredHeight != height
-        val orientationFlipped = configuredWidth > 0 && configuredHeight > 0 &&
-            ((configuredWidth >= configuredHeight) != (width >= height))
         val canAdaptInPlace = codec != null &&
             configuredCodec == codecType &&
             adaptiveEnabled &&
@@ -330,21 +283,6 @@ class VideoDecoder(
                 return
             }
         } else if (sizeChanged && key) {
-            // Flush queued old-monitor buffers when aspect flips so no stale frame renders
-            // interleaved with the new monitor's first IDR frame.
-            if (orientationFlipped) {
-                val cur = codec
-                if (cur != null) {
-                    pauseOutputLocked()
-                    val flushed = runCatching { cur.flush() }.isSuccess
-                    if (flushed) {
-                        resumeOutputLocked(cur)
-                    } else if (!createCodecLocked(codecType, width, height, surface)) {
-                        waitForKeyframe()
-                        return
-                    }
-                }
-            }
             configuredWidth = width
             configuredHeight = height
         } else if (sizeChanged && !key) {
@@ -701,17 +639,6 @@ class VideoDecoder(
                         stampedH > 0 -> stampedH
                         outputFormatHeight > 0 -> outputFormatHeight
                         else -> configuredHeight
-                    }
-
-                    val wantWide = expectedWide
-                    if (wantWide != null &&
-                        frameW > 0 && frameH > 0 &&
-                        SystemClock.uptimeMillis() < expectedWideDeadlineMs &&
-                        (frameW >= frameH) != wantWide
-                    ) {
-                        // Drop stale-orientation output buffer without rendering to SurfaceTexture
-                        c.releaseOutputBuffer(outIdx, false)
-                        continue
                     }
 
                     // Ensure ledger has exact (frameW, frameH) BEFORE releasing to SurfaceTexture

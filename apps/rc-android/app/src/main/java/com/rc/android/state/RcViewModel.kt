@@ -635,22 +635,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun selectMonitor(index: Int) {
-        val st = _ui.value
-        val targetMon = st.monitors.getOrNull(index)
-        val curMon = st.monitors.getOrNull(st.currentMonitorIndex)
-        if (targetMon != null && targetMon.width > 0 && targetMon.height > 0) {
-            val targetWide = targetMon.width >= targetMon.height
-            val curWide = if (curMon != null && curMon.width > 0 && curMon.height > 0) {
-                curMon.width >= curMon.height
-            } else {
-                st.streamMeta.width >= st.streamMeta.height
-            }
-            if (targetWide != curWide) {
-                decoder.awaitMonitorOrientation(targetWide)
-            } else {
-                decoder.clearExpectedOrientation()
-            }
-        }
         _ui.update { it.copy(currentMonitorIndex = index, activeWindow = null) }
         ioExecutor.execute { RcNative.nativeSelectMonitor(index) }
     }
@@ -658,16 +642,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun focusWindow(window: RunningWindowItem) {
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
-        val targetMon = stNow.monitors.getOrNull(window.monitor)
-        if (targetMon != null && targetMon.width > 0 && targetMon.height > 0) {
-            val targetWide = targetMon.width >= targetMon.height
-            val curWide = stNow.streamMeta.width >= stNow.streamMeta.height
-            if (targetWide != curWide) {
-                decoder.awaitMonitorOrientation(targetWide)
-            } else {
-                decoder.clearExpectedOrientation()
-            }
-        }
         ioExecutor.execute { RcNative.nativeFocusWindow(window.hwnd) }
         _ui.update { st ->
             val nextMonitor = if (window.monitor in st.monitors.indices) {
