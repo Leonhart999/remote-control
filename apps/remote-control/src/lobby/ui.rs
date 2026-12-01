@@ -1442,6 +1442,11 @@ impl host::LobbyApp for App {
         if STYLED_LIGHT.swap(light, std::sync::atomic::Ordering::Relaxed) != light || ctx.theme() != if light { egui::Theme::Light } else { egui::Theme::Dark } {
             apply_theme(&ctx);
         }
+        // The preview's demo states, on keys (the demo's buttons above the window).
+        #[cfg(feature = "preview")]
+        if ctx.input(|i| i.key_pressed(egui::Key::F6)) {
+            self.b.preview_incoming("台式机");
+        }
         let snap = self.b.snap();
         self.host_only = snap.host_only;
         self.take_notices(&snap);

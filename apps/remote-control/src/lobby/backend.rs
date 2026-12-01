@@ -622,6 +622,26 @@ impl Backend {
         self.sh.note(Tone::Info, crate::i18n::tr("预览版不执行这个操作", "The preview does not do this"));
     }
 
+    /// The preview's stand-in for a device asking to control this computer:
+    /// the lobby's banner and the real confirmation popup, its answer only
+    /// shown as a note. Again while it is open: the popup pulses.
+    #[cfg(feature = "preview")]
+    pub fn preview_incoming(&self, name: &str) {
+        if self.sh.snap.lock().unwrap().asking.is_some() {
+            crate::consent::peek();
+            return;
+        }
+        self.sh.snap.lock().unwrap().asking = Some(name.to_string());
+        self.sh.changed();
+        let asking = crate::consent::ask(name, crate::consent::Kind::Trusted, Duration::from_secs(30));
+        let sh = self.sh.clone();
+        let _ = std::thread::Builder::new().name("preview-ask".into()).spawn(move || {
+            let answer = asking.rx.blocking_recv().unwrap_or(crate::consent::Answer::Cancelled);
+            sh.snap.lock().unwrap().asking = None;
+            sh.note(Tone::Info, format!("{}: {answer:?}", crate::i18n::tr("预览：弹窗的回答", "Preview: the popup said")));
+        });
+    }
+
     pub fn snap(&self) -> Snap {
         self.sh.snap.lock().unwrap().clone()
     }

@@ -32,14 +32,8 @@ pub const fn rgb(c: u32) -> COLORREF {
     COLORREF(((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff))
 }
 
-pub const BG: COLORREF = rgb(theme::CHROME);
 pub const TEXT: COLORREF = rgb(theme::TEXT);
 pub const DIM: COLORREF = rgb(theme::DIM);
-pub const ACCENT: COLORREF = rgb(theme::ACCENT);
-pub const ACCENT_HOVER: COLORREF = rgb(theme::ACCENT_HOVER);
-pub const BUTTON_EDGE: COLORREF = rgb(theme::BUTTON_EDGE);
-pub const DANGER_BTN: COLORREF = rgb(theme::DANGER_BTN);
-pub const DANGER_BTN_HOVER: COLORREF = rgb(theme::DANGER_BTN_HOVER);
 
 /// Window units (96 DPI) to pixels.
 pub fn scale(hwnd: HWND) -> impl Fn(i32) -> i32 {
@@ -72,11 +66,7 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn begin(hwnd: HWND, bg: COLORREF) -> Canvas {
-        Canvas::begin_top(hwnd, bg, i32::MAX)
-    }
-
-    /// The same for only the top `height` pixels of the client area.
+    /// Paints the top `height` pixels of the window's client area.
     pub fn begin_top(hwnd: HWND, bg: COLORREF, height: i32) -> Canvas {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
@@ -142,6 +132,17 @@ impl Canvas {
     /// screen, each pixel as opaque as `alpha(x, y)` (0..=1, at the pixel's
     /// centre) says; fully clear pixels let the mouse through.
     pub fn present_layered(&self, hwnd: HWND, x: i32, y: i32, alpha: impl Fn(f32, f32) -> f32) {
+        self.present_layered_with(hwnd, x, y, |x, y, rgb| {
+            let a = alpha(x, y).clamp(0.0, 1.0);
+            (rgb.map(|c| c * a), a)
+        });
+    }
+
+    /// The same with each pixel worked out by `pixel(x, y, rgb)` from the
+    /// buffer's colour (0..=255 each): it gives the colour already multiplied
+    /// by the opacity, and the opacity (0..=1). For layers (a shadow, an
+    /// edge) that are not in the buffer.
+    pub fn present_layered_with(&self, hwnd: HWND, x: i32, y: i32, pixel: impl Fn(f32, f32, [f32; 3]) -> ([f32; 3], f32)) {
         if self.bits.is_null() {
             return;
         }
@@ -151,11 +152,14 @@ impl Canvas {
             for py in 0..h {
                 for px in 0..w {
                     let p = &mut *self.bits.add((py * w + px) as usize);
-                    let a = (alpha(px as f32 + 0.5, py as f32 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u32;
-                    // Premultiplied, as UpdateLayeredWindow wants it.
                     let v = *p;
-                    let ch = |s: u32| ((v >> s & 0xff) * a + 127) / 255;
-                    *p = (a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+                    let rgb = [(v >> 16 & 0xff) as f32, (v >> 8 & 0xff) as f32, (v & 0xff) as f32];
+                    let ([r, g, b], a) = pixel(px as f32 + 0.5, py as f32 + 0.5, rgb);
+                    let a = a.clamp(0.0, 1.0) * 255.0;
+                    // Premultiplied, as UpdateLayeredWindow wants it: no
+                    // channel above the opacity.
+                    let ch = |c: f32| c.clamp(0.0, a).round() as u32;
+                    *p = ((a.round() as u32) << 24) | (ch(r) << 16) | (ch(g) << 8) | ch(b);
                 }
             }
             let blend = BLENDFUNCTION {
@@ -171,13 +175,18 @@ impl Canvas {
 
     /// A Microsoft YaHei UI font `px` pixels high; freed with the canvas.
     pub fn font(&mut self, px: i32, bold: bool) -> HFONT {
+        self.font_weight(px, if bold { 700 } else { 400 })
+    }
+
+    /// The same at a given weight (600: semibold).
+    pub fn font_weight(&mut self, px: i32, weight: i32) -> HFONT {
         let f = unsafe {
             CreateFontW(
                 -px,
                 0,
                 0,
                 0,
-                if bold { 700 } else { 400 },
+                weight,
                 0,
                 0,
                 0,
