@@ -34,9 +34,9 @@ use windows::{
                 EnumWindows, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, GetClassLongPtrW,
                 GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW,
                 GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-                GetWindowPlacement, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible,
+                GetWindowPlacement, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
                 PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SendMessageTimeoutW,
-                SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                SetForegroundWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -182,10 +182,15 @@ pub fn bring_to_front(hwnd_raw: u64) -> bool {
         if !IsWindow(Some(hwnd)).as_bool() {
             return false;
         }
+        // A hung window would block this thread (the control loop waits on it)
+        // until it answers; ShowWindowAsync does not wait either.
+        if IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
         }
 
         let fg = GetForegroundWindow();
@@ -501,7 +506,12 @@ pub fn capture_window_thumb_png(hwnd_raw: u64) -> Option<Vec<u8>> {
     let _ = crate::desktop::follow();
     let hwnd = HWND(hwnd_raw as usize as *mut _);
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        // PrintWindow has the window paint itself: a hung one never returns.
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+        {
             return None;
         }
         let mut wr = RECT::default();

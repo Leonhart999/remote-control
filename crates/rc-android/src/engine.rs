@@ -741,6 +741,8 @@ impl Engine {
     /// service), so the relays have been failing and backing off up to 16 s;
     /// they retry at once too, and the DNS resolver forgets its timeouts.
     pub fn on_foreground(&self) {
+        // Called on a Java thread; `check_relays` spawns for a 只走中转 line's own endpoint.
+        let _guard = self.rt.enter();
         let was_background = self.inner.in_background.swap(false, Ordering::SeqCst);
         self.inner.background_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.audio_runtime.set_away(false);
@@ -2712,6 +2714,10 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
         }
     };
     let mut settled_path: Option<(usize, PathKind)> = None;
+    // The connection this loop dialed. A computer answers hellos only on
+    // connections it accepted, so one it dialed in (`on_hi`) shows the card
+    // but is never used for a hello.
+    let mut own: Option<usize> = None;
 
     loop {
         let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
@@ -2729,7 +2735,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 p.token,
                 p.conn
                     .as_ref()
-                    .filter(|c| c.close_reason().is_none())
+                    .filter(|c| c.close_reason().is_none() && own == Some(c.stable_id()))
                     .cloned(),
             )
         };
@@ -2764,7 +2770,10 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 let ea = net_util::endpoint_addr(id, &addrs, &relays);
                 tracing::info!("dialing {} ({} addresses, {} relays)", id.fmt_short(), addrs.len(), relays.len());
                 match tokio::time::timeout(MEET_TIMEOUT, ep.connect(ea, MEET_ALPN)).await {
-                    Ok(Ok(c)) => c,
+                    Ok(Ok(c)) => {
+                        own = Some(c.stable_id());
+                        c
+                    }
                     r => {
                         match r {
                             Ok(Err(e)) => tracing::info!("{} not reached: {e:#}", id.fmt_short()),
@@ -2774,9 +2783,12 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                             let mut peers = inner.peers.lock().unwrap();
                             match peers.get_mut(&id) {
                                 Some(p) => {
-                                    p.status = PeerStatus::Offline;
-                                    p.rtt_filter.reset();
-                                    p.conn = None;
+                                    // A connection the computer dialed in meanwhile still shows the card.
+                                    if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+                                        p.status = PeerStatus::Offline;
+                                        p.rtt_filter.reset();
+                                        p.conn = None;
+                                    }
                                     p.fails = p.fails.saturating_add(1);
                                     net_util::redial_backoff(p.fails)
                                 }
@@ -2934,7 +2946,9 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                             tracing::info!("meet connection to {} closed: {reason}", id.fmt_short());
                             {
                                 let mut peers = inner.peers.lock().unwrap();
-                                if let Some(p) = peers.get_mut(&id) {
+                                if let Some(p) = peers.get_mut(&id)
+                                    && p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_some())
+                                {
                                     p.conn = None;
                                     p.rtt_filter.reset();
                                     p.status = PeerStatus::Offline;
@@ -3067,8 +3081,10 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     let mut peers = inner.peers.lock().unwrap();
                     match peers.get_mut(&id) {
                         Some(p) => {
-                            p.conn = None;
-                            p.status = PeerStatus::Offline;
+                            if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_some()) {
+                                p.conn = None;
+                                p.status = PeerStatus::Offline;
+                            }
                             p.fails = p.fails.saturating_add(1);
                             net_util::redial_backoff(p.fails)
                         }
