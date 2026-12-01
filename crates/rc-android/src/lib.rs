@@ -10,7 +10,7 @@ mod store;
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use jni::{
@@ -31,9 +31,13 @@ fn get_engine() -> Option<Arc<Engine>> {
     engine_slot().lock().unwrap().clone()
 }
 
+/// One for the process: a recreated ViewModel only swaps the object it calls.
+static CALLBACK: OnceLock<Arc<JniCallback>> = OnceLock::new();
+
 struct JniCallback {
     vm: JavaVM,
-    obj: GlobalRef,
+    /// The current ViewModel's callback object.
+    obj: RwLock<GlobalRef>,
 }
 
 impl JniCallback {
@@ -44,7 +48,9 @@ impl JniCallback {
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else {
             return;
         };
-        let obj = self.obj.as_obj();
+        // Cloned out of the lock, so a callback that leads to `nativeInit` cannot deadlock.
+        let obj = self.obj.read().unwrap().clone();
+        let obj = obj.as_obj();
         // The thread never returns to Java, so the callback's local references
         // are freed with this frame instead.
         let _ = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
@@ -446,20 +452,16 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
     let Ok(global_cb) = env.new_global_ref(callback) else {
         return to_jstring(&mut env, "failed to create global ref");
     };
-    let cb = Arc::new(JniCallback { vm, obj: global_cb });
-
-    if let Some(eng) = get_engine() {
-        eng.replace_callback(cb);
-        return to_jstring(&mut env, "");
-    }
+    let cb = CALLBACK.get_or_init(|| Arc::new(JniCallback { vm, obj: RwLock::new(global_cb.clone()) }));
+    *cb.obj.write().unwrap() = global_cb;
 
     let mut slot = engine_slot().lock().unwrap();
     if let Some(eng) = slot.clone() {
         drop(slot);
-        eng.replace_callback(cb);
+        eng.callback_replaced();
         return to_jstring(&mut env, "");
     }
-    match Engine::start(dir, name, cb) {
+    match Engine::start(dir, name, cb.clone()) {
         Ok(eng) => {
             *slot = Some(Arc::new(eng));
             to_jstring(&mut env, "")

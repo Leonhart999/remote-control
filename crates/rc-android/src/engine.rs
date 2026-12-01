@@ -6,7 +6,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -64,143 +64,6 @@ const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 const FALLBACK_AFTER: Duration = Duration::from_secs(10);
 const FALLBACK_EVERY: Duration = Duration::from_secs(5);
 const GUESTS_RETRY: Duration = Duration::from_secs(30);
-
-/// Hot-swappable callback proxy so recreated Android ViewModels seamlessly take over
-/// notifications from the long-lived native Engine singleton.
-struct DynamicCallback {
-    inner: RwLock<Arc<dyn Callback>>,
-}
-
-impl DynamicCallback {
-    fn new(cb: Arc<dyn Callback>) -> Self {
-        Self {
-            inner: RwLock::new(cb),
-        }
-    }
-
-    fn replace(&self, cb: Arc<dyn Callback>) {
-        let _old = self
-            .inner
-            .write()
-            .ok()
-            .map(|mut guard| std::mem::replace(&mut *guard, cb));
-    }
-
-    fn current(&self) -> Arc<dyn Callback> {
-        self.inner.read().unwrap().clone()
-    }
-}
-
-impl Callback for DynamicCallback {
-    fn on_devices_updated(&self, devices_json: &str) {
-        self.current().on_devices_updated(devices_json);
-    }
-
-    fn on_session_state(&self, state: &str, message: &str) {
-        self.current().on_session_state(state, message);
-    }
-
-    fn on_stream_info(&self, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
-        self.current()
-            .on_stream_info(width, height, encoder, fps, max_kbps);
-    }
-
-    fn on_monitors(&self, monitors_json: &str, current_index: i32) {
-        self.current().on_monitors(monitors_json, current_index);
-    }
-
-    fn on_windows(&self, windows_json: &str) {
-        self.current().on_windows(windows_json);
-    }
-
-    fn on_app_icon(&self, app_key: &str, png: &[u8]) {
-        self.current().on_app_icon(app_key, png);
-    }
-
-    fn on_window_thumb(&self, hwnd: u64, png: &[u8]) {
-        self.current().on_window_thumb(hwnd, png);
-    }
-
-    fn on_stats(&self, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
-        self.current().on_stats(fps, kbps, rtt_ms, path_kind);
-    }
-
-    fn on_hint(&self, code: i32, message: &str) {
-        self.current().on_hint(code, message);
-    }
-
-    fn on_notice(&self, message: &str) {
-        self.current().on_notice(message);
-    }
-
-    fn on_cursor_shape(
-        &self,
-        id: i32,
-        width: i32,
-        height: i32,
-        disp_w: i32,
-        disp_h: i32,
-        hot_x: i32,
-        hot_y: i32,
-        rgba: &[u8],
-    ) {
-        self.current()
-            .on_cursor_shape(id, width, height, disp_w, disp_h, hot_x, hot_y, rgba);
-    }
-
-    fn on_cursor_use(&self, id: i32) {
-        self.current().on_cursor_use(id);
-    }
-
-    fn on_cursor_hidden(&self) {
-        self.current().on_cursor_hidden();
-    }
-
-    fn on_cursor_meta(&self, kind: i32) {
-        self.current().on_cursor_meta(kind);
-    }
-
-    fn on_cursor_pos(&self, visible: bool, x: i32, y: i32) {
-        self.current().on_cursor_pos(visible, x, y);
-    }
-
-    fn on_vdriver_status(&self, status: i32, error: &str) {
-        self.current().on_vdriver_status(status, error);
-    }
-
-    fn on_vdisplay_error(&self, message: &str) {
-        self.current().on_vdisplay_error(message);
-    }
-
-    fn on_vdisplay_pref(&self, pref_json: &str) {
-        self.current().on_vdisplay_pref(pref_json);
-    }
-
-    fn on_audio_state(&self, audio_json: &str) {
-        self.current().on_audio_state(audio_json);
-    }
-
-    fn on_audio_pcm(&self, sample_rate: i32, channels: i32, pcm16: &[u8]) {
-        self.current().on_audio_pcm(sample_rate, channels, pcm16);
-    }
-
-    fn on_route_changed(&self, relay_only: bool) {
-        self.current().on_route_changed(relay_only);
-    }
-
-    fn on_video_frame(
-        &self,
-        codec: i32,
-        key: bool,
-        width: i32,
-        height: i32,
-        host_us: i64,
-        data: &[u8],
-    ) {
-        self.current()
-            .on_video_frame(codec, key, width, height, host_us, data);
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
@@ -559,7 +422,7 @@ struct Inner {
     session: Mutex<Option<ActiveSession>>,
     audio: Mutex<AudioEngineState>,
     audio_runtime: Arc<AudioRuntime>,
-    cb: Arc<DynamicCallback>,
+    cb: Arc<dyn Callback>,
     /// The lobby endpoint was built without IPv6 (`net_util::ipv6_detour`).
     detoured: AtomicBool,
     /// The app is in the background (Android blocks its network unless a
@@ -641,7 +504,7 @@ impl Engine {
             session: Mutex::new(None),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(true, 100)),
-            cb: Arc::new(DynamicCallback::new(cb)),
+            cb,
             detoured: AtomicBool::new(detoured),
             in_background: AtomicBool::new(false),
             background_gen: AtomicU64::new(0),
@@ -670,8 +533,8 @@ impl Engine {
         Ok(Self { rt, inner })
     }
 
-    pub fn replace_callback(&self, cb: Arc<dyn Callback>) {
-        self.inner.cb.replace(cb);
+    /// A recreated ViewModel took over the callback: tell it what it missed.
+    pub fn callback_replaced(&self) {
         emit_devices(&self.inner);
         if self.inner.session.lock().unwrap().is_some()
             && let Ok(json) = serde_json::to_string(&self.inner.audio.lock().unwrap().to_json())
