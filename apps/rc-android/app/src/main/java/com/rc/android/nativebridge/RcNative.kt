@@ -95,8 +95,6 @@ object RcNative {
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
-    external fun nativeSendTouch(id: Int, phase: Int, x: Int, y: Int)
-    external fun nativeSendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int)
     external fun nativeSendPen(
         phase: Int,
         x: Int,

@@ -957,17 +957,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendMouseButton(button, down)
     }
 
-    fun sendTouch(id: Int, phase: Int, normX: Float, normY: Float) {
-        hideHostCursor()
-        val x = (normX.coerceIn(0f, 1f) * 65535f).toInt()
-        val y = (normY.coerceIn(0f, 1f) * 65535f).toInt()
-        RcNative.nativeSendTouch(id, phase, x, y)
-    }
-
-    fun sendTouchpad(phase: Int, dxTenthDp: Int, dyTenthDp: Int, scaleMilli: Int = 1000) {
-        RcNative.nativeSendTouchpad(phase, dxTenthDp, dyTenthDp, scaleMilli)
-    }
-
     fun sendPen(
         phase: Int,
         normX: Float,

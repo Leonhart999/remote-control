@@ -613,8 +613,6 @@ enum InjectCmd {
     Move { display: windows::Win32::Foundation::RECT, x: u16, y: u16 },
     MouseDelta { display: windows::Win32::Foundation::RECT, dx: i16, dy: i16 },
     Button { display: windows::Win32::Foundation::RECT, button: u8, down: bool },
-    Touch { display: windows::Win32::Foundation::RECT, id: u8, phase: u8, x: u16, y: u16 },
-    Touchpad { display: windows::Win32::Foundation::RECT, phase: u8, dx: i16, dy: i16, scale_milli: u16 },
     Pen { display: windows::Win32::Foundation::RECT, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: windows::Win32::Foundation::RECT, delta: i16, horizontal: bool },
     Key { display: windows::Win32::Foundation::RECT, scan: u16, down: bool },
@@ -651,22 +649,7 @@ async fn control_loop(
         let mut inj = Injector::new(init_display);
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
-        loop {
-            // While a finger is held still, wake up to keep the touch contact alive.
-            let cmd = match inj.touch_keepalive_wait() {
-                Some(wait) => match inj_rx.recv_timeout(wait) {
-                    Ok(cmd) => cmd,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        inj.touch_keepalive();
-                        continue;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                },
-                None => match inj_rx.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                },
-            };
+        while let Ok(cmd) = inj_rx.recv() {
             match cmd {
                 InjectCmd::Move { display, x, y } => {
                     inj.set_display(display);
@@ -690,14 +673,6 @@ async fn control_loop(
                         std::thread::sleep(Duration::from_millis(6));
                     }
                     inj.button(button, down);
-                }
-                InjectCmd::Touch { display, id, phase, x, y } => {
-                    inj.set_display(display);
-                    inj.touch(id, phase, x, y);
-                }
-                InjectCmd::Touchpad { display, phase, dx, dy, scale_milli } => {
-                    inj.set_display(display);
-                    inj.touchpad(phase, dx, dy, scale_milli);
                 }
                 InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                     inj.set_display(display);
@@ -766,18 +741,6 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Button { display, button, down });
-                }
-            }
-            Msg::Touch { id, phase, x, y } => {
-                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::Touch { display, id, phase, x, y });
-                }
-            }
-            Msg::Touchpad { phase, dx, dy, scale_milli } => {
-                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    sh.mark_pointer_inject();
-                    let _ = inj_tx.send(InjectCmd::Touchpad { display, phase, dx, dy, scale_milli });
                 }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {

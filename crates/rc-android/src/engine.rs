@@ -1532,23 +1532,6 @@ impl Engine {
         }
     }
 
-    pub fn send_touch(&self, id: u8, phase: u8, x: u16, y: u16) {
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send_input(Msg::Touch { id, phase, x, y });
-        }
-    }
-
-    pub fn send_touchpad(&self, phase: u8, dx: i16, dy: i16, scale_milli: u16) {
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send_input(Msg::Touchpad {
-                phase,
-                dx,
-                dy,
-                scale_milli,
-            });
-        }
-    }
-
     pub fn send_pen(&self, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::Pen {

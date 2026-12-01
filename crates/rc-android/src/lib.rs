@@ -821,44 +821,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouch(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id: jint,
-    phase: jint,
-    x: jint,
-    y: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_touch(
-            id.clamp(0, 9) as u8,
-            phase.clamp(0, 3) as u8,
-            x.clamp(0, 65535) as u16,
-            y.clamp(0, 65535) as u16,
-        );
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouchpad(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    phase: jint,
-    dx: jint,
-    dy: jint,
-    scale_milli: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_touchpad(
-            phase.clamp(0, 5) as u8,
-            dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            scale_milli.clamp(0, u16::MAX as i32) as u16,
-        );
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendPen(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
