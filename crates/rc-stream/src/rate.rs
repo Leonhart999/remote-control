@@ -374,7 +374,12 @@ impl RateController {
             0.0
         };
         let got = (got / (1.0 - loss_comp)).min(sent);
-        let full = got >= PROBE_FULL * sent;
+        // Against what the probe asked for: frames alone may send more (a
+        // 75 Mbps start on a LAN sent 16.6 Mbps for a 4 Mbps first probe),
+        // and a frame still in the pacer at the end counts as sent but lands
+        // after the viewer's window, which read 12.5 got through and cut the
+        // rate to 11 Mbps for 13 s (PETERBOOK, 2026-12-01).
+        let full = got >= PROBE_FULL * sent.min(bps);
         let capped = bps >= 0.999 * self.cfg.max_bps / HEADROOM;
         let before = self.link;
         match self.link {
@@ -1447,5 +1452,16 @@ mod tests {
         c.probing = Some((1, 32.0 * MBPS, t));
         c.on_probe(t, 1, 32.0 * MBPS, 32.0 * MBPS, false);
         assert!((c.bitrate() - 0.8 * HEADROOM * 32.0 * MBPS).abs() < 1.0, "{}", c.bitrate());
+    }
+
+    #[test]
+    fn frames_over_a_first_probe_do_not_read_the_link_low() {
+        let t = Instant::now();
+        let mut c = RateController::new(RateConfig::new(1.5 * MBPS, 75.0 * MBPS), t);
+        let rate = c.bitrate();
+        c.probing = Some((1, 4.0 * MBPS, t));
+        c.on_probe(t, 1, 16.6 * MBPS, 12.5 * MBPS, false);
+        assert!(c.link().is_none(), "{:?}", c.link());
+        assert!(c.bitrate() >= rate, "{} < {rate}", c.bitrate());
     }
 }
