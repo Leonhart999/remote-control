@@ -49,7 +49,7 @@ use iroh_relay::{
 };
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{
-    FuturesUnorderedBounded, MaybeFuture, SinkExt, StreamExt,
+    FuturesUnorderedBounded, SinkExt, StreamExt,
     task::{self, AbortOnDropHandle, JoinError, JoinSet},
     time::{self, Duration, Instant, MissedTickBehavior},
 };
@@ -1688,9 +1688,6 @@ impl RelayActor {
         mut receiver: mpsc::Receiver<RelayActorMessage>,
         mut datagram_send_channel: mpsc::Receiver<RelaySendItem>,
     ) {
-        // When this future is present, it is sending pending datagrams to an
-        // ActiveRelayActor.  We can not process further datagrams during this time.
-        let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
         // rc patch: relays marked `keep` in the relay map always have an actor.
         let mut keep_tick = time::interval(KEEP_CHECK_INTERVAL);
         keep_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1717,22 +1714,12 @@ impl RelayActor {
                     let cancel_token = self.cancel_token.child_token();
                     cancel_token.run_until_cancelled(self.handle_msg(msg)).await;
                 }
-                // Only poll for new datagrams if we are not blocked on sending them.
-                item = datagram_send_channel.recv(), if datagram_send_fut.is_none() => {
+                item = datagram_send_channel.recv() => {
                     let Some(item) = item else {
                         debug!("Datagram send channel dropped, shutting down.");
                         break;
                     };
-                    let token = self.cancel_token.child_token();
-                    if let Some(Some(fut)) = token.run_until_cancelled(
-                        self.try_send_datagram(item)
-                    ).await {
-                        datagram_send_fut.as_mut().set_future(fut);
-                    }
-                }
-                // Only poll this future if it is in use.
-                _ = &mut datagram_send_fut, if datagram_send_fut.is_some() => {
-                    datagram_send_fut.as_mut().set_none();
+                    self.try_send_datagram(item);
                 }
             }
         }
@@ -1760,15 +1747,11 @@ impl RelayActor {
         }
     }
 
-    /// Sends datagrams to the correct [`ActiveRelayActor`], or returns a future.
+    /// Sends datagrams to the correct [`ActiveRelayActor`].
     ///
-    /// If the datagram can not be sent immediately, because the destination channel is
-    /// full, a future is returned that will complete once the datagrams have been sent to
-    /// the [`ActiveRelayActor`].
-    async fn try_send_datagram(
-        &mut self,
-        item: RelaySendItem,
-    ) -> Option<impl Future<Output = ()> + use<>> {
+    /// If that actor's queue is full the datagrams are dropped and noq treats them as
+    /// lost, like the UDP transport does when its socket is not ready.
+    fn try_send_datagram(&mut self, item: RelaySendItem) {
         let url = item.url.clone();
         // remote-control patch (see PATCHES.md): always send over the requested
         // relay URL instead of redirecting through `active_relay_handle_for_endpoint`.
@@ -1778,19 +1761,15 @@ impl RelayActor {
         // the old relay and never connects to the requested relay.
         let handle = self.active_relay_handle(url.clone());
         match handle.datagrams_send_queue.try_send(item) {
-            Ok(()) => None,
+            Ok(()) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 warn!(?url, "Dropped datagram(s): ActiveRelayActor closed.");
-                None
             }
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                let sender = handle.datagrams_send_queue.clone();
-                let fut = async move {
-                    if sender.send(item).await.is_err() {
-                        warn!(?url, "Dropped datagram(s): ActiveRelayActor closed.");
-                    }
-                };
-                Some(fut)
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // remote-control patch (see PATCHES.md): waiting here would stop this
+                // loop, so one relay that is down (its queue only drains every few
+                // seconds) would hold back datagrams to every other relay.
+                trace!(?url, "Dropped datagram(s): ActiveRelayActor queue full.");
             }
         }
     }
