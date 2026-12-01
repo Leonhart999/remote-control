@@ -271,7 +271,6 @@ pub struct HostStats {
     pub kbps: u32,
     /// Per mille of due frames.
     pub skipped_pm: u16,
-    pub shrunk_pm: u16,
     pub frame_rtt_p50_us: u32,
     pub frame_rtt_p95_us: u32,
     /// Screen update to encoded frame.
@@ -741,7 +740,7 @@ impl Msg {
                 w.u8(*reason);
             }
             Msg::Stats(s) => {
-                w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm).u16(s.shrunk_pm);
+                w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm);
                 w.u32(s.frame_rtt_p50_us).u32(s.frame_rtt_p95_us).u32(s.host_p50_us).u32(s.host_p95_us);
                 w.u32(s.encode_p50_us).u32(s.encode_p95_us);
                 w.u8(s.path).u32(s.path_rtt_us).u32(s.rate_kbps).u16(s.size_p50_pct).u16(s.size_max_pct);
@@ -872,7 +871,6 @@ impl Msg {
                 fps: r.u16()?,
                 kbps: r.u32()?,
                 skipped_pm: r.u16()?,
-                shrunk_pm: r.u16()?,
                 frame_rtt_p50_us: r.u32()?,
                 frame_rtt_p95_us: r.u32()?,
                 host_p50_us: r.u32()?,

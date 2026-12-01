@@ -14,7 +14,6 @@ use std::{
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use rc_stream::{
-    budget::{Budget, Frame},
     fec::{FrameEncoder, parity_count},
     pacer,
     rate::{RateConfig, RateController},
@@ -53,26 +52,15 @@ const PROBE_QUIET: Duration = Duration::from_millis(300);
 
 pub enum Plan {
     Skip,
-    /// Encode at `bitrate` bits/s. `chosen` is the rate controller's bitrate,
-    /// `normal` the frame size the encoder's rate gives, and `shrunk` means
-    /// `bitrate` is lowered for this frame only.
-    Encode { chosen: u32, bitrate: u32, normal: usize, shrunk: bool },
+    /// Encode it. `chosen` is the rate controller's bitrate, `normal` the
+    /// frame size the encoder's rate gives.
+    Encode { chosen: u32, normal: usize },
 }
-
-/// Shrinking frames: while up to 1.25 frames are queued, ask the encoder for
-/// a smaller frame instead of skipping. Off by default (host `--shrink`):
-/// neither NVIDIA's nor Intel's Media Foundation encoder makes a single frame
-/// smaller when the bitrate is lowered for that frame only (enc-test,
-/// 2026-11-06), so the shrunk frame came out full size and only lengthened the queue.
-const SHRINKING: Budget = Budget { queue_limit: 1.5, min_share: 0.25 };
-/// Whole frames: send while at most one frame is queued, otherwise skip.
-const WHOLE_FRAMES: Budget = Budget { queue_limit: 2.0, min_share: 1.0 };
 
 #[derive(Default)]
 struct Second {
     sent: u64,
     skipped: u64,
-    shrunk: u64,
     bytes: u64,
     frame_rtt: Vec<f64>,
     host_us: Vec<f64>,
@@ -133,7 +121,7 @@ struct State {
     sec: Second,
     /// Until then the queue is explained by a frame we sent well over its
     /// budget (a key frame, the first frame after a still screen): frames
-    /// skipped or shrunk meanwhile say nothing about the link.
+    /// skipped meanwhile say nothing about the link.
     own_backlog_until: Option<Instant>,
     /// Recent frames' size over the size the rate gives them; a skipped frame
     /// is offered at that share. Frames are 35-60% of it on a desktop (phone
@@ -311,8 +299,8 @@ impl VideoTx {
     /// `encoder_bps`: the bitrate the encoder runs at now; frame sizes are
     /// measured against it, since an encoder that changes its rate only
     /// rarely (`Encoder::rekeys_on_rate_change`) may lag the chosen rate.
-    /// `shrink`: see `SHRINKING`.
-    pub fn plan(&self, encoder_bps: u32, shrink: bool) -> Plan {
+    /// The frame is skipped while more than one frame is queued.
+    pub fn plan(&self, encoder_bps: u32) -> Plan {
         let max_datagram = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
         let mut s = self.st.lock().unwrap();
         let chosen = s.rc.bitrate();
@@ -322,34 +310,21 @@ impl VideoTx {
         let queued = SEND_BUFFER.saturating_sub(self.conn.datagram_send_buffer_space())
             + self.pacer_bytes.load(Ordering::Relaxed);
         s.sec.queued_max = s.sec.queued_max.max(queued);
-        let link_signal = s.own_backlog_until.is_none_or(|t| Instant::now() >= t);
-        let budget = if shrink { SHRINKING } else { WHOLE_FRAMES };
-        match budget.decide(wire_normal, queued) {
-            Frame::Skip => {
-                s.sec.skipped += 1;
-                if link_signal {
-                    s.rc.on_backlog();
-                    let typical = (normal as f64 * s.typical.clamp(MIN_TYPICAL, 1.5)) as u64;
-                    s.rc.on_frame_offered(typical);
-                }
-                Plan::Skip
-            }
-            Frame::Send(n) if n < wire_normal => {
-                s.sec.shrunk += 1;
-                if link_signal {
-                    s.rc.on_backlog();
-                }
-                let bitrate = (bits * n as f64 / wire_normal as f64) as u32;
-                Plan::Encode { chosen: chosen as u32, bitrate, normal, shrunk: true }
-            }
-            Frame::Send(_) => Plan::Encode { chosen: chosen as u32, bitrate: bits as u32, normal, shrunk: false },
+        if queued <= wire_normal {
+            return Plan::Encode { chosen: chosen as u32, normal };
         }
+        s.sec.skipped += 1;
+        if s.own_backlog_until.is_none_or(|t| Instant::now() >= t) {
+            s.rc.on_backlog();
+            let typical = (normal as f64 * s.typical.clamp(MIN_TYPICAL, 1.5)) as u64;
+            s.rc.on_frame_offered(typical);
+        }
+        Plan::Skip
     }
 
     /// Hands an encoded frame (header included) to the network. `budget` is
-    /// the size the encoder was asked for (after any shrinking). Returns the
-    /// frame's number on the wire.
-    pub fn submit(&self, payload: &[u8], normal: usize, budget: usize, shrunk: bool, host_us: u32, encode_us: u32) -> u32 {
+    /// the size the encoder was asked for. Returns the frame's number on the wire.
+    pub fn submit(&self, payload: &[u8], normal: usize, budget: usize, host_us: u32, encode_us: u32) -> u32 {
         if self.paused.load(Ordering::Relaxed) {
             return 0;
         }
@@ -358,7 +333,7 @@ impl VideoTx {
             let mut s = self.st.lock().unwrap();
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
-            s.rc.on_frame_offered(if shrunk { normal } else { payload.len() } as u64);
+            s.rc.on_frame_offered(payload.len() as u64);
             let is_key = crate::proto::FrameHeader::parse(payload).is_some_and(|(h, _)| h.key);
             if payload.len() > budget + budget / 2 {
                 // Time the extra bytes need at the chosen rate, and the
@@ -370,7 +345,7 @@ impl VideoTx {
                 let until = Instant::now() + Duration::from_secs_f64(extra) + PACE_MAX;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(until, |t| t.max(until)));
             }
-            if payload.len() <= 2 * budget && !shrunk && !is_key {
+            if payload.len() <= 2 * budget && !is_key {
                 s.typical = 0.9 * s.typical + 0.1 * payload.len() as f64 / normal.max(1) as f64;
             }
             if is_key {
@@ -434,10 +409,9 @@ impl VideoTx {
             .map(|(b, budget, key)| format!("{}{}/{} KB", if *key { "key " } else { "" }, b / 1000, budget / 1000))
             .collect();
         crate::log!(
-            "tx {} sent {} skipped {} shrunk, rate {:.1} Mbps, link {}, queue max {} KB, window {} KB, BBR estimate {:.1} Mbps, lost pkts {lost}, cc events {events}{}{}",
+            "tx {} sent {} skipped, rate {:.1} Mbps, link {}, queue max {} KB, window {} KB, BBR estimate {:.1} Mbps, lost pkts {lost}, cc events {events}{}{}",
             sec.sent,
             sec.skipped,
-            sec.shrunk,
             rate / 1e6,
             link.map_or("?".to_string(), |l| format!("{:.1}", l / 1e6)),
             sec.queued_max / 1000,
@@ -456,7 +430,6 @@ impl VideoTx {
             fps: sec.sent as u16,
             kbps: (sec.bytes * 8 / 1000) as u32,
             skipped_pm: (sec.skipped * 1000 / due) as u16,
-            shrunk_pm: (sec.shrunk * 1000 / due) as u16,
             frame_rtt_p50_us: (percentile(&sec.frame_rtt, 50.0) * 1000.0) as u32,
             frame_rtt_p95_us: (percentile(&sec.frame_rtt, 95.0) * 1000.0) as u32,
             host_p50_us: percentile(&sec.host_us, 50.0) as u32,

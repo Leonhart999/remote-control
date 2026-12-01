@@ -70,8 +70,6 @@ pub struct PipeConfig {
     /// 0 = encode at the display's size.
     pub max_width: u32,
     pub enc: EncOptions,
-    /// Ask for a smaller single frame instead of skipping (see `video_tx::SHRINKING`).
-    pub shrink: bool,
     /// Encode HEVC if this adapter has a hardware HEVC encoder (the viewer
     /// can decode it); H.264 otherwise or if it fails to start.
     pub hevc: bool,
@@ -1388,8 +1386,7 @@ fn stream(
             continue;
         }
         let expensive = enc.rekeys_on_rate_change || quirks.dies;
-        let shrink = cfg.shrink && !expensive;
-        let Plan::Encode { chosen, bitrate, normal, shrunk } = tx.plan(enc.bitrate, shrink) else {
+        let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
             // Pace to the next frame slot so we don't spin-call tx.plan() while
             // the send buffer drains. A real screen update stays pending: it
             // may be the last one before the screen goes still.
@@ -1406,8 +1403,8 @@ fn stream(
         }
         if enc.rekeys_on_rate_change && !quirks.rekeys {
             quirks.rekeys = true;
-            // Possibly found on a frame shrunk for that frame only: back to
-            // the chosen rate now rather than after the 3 s wait.
+            // Found on a rate change, such as the 2% test below: back to the
+            // chosen rate now rather than after the 3 s wait.
             if should_change(enc.bitrate, chosen, Duration::MAX, false) {
                 enc.set_bitrate(chosen);
             }
@@ -1420,16 +1417,16 @@ fn stream(
             changed_at = Some(Instant::now());
             tried = true;
         } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
-            && should_change(enc.bitrate, if shrunk { bitrate } else { chosen }, last_change.elapsed(), expensive)
+            && should_change(enc.bitrate, chosen, last_change.elapsed(), expensive)
         {
-            let rate = if shrunk { bitrate } else { chosen };
+            let rate = chosen;
             if quirks.dies {
                 // A new encoder starts with a key frame, like a change on an
                 // encoder that rekeys anyway.
                 enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
                 no_output_since = None;
             } else if let Some(top) =
-                enc.max_bitrate().filter(|&top| !shrunk && rate > top && should_change(top, rate, last_change.elapsed(), true))
+                enc.max_bitrate().filter(|&top| rate > top && should_change(top, rate, last_change.elapsed(), true))
             {
                 // QSV goes no higher than the rate it was made with, and one
                 // made mid-session starts at the link's rate then (see above):
@@ -1612,7 +1609,7 @@ fn stream(
         let hevc = enc.format == Codec::Hevc;
         FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us }.write(&mut payload);
         payload.extend_from_slice(&e.data);
-        let f = tx.submit(&payload, normal, budget, shrunk, host_us, encode_us);
+        let f = tx.submit(&payload, normal, budget, host_us, encode_us);
         if crate::trace::on() {
             // The encoder hands frames out in order, one in flight, so the
             // start time belongs to this frame unless it came late (rare).

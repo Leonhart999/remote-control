@@ -73,11 +73,6 @@ pub struct HostArgs {
     /// BBR, which slows to a crawl after a still screen (for comparison).
     #[arg(long, default_value_t = 4.0)]
     pub floor_pacing: f64,
-    /// When frames queue up, ask the encoder for a smaller frame instead of
-    /// skipping one. The NVIDIA and Intel encoders tested ignore such
-    /// single-frame requests, so this is off (for comparison).
-    #[arg(long)]
-    shrink: bool,
     /// Device key file (default: %APPDATA%\remote-control\device.key).
     #[arg(long)]
     pub key: Option<PathBuf>,
@@ -125,7 +120,6 @@ impl HostArgs {
                 yuv444: false,
                 allow_untrusted_hevc: false,
             },
-            shrink: self.shrink,
             hevc: self.codec == "auto",
             viewer444: false,
         }
