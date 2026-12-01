@@ -42,7 +42,6 @@ import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
 import com.rc.android.model.VDRIVER_INSTALLED
-import com.rc.android.model.VDRIVER_NOT_INSTALLED
 import com.rc.android.model.VdisplayPref
 import com.rc.android.model.normalizePhoneDisplaySpec
 import com.rc.android.nativebridge.NativeCallback
@@ -64,7 +63,6 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class RcViewModel : ViewModel(), NativeCallback {
@@ -96,9 +94,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private val audioPlayer = AudioPlayer()
     private val pendingLiveVolume = AtomicInteger(-1)
-    private val liveVolumeScheduled = AtomicBoolean(false)
     private val pendingLiveHostVolume = AtomicInteger(-1)
-    private val liveHostVolumeScheduled = AtomicBoolean(false)
 
     @Volatile
     private var appInForeground = true
@@ -416,33 +412,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         val initFitW = 3840
         val initFitH = 2160
         _ui.update {
-            it.copy(
+            it.withoutSession().copy(
                 layer = AppLayer.Hub,
                 activeDevice = device,
                 sessionPhase = SessionPhase.Connecting,
                 sessionMessage = "正在连接 ${device.name}…",
-                monitors = emptyList(),
-                currentMonitorIndex = 0,
-                windows = emptyList(),
-                activeWindow = null,
-                vdriverStatus = VDRIVER_NOT_INSTALLED,
-                vdriverError = "",
-                vdisplayError = null,
-                vdisplayPref = VdisplayPref(),
                 phoneSpec = phoneSpec,
-                createDisplayOpen = false,
-                createDisplayForNoDisplay = false,
-                noDisplayDismissed = false,
-                appIcons = emptyMap(),
-                windowThumbs = emptyMap(),
-                hintCode = 0,
-                hintMessage = "",
-                hasFirstFrame = false,
-                touchMode = TouchMode.Trackpad,
-                cursorGlyphs = emptyMap(),
-                currentCursorId = 0,
-                cursorVisible = true,
-                cursorMetaKind = 0,
             )
         }
         _liveStats.value = LiveStats()
@@ -524,35 +499,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         pendingLiveVolume.set(-1)
         pendingLiveHostVolume.set(-1)
         ioExecutor.execute { RcNative.nativeDisconnect() }
-        _ui.update {
-            it.copy(
-                layer = AppLayer.Devices,
-                activeDevice = null,
-                sessionPhase = SessionPhase.Idle,
-                sessionMessage = "",
-                monitors = emptyList(),
-                currentMonitorIndex = 0,
-                windows = emptyList(),
-                activeWindow = null,
-                vdriverStatus = VDRIVER_NOT_INSTALLED,
-                vdriverError = "",
-                vdisplayError = null,
-                vdisplayPref = VdisplayPref(),
-                createDisplayOpen = false,
-                createDisplayForNoDisplay = false,
-                noDisplayDismissed = false,
-                appIcons = emptyMap(),
-                windowThumbs = emptyMap(),
-                hintCode = 0,
-                hintMessage = "",
-                hasFirstFrame = false,
-                touchMode = TouchMode.Trackpad,
-                cursorGlyphs = emptyMap(),
-                currentCursorId = 0,
-                cursorVisible = true,
-                cursorMetaKind = 0,
-            )
-        }
+        _ui.update { it.withoutSession() }
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
     }
@@ -716,31 +663,11 @@ class RcViewModel : ViewModel(), NativeCallback {
             audioExecutor.execute { RcNative.nativeSetAudioVolume(v, true) }
         } else {
             pendingLiveVolume.set(v)
-            if (liveVolumeScheduled.compareAndSet(false, true)) {
-                audioExecutor.execute {
-                    try {
-                        while (true) {
-                            val latest = pendingLiveVolume.getAndSet(-1)
-                            if (latest < 0) break
-                            RcNative.nativeSetAudioVolume(latest, false)
-                        }
-                    } finally {
-                        liveVolumeScheduled.set(false)
-                        if (pendingLiveVolume.get() >= 0 && liveVolumeScheduled.compareAndSet(false, true)) {
-                            audioExecutor.execute {
-                                try {
-                                    while (true) {
-                                        val latest = pendingLiveVolume.getAndSet(-1)
-                                        if (latest < 0) break
-                                        RcNative.nativeSetAudioVolume(latest, false)
-                                    }
-                                } finally {
-                                    liveVolumeScheduled.set(false)
-                                }
-                            }
-                        }
-                    }
-                }
+            // One task per drag step on the FIFO executor: it sends the latest value, or
+            // nothing when an earlier task already sent it.
+            audioExecutor.execute {
+                val latest = pendingLiveVolume.getAndSet(-1)
+                if (latest >= 0) RcNative.nativeSetAudioVolume(latest, false)
             }
         }
     }
@@ -762,31 +689,9 @@ class RcViewModel : ViewModel(), NativeCallback {
             audioExecutor.execute { RcNative.nativeSetHostAudioVolume(v, true) }
         } else {
             pendingLiveHostVolume.set(v)
-            if (liveHostVolumeScheduled.compareAndSet(false, true)) {
-                audioExecutor.execute {
-                    try {
-                        while (true) {
-                            val latest = pendingLiveHostVolume.getAndSet(-1)
-                            if (latest < 0) break
-                            RcNative.nativeSetHostAudioVolume(latest, false)
-                        }
-                    } finally {
-                        liveHostVolumeScheduled.set(false)
-                        if (pendingLiveHostVolume.get() >= 0 && liveHostVolumeScheduled.compareAndSet(false, true)) {
-                            audioExecutor.execute {
-                                try {
-                                    while (true) {
-                                        val latest = pendingLiveHostVolume.getAndSet(-1)
-                                        if (latest < 0) break
-                                        RcNative.nativeSetHostAudioVolume(latest, false)
-                                    }
-                                } finally {
-                                    liveHostVolumeScheduled.set(false)
-                                }
-                            }
-                        }
-                    }
-                }
+            audioExecutor.execute {
+                val latest = pendingLiveHostVolume.getAndSet(-1)
+                if (latest >= 0) RcNative.nativeSetHostAudioVolume(latest, false)
             }
         }
     }

@@ -319,4 +319,33 @@ data class RcUiState(
     val customName: String = "",
     val modelName: String = "",
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
-)
+) {
+    /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
+    fun withoutSession(): RcUiState = copy(
+        layer = AppLayer.Devices,
+        activeDevice = null,
+        sessionPhase = SessionPhase.Idle,
+        sessionMessage = "",
+        monitors = emptyList(),
+        currentMonitorIndex = 0,
+        windows = emptyList(),
+        activeWindow = null,
+        vdriverStatus = VDRIVER_NOT_INSTALLED,
+        vdriverError = "",
+        vdisplayError = null,
+        vdisplayPref = VdisplayPref(),
+        createDisplayOpen = false,
+        createDisplayForNoDisplay = false,
+        noDisplayDismissed = false,
+        appIcons = emptyMap(),
+        windowThumbs = emptyMap(),
+        hintCode = 0,
+        hintMessage = "",
+        hasFirstFrame = false,
+        touchMode = TouchMode.Trackpad,
+        cursorGlyphs = emptyMap(),
+        currentCursorId = 0,
+        cursorVisible = true,
+        cursorMetaKind = 0,
+    )
+}
