@@ -21,7 +21,7 @@ use windows::{
         Graphics::{
             Direct3D::{
                 D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D,
-                D3D11_SRV_DIMENSION_TEXTURE2DARRAY, Fxc::D3DCompile, ID3DBlob,
+                D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
             },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
@@ -40,10 +40,10 @@ use windows::{
             },
         },
     },
-    core::{Interface, PCSTR, s},
+    core::{Interface, s},
 };
 
-use crate::{decode::Picture, gpu::Gpu};
+use crate::{decode::Picture, gpu::{Gpu, compile_hlsl}};
 
 const HLSL: &str = r#"
 Texture2DArray<float>  t_y      : register(t0);
@@ -211,27 +211,6 @@ pub struct ToRgb {
 /// would keep its textures alive.
 const UNUSED_DRAWS: u64 = 64;
 
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        if let Err(e) =
-            D3DCompile(HLSL.as_ptr() as *const _, HLSL.len(), PCSTR::null(), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
-        {
-            let msg = errors.map(|b| {
-                let p = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                String::from_utf8_lossy(p).into_owned()
-            });
-            bail!("picture shader: {e} {}", msg.unwrap_or_default());
-        }
-        code.context("no shader code")
-    }
-}
-
-fn bytes(b: &ID3DBlob) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
-}
-
 /// How to sample: exact at 1:1, Catmull-Rom when enlarging or shrinking mildly
 /// (> 0.70, covering windowed/maximized scaling without box-blurring text),
 /// and 2x2 / 4x4 supersampling for stronger downscales to prevent shimmer.
@@ -250,18 +229,18 @@ fn mode(ratio: f64) -> f32 {
 impl ToRgb {
     pub fn new(gpu: &Gpu) -> Result<ToRgb> {
         unsafe {
-            let vs_blob = compile(s!("vs_main"), s!("vs_5_0"))?;
-            let nv12_blob = compile(s!("ps_nv12"), s!("ps_5_0"))?;
-            let ayuv_blob = compile(s!("ps_ayuv"), s!("ps_5_0"))?;
-            let cur_blob = compile(s!("ps_cursor"), s!("ps_5_0"))?;
+            let vs_blob = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"))?;
+            let nv12_blob = compile_hlsl(HLSL, s!("ps_nv12"), s!("ps_5_0"))?;
+            let ayuv_blob = compile_hlsl(HLSL, s!("ps_ayuv"), s!("ps_5_0"))?;
+            let cur_blob = compile_hlsl(HLSL, s!("ps_cursor"), s!("ps_5_0"))?;
             let mut vs = None;
-            gpu.device.CreateVertexShader(bytes(&vs_blob), None, Some(&mut vs)).context("CreateVertexShader")?;
+            gpu.device.CreateVertexShader(&vs_blob, None, Some(&mut vs)).context("CreateVertexShader")?;
             let mut ps_nv12 = None;
-            gpu.device.CreatePixelShader(bytes(&nv12_blob), None, Some(&mut ps_nv12)).context("CreatePixelShader(NV12)")?;
+            gpu.device.CreatePixelShader(&nv12_blob, None, Some(&mut ps_nv12)).context("CreatePixelShader(NV12)")?;
             let mut ps_ayuv = None;
-            gpu.device.CreatePixelShader(bytes(&ayuv_blob), None, Some(&mut ps_ayuv)).context("CreatePixelShader(AYUV)")?;
+            gpu.device.CreatePixelShader(&ayuv_blob, None, Some(&mut ps_ayuv)).context("CreatePixelShader(AYUV)")?;
             let mut ps_cursor = None;
-            gpu.device.CreatePixelShader(bytes(&cur_blob), None, Some(&mut ps_cursor)).context("CreatePixelShader(Cursor)")?;
+            gpu.device.CreatePixelShader(&cur_blob, None, Some(&mut ps_cursor)).context("CreatePixelShader(Cursor)")?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,

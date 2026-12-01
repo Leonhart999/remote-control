@@ -7,10 +7,10 @@
 //! Two lightweight fullscreen-triangle passes (R8 Y plane + R8G8 UV plane) run
 //! in sub-millisecond time on any D3D11 GPU while freeing VEBOX completely.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use windows::{
     Win32::Graphics::{
-        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile, ID3DBlob},
+        Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CULL_NONE, D3D11_FILL_SOLID,
             D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
@@ -25,9 +25,10 @@ use windows::{
     core::{PCSTR, s},
 };
 
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, compile_hlsl};
 
-const HLSL: &str = r#"
+const HLSL: &str = concat!(
+    r#"
 Texture2D<float4> src : register(t0);
 SamplerState smp : register(s0);
 
@@ -49,21 +50,9 @@ VsOut vs_main(uint id : SV_VertexID) {
     o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return o;
 }
-
-float3 hdr_to_srgb(float3 c) {
-    c = max(c, 0.0) * inv_sdr_white;
-    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
-    if (l > 0.85) {
-        float over = l - 0.85;
-        float l_new = 0.85 + 0.15 * (over / (over + 0.15));
-        c *= (l_new / l);
-    }
-    c = saturate(c);
-    float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
-    return lerp(lo, hi, step(0.0031308, c));
-}
-
+"#,
+    crate::hdr::hdr_to_srgb_hlsl!(),
+    r#"
 float ps_y(VsOut i) : SV_Target {
     float3 c = src.Sample(smp, i.uv).rgb;
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
@@ -83,7 +72,7 @@ static const float DEFRINGE_T2 = (6.0 / 255.0) * (6.0 / 255.0);
 float3 load_px(int2 p, int2 dims, bool hdr) {
     p = clamp(p, int2(0, 0), dims - 1);
     float3 c = src.Load(int3(p, 0)).rgb;
-    return hdr ? hdr_to_srgb(c) : c;
+    return hdr ? hdr_to_srgb(c, inv_sdr_white) : c;
 }
 
 float3 defringe_at(float3 ch[7], int j) {
@@ -162,7 +151,7 @@ float2 ps_uv_down(VsOut i) : SV_Target {
 }
 
 float ps_y_hdr(VsOut i) : SV_Target {
-    float3 c = hdr_to_srgb(src.Sample(smp, i.uv).rgb);
+    float3 c = hdr_to_srgb(src.Sample(smp, i.uv).rgb, inv_sdr_white);
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     return (y * 219.0 + 16.0) / 255.0;
 }
@@ -177,7 +166,7 @@ float ps_y_down_hdr(VsOut i) : SV_Target {
         src.Sample(smp, i.uv + float2( step_x, -step_y)).rgb +
         src.Sample(smp, i.uv + float2(-step_x,  step_y)).rgb +
         src.Sample(smp, i.uv + float2( step_x,  step_y)).rgb
-    ));
+    ), inv_sdr_white);
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     return (y * 219.0 + 16.0) / 255.0;
 }
@@ -191,13 +180,14 @@ float2 ps_uv_down_hdr(VsOut i) : SV_Target {
         src.Sample(smp, base + float2( uv_step_x, -uv_step_y)).rgb +
         src.Sample(smp, base + float2(-uv_step_x,  uv_step_y)).rgb +
         src.Sample(smp, base + float2( uv_step_x,  uv_step_y)).rgb
-    ));
+    ), inv_sdr_white);
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     float u = (c.b - y) / 1.8556;
     float v = (c.r - y) / 1.5748;
     return float2((u * 224.0 + 128.0) / 255.0, (v * 224.0 + 128.0) / 255.0);
 }
-"#;
+"#
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -209,47 +199,6 @@ struct Consts {
 }
 
 const _: () = assert!(std::mem::size_of::<Consts>() == 16);
-
-/// The compiled shader: compiled once per process (nine of them took about
-/// 0.23 s on every new picture, e.g. each display switch, 2026-11-28).
-fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-    static CACHE: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
-    let key = unsafe { format!("{}/{}", entry.display(), target.display()) };
-    if let Some((_, code)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == key) {
-        return Ok(code.clone());
-    }
-    let code = compile_now(entry, target)?;
-    let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()) }.to_vec();
-    CACHE.lock().unwrap().push((key, bytes.clone()));
-    Ok(bytes)
-}
-
-fn compile_now(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        if let Err(e) = D3DCompile(
-            HLSL.as_ptr() as *const _,
-            HLSL.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        ) {
-            let msg = errors.map(|b| {
-                let p = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                String::from_utf8_lossy(p).into_owned()
-            });
-            bail!("nv12 shader: {e} {}", msg.unwrap_or_default());
-        }
-        code.context("no shader code")
-    }
-}
 
 pub struct Nv12Views {
     srv: ID3D11ShaderResourceView,
@@ -281,14 +230,14 @@ impl ToNv12 {
     pub fn new_with_hdr(gpu: &Gpu, out: (u32, u32), inv_sdr_white: f32) -> Result<ToNv12> {
         unsafe {
             let create_ps = |entry: PCSTR, label: &str| -> Result<ID3D11PixelShader> {
-                let bytes = compile(entry, s!("ps_5_0"))?;
+                let bytes = compile_hlsl(HLSL, entry, s!("ps_5_0"))?;
                 let mut ps = None;
                 gpu.device
                     .CreatePixelShader(&bytes, None, Some(&mut ps))
                     .with_context(|| format!("CreatePixelShader({label})"))?;
                 ps.with_context(|| format!("no {label}"))
             };
-            let vs_bytes = compile(s!("vs_main"), s!("vs_5_0"))?;
+            let vs_bytes = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"))?;
             let mut vs = None;
             gpu.device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)).context("CreateVertexShader")?;
 
@@ -463,7 +412,7 @@ mod tests {
             (s!("ps_y_down_hdr"), s!("ps_5_0")),
             (s!("ps_uv_down_hdr"), s!("ps_5_0")),
         ] {
-            let blob = compile(entry, target).expect("nv12 HLSL compile failed");
+            let blob = compile_hlsl(HLSL, entry, target).expect("nv12 HLSL compile failed");
             assert!(!blob.is_empty());
         }
     }

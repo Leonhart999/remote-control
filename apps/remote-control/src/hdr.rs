@@ -1,5 +1,5 @@
-//! Display HDR state detection (Windows DisplayConfig) and scRGB -> SDR sRGB
-//! tone mapping shared between the Rust reference path and D3D11 HLSL shaders.
+//! Display HDR state detection (Windows DisplayConfig) and the scRGB -> SDR
+//! sRGB tone map the host's shaders share.
 
 use std::mem::size_of;
 
@@ -18,6 +18,32 @@ use windows::{
     },
     core::Interface,
 };
+
+/// HLSL `hdr_to_srgb(c, inv_sdr_white)`: scRGB (`1.0 = 80 nits`) to SDR sRGB,
+/// for `concat!` into the shaders of `nv12.rs` and `yuv444.rs`, so both use
+/// this one copy. `inv_sdr_white` (`DisplayHdrInfo::inv_sdr_white`) brings
+/// the desktop's SDR white to 1.0; luminance up to 0.85 passes unchanged,
+/// highlights above it roll off smoothly towards 1.0, then the sRGB curve.
+macro_rules! hdr_to_srgb_hlsl {
+    () => {
+        r#"
+float3 hdr_to_srgb(float3 c, float inv_sdr_white) {
+    c = max(c, 0.0) * inv_sdr_white;
+    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    if (l > 0.85) {
+        float over = l - 0.85;
+        float l_new = 0.85 + 0.15 * (over / (over + 0.15));
+        c *= (l_new / l);
+    }
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+"#
+    };
+}
+pub(crate) use hdr_to_srgb_hlsl;
 
 /// Per-display HDR state and SDR white-level scale in scRGB units (`1.0 = 80 nits`).
 #[derive(Clone, Copy, Debug, PartialEq)]
