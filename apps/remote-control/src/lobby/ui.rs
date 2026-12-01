@@ -282,9 +282,14 @@ const TOAST_OUT: f32 = 0.22;
 const TOASTS_MAX: usize = 3;
 /// Width of a popup menu.
 const MENU_WIDTH: f32 = 236.0;
-/// A device row, and where its text starts (past the picture).
+/// A device card, and where its text starts (past the picture: 12 + 36 + 11).
 const ROW_HEIGHT: f32 = 62.0;
-const ROW_TEXT: f32 = 62.0;
+const ROW_TEXT: f32 = 59.0;
+/// The device cards' grid: columns at least this wide, this far apart.
+const DEV_CARD_MIN: f32 = 268.0;
+const DEV_GAP: f32 = 8.0;
+/// Corners of a device card.
+const DEV_RADIUS: f32 = 14.0;
 
 /// The font families besides egui's own.
 const BOLD: &str = "bold";
@@ -302,7 +307,6 @@ mod ic {
     pub const RENAME: char = '\u{E8AC}';
     pub const TERM: char = '\u{E756}';
     pub const CHECK: char = '\u{E73E}';
-    pub const ADD: char = '\u{E8FA}';
     pub const WARN: char = '\u{E7BA}';
     pub const INFO: char = '\u{E946}';
     pub const OK: char = '\u{E930}';
@@ -1086,17 +1090,30 @@ fn section_head(ui: &mut egui::Ui, title: &str, note: Option<&str>) {
     section_head_with(ui, title, note, |_| {});
 }
 
-/// A section's title, with a note after it and optional controls on the right.
+/// A section's title, with a note after it and optional controls on the
+/// right (`.sh`: 6 in from both sides, 9 above what follows).
 fn section_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).font(bold(13.0)));
-        if let Some(n) = note {
-            ui.label(RichText::new(n).size(12.0).color(pal().text2));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), right);
-    });
+    let c = pal();
+    let w = ui.available_width();
+    let top = ui.cursor().min;
+    let mut acts = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_size(top, vec2(w - 6.0, 26.0)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right(&mut acts);
+    let line = if acts.min_rect().width() > 0.0 { 26.0 } else { 19.0 };
+    let cy = top.y + line / 2.0;
+    let p = ui.painter();
+    let g = p.layout_no_wrap(title.to_string(), bold(13.0), c.text);
+    let tw = g.size().x;
+    p.galley(pos2(top.x + 6.0, cy - g.size().y / 2.0), g, c.text);
+    if let Some(n) = note {
+        let g = p.layout_no_wrap(n.to_string(), font(12.0), c.text3);
+        p.galley(pos2(top.x + 6.0 + tw + 8.0, cy - g.size().y / 2.0), g, c.text3);
+    }
+    let gap = (9.0 - ui.spacing().item_spacing.y).max(0.0);
+    ui.allocate_exact_size(vec2(w, line + gap), Sense::hover());
 }
 
 /// The card that holds a section's rows or lines.
@@ -1341,7 +1358,7 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
         );
     }
     match session {
-        Some(SessionInfo { state: SessionState::Connecting, .. }) => return (tr("正在连接…", "Connecting…").into(), pal().text2, true),
+        Some(SessionInfo { state: SessionState::Connecting, .. }) => return (tr("正在连接…", "Connecting…").into(), pal().text3, true),
         Some(SessionInfo { state: SessionState::Waiting, since }) => {
             let left = 30u64.saturating_sub(since.elapsed().as_secs());
             let s = if is_en() {
@@ -1355,16 +1372,16 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
             } else {
                 "等待对方确认".into()
             };
-            return (s, pal().text2, true);
+            return (s, pal().text3, true);
         }
-        Some(SessionInfo { state: SessionState::Connected, .. }) => return (tr("控制中", "Controlling").into(), link(), false),
+        Some(SessionInfo { state: SessionState::Connected, .. }) => return (tr("控制中", "Controlling").into(), pal().green, false),
         Some(SessionInfo { state: SessionState::Paused, .. }) => {
             return (tr("控制中 · 画面暂停", "Controlling · Video paused").into(), pal().amber_text, false);
         }
         None => {}
     }
     if d.ask == Ask::Out {
-        return (tr("等待对方确认", "Waiting for acceptance").into(), pal().text2, true);
+        return (tr("等待对方确认", "Waiting for acceptance").into(), pal().text3, true);
     }
     let via = match d.met.as_str() {
         _ if d.listed => "",
@@ -1385,14 +1402,680 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
             } else {
                 format!("在线 · {:.0} ms{way}", rtt_ms.max(1.0))
             };
-            (label, pal().text2, false)
+            (label, pal().text3, false)
         }
-        Status::Checking => (tr("正在连接…", "Connecting…").into(), pal().text2, true),
-        Status::Offline => (tr("离线", "Offline").into(), pal().text2, false),
+        Status::Checking => (tr("正在连接…", "Connecting…").into(), pal().text3, true),
+        Status::Offline => (tr("离线", "Offline").into(), pal().text3, false),
         Status::Unreachable => (tr("无法连接", "Unable to connect").into(), pal().amber_text, false),
         Status::Refused(r) => (meet::refusal_text(r).into(), pal().amber_text, false),
     };
     (format!("{s}{via}"), color, busy)
+}
+
+// ---- The devices page's drawing helpers: the demo's cards (`lobby7.css` `.group.devs`) ----
+
+/// The demo's `cubic-bezier(x1, y1, x2, y2)` at `t`.
+fn dev_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let at = |a: f32, b: f32, u: f32| 3.0 * (1.0 - u) * (1.0 - u) * u * a + 3.0 * (1.0 - u) * u * u * b + u * u * u;
+    // x(u) only grows (x1 and x2 lie in 0..1): halving finds u.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..22 {
+        let mid = 0.5 * (lo + hi);
+        if at(x1, x2, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    at(y1, y2, 0.5 * (lo + hi))
+}
+
+/// `--ease`.
+fn dev_ease(t: f32) -> f32 {
+    dev_bezier(0.2, 0.8, 0.2, 1.0, t)
+}
+
+/// `--ease-out`.
+fn dev_ease_out(t: f32) -> f32 {
+    dev_bezier(0.16, 1.0, 0.3, 1.0, t)
+}
+
+/// `--spring`: past the end, then back.
+fn dev_spring(t: f32) -> f32 {
+    dev_bezier(0.34, 1.56, 0.64, 1.0, t)
+}
+
+/// `--spring-soft`.
+fn dev_spring_soft(t: f32) -> f32 {
+    dev_bezier(0.25, 1.25, 0.4, 1.0, t)
+}
+
+/// CSS `ease`, what a transition without a timing function uses.
+fn dev_css_ease(t: f32) -> f32 {
+    dev_bezier(0.25, 0.1, 0.25, 1.0, t)
+}
+
+/// CSS `ease-in-out`.
+fn dev_ease_in_out(t: f32) -> f32 {
+    dev_bezier(0.42, 0.0, 0.58, 1.0, t)
+}
+
+#[derive(Clone, Copy)]
+struct DevTween {
+    from: f32,
+    to: f32,
+    t0: f64,
+    dur: f32,
+}
+
+/// A CSS transition of one value: when `target` changes it runs from where
+/// it is to `target` in `dur` seconds along `ease`; turning back before the
+/// end takes only as long as it had gone (CSS's reversing rule).
+fn dev_tween(ctx: &egui::Context, id: Id, target: f32, dur: f32, ease: fn(f32) -> f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let at = |tw: &DevTween| {
+        if tw.dur <= 0.0 {
+            return tw.to;
+        }
+        let p = ((now - tw.t0) as f32 / tw.dur).clamp(0.0, 1.0);
+        tw.from + (tw.to - tw.from) * ease(p)
+    };
+    let mut tw = match ctx.data(|d| d.get_temp::<DevTween>(id)) {
+        Some(tw) => tw,
+        None => {
+            let tw = DevTween { from: target, to: target, t0: now, dur: 0.0 };
+            ctx.data_mut(|d| d.insert_temp(id, tw));
+            tw
+        }
+    };
+    if tw.to != target {
+        let cur = at(&tw);
+        let span = (tw.to - tw.from).abs();
+        let mut dur = dur;
+        if span > 1e-6 && (target - tw.from).abs() < 1e-6 {
+            dur *= ((cur - target).abs() / span).clamp(0.0, 1.0);
+        }
+        tw = DevTween { from: cur, to: target, t0: now, dur };
+        ctx.data_mut(|d| d.insert_temp(id, tw));
+    }
+    if now - tw.t0 < tw.dur as f64 {
+        ctx.request_repaint();
+    }
+    at(&tw)
+}
+
+/// How far (0 to 1, linear) an animation that plays when something appears
+/// has got: `dur` seconds from the first frame `on` held; 0 while it does not.
+fn dev_enter(ctx: &egui::Context, id: Id, on: bool, dur: f32) -> f32 {
+    if !on {
+        ctx.data_mut(|d| d.remove::<f64>(id));
+        return 0.0;
+    }
+    let now = ctx.input(|i| i.time);
+    let t0 = ctx.data_mut(|d| *d.get_temp_mut_or(id, now));
+    let p = ((now - t0) as f32 / dur).clamp(0.0, 1.0);
+    if p < 1.0 {
+        ctx.request_repaint();
+    }
+    p
+}
+
+/// Where the shapes painted from now on start, for [`dev_transform_since`].
+fn dev_mark(ui: &egui::Ui) -> egui::layers::ShapeIdx {
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|g| g.entry(layer).next_idx())
+}
+
+/// Moves and scales what was painted since `start` (CSS `transform`), its
+/// clip with it when `clip` (an `overflow: hidden` box that moves too).
+fn dev_transform_since(ui: &egui::Ui, start: egui::layers::ShapeIdx, t: egui::emath::TSTransform, clip: bool) {
+    if t == egui::emath::TSTransform::IDENTITY {
+        return;
+    }
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        let end = list.next_idx();
+        if clip {
+            list.transform_range(start, end, t);
+        } else {
+            for i in start.0..end.0 {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |s| s.shape.transform(t));
+            }
+        }
+    });
+}
+
+/// Scales by `s` about `c`.
+fn dev_scale_about(c: Pos2, s: f32) -> egui::emath::TSTransform {
+    egui::emath::TSTransform::new(c.to_vec2() * (1.0 - s), s)
+}
+
+/// `a` over `b`, both premultiplied (CSS's layered backgrounds).
+fn dev_over(a: Color32, b: Color32) -> Color32 {
+    let k = 1.0 - a.a() as f32 / 255.0;
+    let mix = |x: u8, y: u8| (x as f32 + y as f32 * k).round().min(255.0) as u8;
+    Color32::from_rgba_premultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
+
+/// CSS `filter: brightness(k)`: on the straight colour, so white stays white.
+fn dev_bright(c: Color32, k: f32) -> Color32 {
+    if k == 1.0 || c.a() == 0 {
+        return c;
+    }
+    let a = c.a() as f32;
+    let f = |v: u8| ((v as f32 / a * k).min(1.0) * a).round() as u8;
+    Color32::from_rgba_premultiplied(f(c.r()), f(c.g()), f(c.b()), c.a())
+}
+
+/// `linear-gradient(deg, stops…)` over `rect` at `q`, CSS angles (0deg up,
+/// clockwise) and gradient line.
+fn dev_linear(rect: Rect, deg: f32, stops: &[(f32, Color32)], q: Pos2) -> Color32 {
+    let a = deg.to_radians();
+    let dir = vec2(a.sin(), -a.cos());
+    let len = (rect.width() * dir.x.abs() + rect.height() * dir.y.abs()).max(1.0);
+    let t = ((q - rect.center()).dot(dir) / len + 0.5).clamp(0.0, 1.0);
+    let i = stops.iter().position(|s| s.0 >= t).unwrap_or(stops.len() - 1).max(1);
+    let (t0, c0) = stops[i - 1];
+    let (t1, c1) = stops[i];
+    c0.lerp_to_gamma(c1, if t1 > t0 { ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) } else { 1.0 })
+}
+
+/// The light under the pointer: `radial-gradient(240px circle at pointer,
+/// sheen, transparent 65%)`.
+fn dev_sheen(at: Option<Pos2>, q: Pos2) -> Color32 {
+    match at {
+        Some(c) => pal().sheen.gamma_multiply((1.0 - q.distance(c) / (240.0 * 0.65)).max(0.0)),
+        None => Color32::TRANSPARENT,
+    }
+}
+
+/// The outline of `rect` with corners of `r`, clockwise from the top left
+/// corner's left end; the same number of points for the same `nh`/`nv`
+/// (points along the edges), so rings of it can be stitched together.
+fn dev_outline(out: &mut Vec<Pos2>, rect: Rect, r: f32, nh: usize, nv: usize) {
+    const K: usize = 8;
+    let r = r.max(0.0).min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let (x0, y0, x1, y1) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let corner = |out: &mut Vec<Pos2>, c: Pos2, a0: f32| {
+        for k in 0..=K {
+            let a = (a0 + 90.0 * k as f32 / K as f32).to_radians();
+            out.push(c + r * vec2(a.cos(), a.sin()));
+        }
+    };
+    let edge = |out: &mut Vec<Pos2>, a: Pos2, b: Pos2, n: usize| {
+        for j in 1..n {
+            out.push(a.lerp(b, j as f32 / n as f32));
+        }
+    };
+    corner(out, pos2(x0 + r, y0 + r), 180.0);
+    edge(out, pos2(x0 + r, y0), pos2(x1 - r, y0), nh);
+    corner(out, pos2(x1 - r, y0 + r), 270.0);
+    edge(out, pos2(x1, y0 + r), pos2(x1, y1 - r), nv);
+    corner(out, pos2(x1 - r, y1 - r), 0.0);
+    edge(out, pos2(x1 - r, y1), pos2(x0 + r, y1), nh);
+    corner(out, pos2(x0 + r, y1 - r), 90.0);
+    edge(out, pos2(x0, y1 - r), pos2(x0, y0 + r), nv);
+}
+
+/// Rings of `n` points each, one after the other in `mesh`: triangles between neighbours.
+fn dev_stitch(mesh: &mut egui::Mesh, rings: usize, n: usize) {
+    for i in 0..rings.saturating_sub(1) {
+        for j in 0..n {
+            let a = (i * n + j) as u32;
+            let b = (i * n + (j + 1) % n) as u32;
+            let n = n as u32;
+            mesh.add_triangle(a, b, a + n);
+            mesh.add_triangle(b, b + n, a + n);
+        }
+    }
+}
+
+fn dev_ring_counts(rect: Rect) -> (usize, usize) {
+    (((rect.width() / 10.0).ceil() as usize).max(1), ((rect.height() / 10.0).ceil() as usize).max(1))
+}
+
+/// A rounded rect filled with `color(pos)` (premultiplied), anti-aliased:
+/// gradients and the light under the pointer, which `rect_filled` cannot do.
+fn dev_fill(p: &egui::Painter, rect: Rect, r: f32, color: impl Fn(Pos2) -> Color32) {
+    let aa = 0.5 / p.pixels_per_point();
+    let half = 0.5 * rect.width().min(rect.height());
+    let (nh, nv) = dev_ring_counts(rect);
+    let mut insets = vec![-aa, aa];
+    insets.extend([2.0, 4.0, 7.0, 11.0, 16.0, 22.0, 30.0, 40.0].into_iter().filter(|d| *d < half));
+    insets.push(half);
+    let mut mesh = egui::Mesh::default();
+    let mut pts = Vec::new();
+    for (i, d) in insets.iter().enumerate() {
+        pts.clear();
+        dev_outline(&mut pts, rect.shrink(*d), r - d, nh, nv);
+        for &q in &pts {
+            mesh.colored_vertex(q, if i == 0 { Color32::TRANSPARENT } else { color(q) });
+        }
+    }
+    dev_stitch(&mut mesh, insets.len(), pts.len());
+    p.add(mesh);
+}
+
+/// erf, to within 1.5e-7 (Abramowitz and Stegun 7.1.26).
+fn dev_erf(x: f32) -> f32 {
+    let s = x.signum();
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_8) * t - 0.284_496_74) * t + 0.254_829_6) * t * (-x * x).exp();
+    s * y
+}
+
+/// How much of a rounded rect blurred by a Gaussian of `sigma` covers `q`.
+fn dev_cover(q: Pos2, rect: Rect, r: f32, sigma: f32) -> f32 {
+    let k = std::f32::consts::FRAC_1_SQRT_2 / sigma.max(0.01);
+    let axis = |v: f32, a: f32, b: f32| 0.5 * (dev_erf((v - a) * k) - dev_erf((v - b) * k));
+    let boxed = axis(q.x, rect.left(), rect.right()) * axis(q.y, rect.top(), rect.bottom());
+    let r = r.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.0);
+    let h = (rect.size() / 2.0 - Vec2::splat(r)).max(Vec2::ZERO);
+    let d = (q - rect.center()).abs() - h;
+    let sd = vec2(d.x.max(0.0), d.y.max(0.0)).length() + d.x.max(d.y).min(0.0) - r;
+    boxed.min(0.5 * (1.0 - dev_erf(sd * k)))
+}
+
+/// CSS `box-shadow: 0 dy blur spread color` around a rounded rect, outside
+/// it only, as CSS paints it: nothing shows through a see-through card.
+fn dev_shadow(p: &egui::Painter, rect: Rect, r: f32, dy: f32, blur: f32, spread: f32, color: Color32) {
+    let sigma = (blur / 2.0).max(0.01);
+    let shape = rect.translate(vec2(0.0, dy)).expand(spread);
+    let shape_r = (r + spread).max(0.0);
+    let reach = 1.5 * blur + dy.abs() + spread.max(0.0) + 1.0;
+    let aa = 0.5 / p.pixels_per_point();
+    let (nh, nv) = dev_ring_counts(rect);
+    let mut outs = vec![-aa];
+    outs.extend([1.0, 2.5, 4.5, 7.0, 10.0, 14.0, 19.0, 25.0, 32.0, 40.0, 50.0, 62.0].into_iter().filter(|e| *e < reach));
+    outs.push(reach);
+    let mut mesh = egui::Mesh::default();
+    let mut pts = Vec::new();
+    for e in &outs {
+        pts.clear();
+        dev_outline(&mut pts, rect.expand(*e), r + e, nh, nv);
+        for &q in &pts {
+            mesh.colored_vertex(q, color.gamma_multiply(dev_cover(q, shape, shape_r, sigma)));
+        }
+    }
+    dev_stitch(&mut mesh, outs.len(), pts.len());
+    p.add(mesh);
+}
+
+/// CSS `box-shadow: inset 0 dy blur color`: the inside darkened where the
+/// box, moved by `dy` and blurred, does not reach.
+fn dev_inset_shadow(p: &egui::Painter, rect: Rect, r: f32, dy: f32, blur: f32, color: Color32) {
+    let hole = rect.translate(vec2(0.0, dy));
+    dev_fill(p, rect, r, |q| color.gamma_multiply(1.0 - dev_cover(q, hole, r, blur / 2.0)));
+}
+
+/// CSS `box-shadow: inset 0 1px 0 color` (top, or `inset 0 -1px 0` at the
+/// bottom): a hairline along the inside edge that thins down the corners.
+fn dev_edge_light(p: &egui::Painter, rect: Rect, r: f32, color: Color32, top: bool) {
+    let r = r.min(rect.height() / 2.0).min(rect.width() / 2.0);
+    let mut pts = Vec::new();
+    let corners = if top {
+        [(pos2(rect.left() + r, rect.top() + r), 180.0), (pos2(rect.right() - r, rect.top() + r), 270.0)]
+    } else {
+        [(pos2(rect.right() - r, rect.bottom() - r), 0.0), (pos2(rect.left() + r, rect.bottom() - r), 90.0)]
+    };
+    for (c, a0) in corners {
+        for k in 0..=8 {
+            let a = (a0 + 90.0 * k as f32 / 8.0f32).to_radians();
+            pts.push(c + r * vec2(a.cos(), a.sin()));
+        }
+    }
+    let dy = if top { 1.0 } else { -1.0 };
+    let mut mesh = egui::Mesh::default();
+    for &q in &pts {
+        mesh.colored_vertex(q, color);
+        mesh.colored_vertex(q + vec2(0.0, dy), color);
+    }
+    for i in 0..pts.len() as u32 - 1 {
+        let a = 2 * i;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
+    }
+    p.add(mesh);
+}
+
+/// `--sh-sm`: the shadow under cards, (dy, blur, spread, colour).
+fn dev_sh_sm() -> (f32, f32, f32, Color32) {
+    if theme::light() { (6.0, 16.0, -8.0, pal().shadow) } else { (6.0, 18.0, -6.0, pal().shadow) }
+}
+
+/// `--sh-md`: popups, two shadows.
+fn dev_sh_md() -> [(f32, f32, f32, Color32); 2] {
+    if theme::light() {
+        [(18.0, 44.0, -10.0, rgba(0x282c36, 0.26)), (3.0, 10.0, 0.0, rgba(0x282c36, 0.07))]
+    } else {
+        [(18.0, 48.0, -8.0, rgba(0x000000, 0.6)), (4.0, 14.0, 0.0, rgba(0x000000, 0.25))]
+    }
+}
+
+/// The demo keeps its blue for the field with the focus and its 添加
+/// (`--accent`, `--accent-text`); its tints are neutral (`--accent-tint`, `-2`, `--accent-glow`).
+fn dev_blue() -> Color32 {
+    if theme::light() { hex(0x007aff) } else { hex(0x0a84ff) }
+}
+
+fn dev_blue_text() -> Color32 {
+    if theme::light() { hex(0x0066d6) } else { hex(0x6cb6ff) }
+}
+
+fn dev_tint(strong: bool) -> Color32 {
+    match (theme::light(), strong) {
+        (true, false) => rgba(0x000000, 0.06),
+        (true, true) => rgba(0x000000, 0.10),
+        (false, false) => rgba(0xffffff, 0.10),
+        (false, true) => rgba(0xffffff, 0.16),
+    }
+}
+
+fn dev_glow() -> Color32 {
+    if theme::light() { rgba(0x000000, 0.18) } else { rgba(0xffffff, 0.22) }
+}
+
+/// The icon `c` centred on `at`, turned by `angle` (radians, clockwise).
+fn dev_glyph(p: &egui::Painter, at: Pos2, c: char, size: f32, color: Color32, angle: f32) {
+    let g = p.layout_no_wrap(c.to_string(), FontId::new(size, FontFamily::Name(ICONS.into())), color);
+    let pos = at - g.size() / 2.0;
+    p.add(egui::epaint::TextShape::new(pos, g, color).with_angle_and_anchor(angle, Align2::CENTER_CENTER));
+}
+
+/// `text` in one line at `size`, bold or not (the demo's 550 and up are bold).
+fn dev_text(ui: &egui::Ui, text: &str, size: f32, strong: bool, color: Color32) -> Arc<Galley> {
+    ui.painter().layout_no_wrap(text.to_string(), if strong { bold(size) } else { font(size) }, color)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DevLook {
+    /// `button`: a glass fill with a rim.
+    Normal,
+    /// `button.ghost`: no fill until the pointer is on it.
+    Ghost,
+    /// `button.primary`.
+    Primary,
+    /// `button.soft`: a tint and blue text (添加).
+    Soft,
+    /// `.copied`: green.
+    Copied,
+}
+
+/// A button in the demo's sizes for this page (28 high on cards, 38 in the
+/// head), which `Btn` does not come in.
+struct DevBtn<'a> {
+    text: &'a str,
+    icon: Option<char>,
+    look: DevLook,
+    h: f32,
+    size: f32,
+    pad: f32,
+    /// Corners; a pill when `None`.
+    radius: Option<f32>,
+    enabled: bool,
+    name: Option<String>,
+}
+
+impl<'a> DevBtn<'a> {
+    fn new(text: &'a str, look: DevLook, h: f32, size: f32, pad: f32) -> Self {
+        DevBtn { text, icon: None, look, h, size, pad, radius: None, enabled: true, name: None }
+    }
+
+    fn icon(mut self, c: char) -> Self {
+        self.icon = Some(c);
+        self
+    }
+
+    fn radius(mut self, r: f32) -> Self {
+        self.radius = Some(r);
+        self
+    }
+
+    fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+
+    fn name(mut self, name: String) -> Self {
+        self.name = Some(name);
+        self
+    }
+
+    fn width(&self, ui: &egui::Ui) -> f32 {
+        let tw = dev_text(ui, self.text, self.size, true, Color32::PLACEHOLDER).size().x;
+        tw + if self.icon.is_some() { 14.0 + 6.0 } else { 0.0 } + 2.0 * self.pad
+    }
+
+    /// Draws it with its right edge at `right`, centred on `cy`.
+    fn show_at(&self, ui: &mut egui::Ui, id: Id, right: f32, cy: f32) -> egui::Response {
+        let w = self.width(ui);
+        let rect = Rect::from_min_size(pos2(right - w, cy - self.h / 2.0), vec2(w, self.h));
+        self.show_in(ui, id, rect)
+    }
+
+    fn show_in(&self, ui: &mut egui::Ui, id: Id, rect: Rect) -> egui::Response {
+        let on = self.enabled;
+        let r = ui.interact(rect, id, if on { Sense::click() } else { Sense::hover() });
+        let name = self.name.clone().unwrap_or_else(|| self.text.to_string());
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, &name));
+        let ctx = ui.ctx().clone();
+        let hot = on && r.hovered();
+        let down = on && r.is_pointer_button_down_on();
+        let ht = dev_tween(&ctx, id.with("hot"), hot as u8 as f32, 0.2, dev_ease);
+        let st = dev_tween(&ctx, id.with("glow"), hot as u8 as f32, 0.25, dev_ease);
+        // `:active` shrinks it in 0.1 s; it springs back in 0.45 s.
+        let scale = dev_tween(&ctx, id.with("down"), if down { 0.93 } else { 1.0 }, if down { 0.1 } else { 0.45 }, dev_spring);
+        let start = dev_mark(ui);
+        let p = ui.painter().clone();
+        let c = pal();
+        let fade = if on { 1.0 } else { 0.42 };
+        let rad = self.radius.unwrap_or(rect.height() / 2.0);
+        let fg = match self.look {
+            DevLook::Normal => {
+                p.rect_filled(rect, rad, c.fill.lerp_to_gamma(c.fill_hover, ht).gamma_multiply(fade));
+                p.rect_stroke(rect, rad, Stroke::new(1.0, c.stroke.gamma_multiply(fade)), StrokeKind::Inside);
+                dev_edge_light(&p, rect, rad, c.btn_rim.gamma_multiply(fade), true);
+                c.text
+            }
+            DevLook::Ghost => {
+                if ht > 0.0 {
+                    p.rect_filled(rect, rad, c.fill.gamma_multiply(ht * fade));
+                }
+                c.text2.lerp_to_gamma(c.text, ht)
+            }
+            DevLook::Primary => {
+                let (dy, blur) = (8.0 + 2.0 * st, 18.0 + 6.0 * st);
+                dev_shadow(&p, rect, rad, dy, blur, -6.0, dev_glow().gamma_multiply(fade));
+                let k = 1.0 + 0.06 * ht;
+                let (hi, lo) = (dev_bright(c.btn_primary, k), dev_bright(c.btn_primary_lo, k));
+                if hi == lo {
+                    p.rect_filled(rect, rad, hi.gamma_multiply(fade));
+                } else {
+                    dev_fill(&p, rect, rad, |q| dev_linear(rect, 180.0, &[(0.0, hi), (1.0, lo)], q).gamma_multiply(fade));
+                }
+                dev_edge_light(&p, rect, rad, rgba(0xffffff, 0.38 + 0.07 * st).gamma_multiply(fade), true);
+                dev_edge_light(&p, rect, rad, rgba(0x000000, 0.12).gamma_multiply(fade), false);
+                c.on_accent
+            }
+            DevLook::Soft => {
+                p.rect_filled(rect, rad, dev_tint(false).lerp_to_gamma(dev_tint(true), ht).gamma_multiply(fade));
+                dev_edge_light(&p, rect, rad, c.btn_rim.gamma_multiply(fade), true);
+                dev_blue_text()
+            }
+            DevLook::Copied => {
+                p.rect_filled(rect, rad, c.green_tint);
+                p.rect_stroke(rect, rad, Stroke::new(1.0, c.green_tint), StrokeKind::Inside);
+                c.green
+            }
+        };
+        let fg = fg.gamma_multiply(fade);
+        let g = dev_text(ui, self.text, self.size, true, fg);
+        let icon_w = if self.icon.is_some() { 20.0 } else { 0.0 };
+        let mut x = rect.center().x - (icon_w + g.size().x) / 2.0;
+        if let Some(ch) = self.icon {
+            let at = pos2(x + 7.0, rect.center().y);
+            // `.copied svg.ic`: the tick pops in, turning, 0.4 s `--spring`.
+            let copied = self.look == DevLook::Copied;
+            let pop = if copied { dev_spring(dev_enter(&ctx, id.with("pop"), true, 0.4)) } else { 1.0 };
+            if !copied {
+                dev_enter(&ctx, id.with("pop"), false, 0.4);
+            }
+            let mark = dev_mark(ui);
+            dev_glyph(&p, at, ch, 14.0, fg.gamma_multiply(pop.clamp(0.0, 1.0)), (-30.0f32 * (1.0 - pop)).to_radians());
+            dev_transform_since(ui, mark, dev_scale_about(at, 0.3 + 0.7 * pop), false);
+            x += icon_w;
+        }
+        p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, fg);
+        dev_transform_since(ui, start, dev_scale_about(rect.center(), scale), false);
+        if on { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
+    }
+}
+
+/// `.dot`: a device's status, 10 across in a ring of `--dot-ring`; `glow`
+/// its colour's halo (`0 0 8px`); `pulse` the ring of one being controlled
+/// (`ring-green 1.8s`).
+fn dev_dot(ui: &egui::Ui, at: Pos2, color: Color32, glow: bool, pulse: bool) {
+    let p = ui.painter();
+    if glow {
+        dev_shadow(p, Rect::from_center_size(at, Vec2::splat(10.0)), 5.0, 0.0, 8.0, 0.0, color);
+    }
+    if pulse {
+        let phase = ((ui.input(|i| i.time) / 1.8).fract()) as f32;
+        let k = if phase < 0.5 { dev_ease_in_out(phase * 2.0) } else { 1.0 - dev_ease_in_out(phase * 2.0 - 1.0) };
+        p.circle_filled(at, 5.0 + 2.5 + 4.5 * k, rgba(0x30d158, 0.5 * (1.0 - k)));
+        ui.ctx().request_repaint();
+    }
+    p.circle_filled(at, 7.5, pal().dot_ring);
+    p.circle_filled(at, 5.0, color);
+}
+
+/// `.spin` before a card's second line: 13 across, a 2px track of
+/// `--accent-tint-2` with a quarter of `--accent-text`, 0.7 s a turn.
+fn dev_spin(ui: &egui::Ui, at: Pos2) {
+    let p = ui.painter();
+    p.circle_stroke(at, 5.5, Stroke::new(2.0, dev_tint(true)));
+    let start = (ui.input(|i| i.time) / 0.7).fract() as f32 * std::f32::consts::TAU - 0.75 * std::f32::consts::PI;
+    let points = (0..=10)
+        .map(|k| {
+            let a = start + k as f32 / 10.0 * std::f32::consts::FRAC_PI_2;
+            at + 5.5 * vec2(a.cos(), a.sin())
+        })
+        .collect();
+    p.add(egui::Shape::line(points, Stroke::new(2.0, dev_blue_text())));
+    ui.ctx().request_repaint();
+}
+
+/// `.tip-box` of 复制本机连接码: under the button's right end once the
+/// pointer has rested on it 0.35 s, dropping in (`--spring`).
+fn dev_copy_tip(ctx: &egui::Context, r: &egui::Response) {
+    let id = Id::new("dev-copy-tip");
+    let now = ctx.input(|i| i.time);
+    let on = if r.hovered() {
+        let t0 = ctx.data_mut(|d| *d.get_temp_mut_or(id.with("t0"), now));
+        let wait = 0.35 - (now - t0);
+        if wait > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        wait <= 0.0
+    } else {
+        ctx.data_mut(|d| d.remove::<f64>(id.with("t0")));
+        false
+    };
+    let o = dev_tween(ctx, id.with("o"), on as u8 as f32, 0.18, dev_css_ease);
+    let s = dev_tween(ctx, id.with("s"), on as u8 as f32, 0.35, dev_spring);
+    if o <= 0.0 {
+        return;
+    }
+    let c = pal();
+    let text = tr(
+        "一次性有效（1 小时），对方连入时会弹窗等你允许",
+        "Single-use (valid 1 hr); prompts for approval when peer connects",
+    );
+    let anchor = pos2(r.rect.right(), r.rect.bottom() + 8.0);
+    egui::Area::new(id).order(Order::Tooltip).fixed_pos(anchor).interactable(false).show(ctx, |ui| {
+        ui.multiply_opacity(o.clamp(0.0, 1.0));
+        let g = ui.painter().layout_no_wrap(text.to_string(), font(12.0), c.text);
+        let size = g.size() + vec2(22.0, 14.0);
+        let tip = Rect::from_min_size(anchor - vec2(size.x, 0.0), size);
+        let mark = dev_mark(ui);
+        let p = ui.painter().clone().with_clip_rect(ctx.content_rect());
+        for (dy, blur, spread, col) in dev_sh_md().into_iter().rev() {
+            dev_shadow(&p, tip, 10.0, dy, blur, spread, col);
+        }
+        p.rect_filled(tip, 10.0, c.pop);
+        p.rect_stroke(tip, 10.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+        p.galley(tip.min + vec2(11.0, 7.0), g, c.text);
+        let t = egui::emath::TSTransform::from_translation(vec2(0.0, -6.0 * (1.0 - s))) * dev_scale_about(anchor, 0.96 + 0.04 * s);
+        dev_transform_since(ui, mark, t, false);
+    });
+}
+
+/// A banner of the devices page: in place at once while it holds, sliding
+/// down into it (`slide-down .4s --spring-soft`); gone at once after, as
+/// in the demo.
+fn dev_reveal(ui: &mut egui::Ui, id: Id, open: bool, gap: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let e = dev_enter(ui.ctx(), id, open, 0.4);
+    if !open {
+        return;
+    }
+    let k = dev_spring_soft(e);
+    let w = ui.available_width();
+    let mut child = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(ui.cursor().min, vec2(w, f32::INFINITY))));
+    child.multiply_opacity(k.clamp(0.0, 1.0));
+    let mark = dev_mark(&child);
+    add(&mut child);
+    dev_transform_since(&child, mark, egui::emath::TSTransform::from_translation(vec2(0.0, -8.0 * (1.0 - k))), false);
+    let h = child.min_rect().height();
+    ui.allocate_space(vec2(w, h + gap));
+}
+
+/// `.banner.quiet`: someone asks to control this computer; the consent
+/// window does the asking, 查看 brings it up. True when 查看 was clicked.
+fn dev_quiet_banner(ui: &mut egui::Ui, name: &str) -> bool {
+    let c = pal();
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 44.0));
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 10.0, c.card);
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+    p.circle_filled(pos2(rect.left() + 14.0 + 3.5, rect.center().y), 3.5, c.amber);
+    let r = DevBtn::new(tr("查看", "Show"), DevLook::Ghost, 30.0, 12.5, 12.0).radius(7.0).show_at(
+        ui,
+        Id::new("dev-quiet-show"),
+        rect.right() - 6.0,
+        rect.center().y,
+    );
+    let tx = rect.left() + 14.0 + 7.0 + 12.0;
+    let mut job = LayoutJob::default();
+    let strong = TextFormat { font_id: bold(13.0), color: c.text, ..Default::default() };
+    let plain = TextFormat { font_id: font(13.0), color: c.text2, ..Default::default() };
+    job.append(name, 0.0, strong);
+    job.append(tr(" 正在请求控制本机", " wants to control this PC"), 0.0, plain);
+    job.wrap.max_width = (r.rect.left() - 12.0 - tx).max(20.0);
+    job.wrap.max_rows = 1;
+    let g = ui.painter().layout_job(job);
+    p.galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, c.text2);
+    ui.advance_cursor_after_rect(rect);
+    r.clicked()
+}
+
+/// Brings the consent window (`consent.rs`) to the front, where it may be covered.
+fn dev_show_consent() {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_SHOW, SetForegroundWindow, ShowWindow};
+    // SAFETY: plain window lookups with constant strings.
+    unsafe {
+        if let Ok(h) = FindWindowW(windows::core::w!("remote-control-consent"), windows::core::PCWSTR::null()) {
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = SetForegroundWindow(h);
+        }
+    }
 }
 
 fn tone_look(t: Tone) -> (char, Color32) {
@@ -1662,18 +2345,20 @@ impl App {
         }
     }
 
+    /// How bright the card that was just added or moved still is
+    /// (`card-flash .9s --ease`: from `brightness(1.3)` back to 1), 1 to 0.
     fn dev_highlight(&mut self, ctx: &egui::Context, id: EndpointId) -> f32 {
         let Some((hid, at)) = self.highlight_dev else { return 0.0 };
         if hid != id {
             return 0.0;
         }
-        let p = at.elapsed().as_secs_f32() / 1.1;
+        let p = at.elapsed().as_secs_f32() / 0.9;
         if p >= 1.0 {
             self.highlight_dev = None;
             0.0
         } else {
             ctx.request_repaint();
-            1.0 - easing::cubic_out(p)
+            1.0 - dev_ease(p)
         }
     }
 
@@ -1915,20 +2600,21 @@ impl App {
     /// What is going on now, above the device list; each banner folds away
     /// when it no longer holds.
     fn banners(&mut self, ui: &mut egui::Ui, snap: &Snap) {
-        const GAP: f32 = 10.0;
+        // `.banner { margin-bottom: 20px }`.
+        const GAP: f32 = 20.0;
         let trouble = self.b.trouble();
         if let Some(t) = &trouble {
             self.cards.trouble = t.clone();
         }
         let text = self.cards.trouble.clone();
-        reveal(ui, Id::new("card-trouble"), trouble.is_some(), GAP, |ui| banner(ui, Tint::Blue, Lead::Spin, &text, |_| {}));
+        dev_reveal(ui, Id::new("card-trouble"), trouble.is_some(), GAP, |ui| banner(ui, Tint::Blue, Lead::Spin, &text, |_| {}));
 
         let busy = self.b.busy();
         if let Some(t) = &busy {
             self.cards.busy = t.clone();
         }
         let text = self.cards.busy.clone();
-        reveal(ui, Id::new("card-busy"), busy.is_some(), GAP, |ui| banner(ui, Tint::Blue, Lead::Spin, &text, |_| {}));
+        dev_reveal(ui, Id::new("card-busy"), busy.is_some(), GAP, |ui| banner(ui, Tint::Blue, Lead::Spin, &text, |_| {}));
 
         if let Some(n) = &snap.hosting {
             self.cards.hosting = if is_en() {
@@ -1939,7 +2625,7 @@ impl App {
         }
         let text = self.cards.hosting.clone();
         let b = self.b.clone();
-        reveal(ui, Id::new("card-hosting"), snap.hosting.is_some(), GAP, |ui| {
+        dev_reveal(ui, Id::new("card-hosting"), snap.hosting.is_some(), GAP, |ui| {
             banner(ui, Tint::Red, Lead::Icon(ic::DESKTOP), &text, |ui| {
                 if Btn::new(tr("断开", "Disconnect")).look(Look::Danger).show(ui).clicked() {
                     b.act("disconnect");
@@ -1948,20 +2634,23 @@ impl App {
         });
 
         if let Some(n) = &snap.asking {
-            self.cards.asking = if is_en() {
-                format!("\"{n}\" wants to control this PC — allow or decline in the prompt")
-            } else {
-                format!("「{n}」请求控制本机，请在确认弹窗中处理")
-            };
+            self.cards.asking = n.clone();
         }
-        let text = self.cards.asking.clone();
-        reveal(ui, Id::new("card-asking"), snap.asking.is_some(), GAP, |ui| {
-            banner(ui, Tint::Amber, Lead::Icon(ic::SHIELD), &text, |_| {})
-        });
+        let who = self.cards.asking.clone();
+        let mut show = false;
+        // `.banner.quiet { margin-bottom: 14px }`.
+        dev_reveal(ui, Id::new("card-asking"), snap.asking.is_some(), 14.0, |ui| show = dev_quiet_banner(ui, &who));
+        if show {
+            if super::backend::PREVIEW {
+                self.b.preview_only();
+            } else {
+                dev_show_consent();
+            }
+        }
 
         let suggest = snap.suggest.is_some() && snap.hosting.is_none();
         let idle = self.b.busy().is_none();
-        reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
+        dev_reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
             banner(
                 ui,
                 Tint::Blue,
@@ -1982,7 +2671,7 @@ impl App {
         let other = self.b.service_other() && !self.update_later;
         let missing = self.b.service_missing();
         let mut later = false;
-        reveal(ui, Id::new("card-update"), other, GAP, |ui| {
+        dev_reveal(ui, Id::new("card-update"), other, GAP, |ui| {
             let msg = if missing {
                 tr(
                     "后台服务原程序路径无效（可能已被重命名或移动），建议切换至此版本",
@@ -2017,465 +2706,769 @@ impl App {
     }
 
     fn devices(&mut self, ui: &mut egui::Ui, snap: &Snap) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().interact_size.y = 32.0;
-            ui.label(RichText::new(tr("设备", "Devices")).font(bold(22.0)));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let done = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                let tip = tr(
-                    "一次性有效（1 小时），对方连入时会弹窗等你允许",
-                    "One-time use (valid for 1 hour); you will be asked to approve incoming connections",
-                );
-                if done {
-                    ui.ctx().request_repaint_after(Duration::from_millis(200));
-                    Btn::new(tr("已复制，1 小时内有效", "Copied · valid for 1 hr"))
-                        .icon(ic::CHECK)
-                        .color(pal().green)
-                        .show(ui)
-                        .on_hover_text(tip);
-                } else if Btn::new(tr("复制本机连接码", "Copy Connection Code"))
-                    .icon(ic::COPY)
-                    .enabled(!snap.me.is_empty())
-                    .show(ui)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    match self.b.request("code") {
-                        Ok(code) => {
-                            ui.ctx().copy_text(code);
-                            self.copied = Some(Instant::now());
-                        }
-                        Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-                    }
-                }
-            });
-        });
-        ui.add_space(6.0);
-        if !snap.host_only {
-            self.connect_field(ui);
-        }
-        let codes = &snap.codes;
-        if !codes.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                ui.spacing_mut().interact_size.y = 26.0;
-                ui.label(
-                    RichText::new(tr(
-                        "未使用的连接码（对端连入时需确认）",
-                        "Unused connection codes (you'll be asked before connecting)",
-                    ))
-                    .size(12.0)
-                    .color(pal().text2),
-                );
-                for c in codes {
-                    Frame::new().fill(veil(13)).corner_radius(13).inner_margin(Margin { left: 10, right: 2, top: 2, bottom: 2 }).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.spacing_mut().interact_size.y = 22.0;
-                        ui.horizontal(|ui| {
-                            let age = ago(c.age_s);
-                            let label = if is_en() { format!("Copied {age}") } else { format!("{age}复制") };
-                            let acc = if is_en() {
-                                format!("Revoke connection code copied {age}")
-                            } else {
-                                format!("撤销 {age}复制的连接码")
-                            };
-                            ui.label(RichText::new(label).size(12.0));
-                            let r = Btn::new(tr("撤销", "Revoke")).look(Look::Ghost).small().name(acc).show(ui);
-                            if r.clicked() {
-                                self.b.act(&format!("revoke\t{}", c.token));
-                                self.toast(Tone::Info, tr("已撤销，该连接码已失效", "Revoked — this connection code can no longer be used"));
-                            }
-                        });
-                    });
-                }
-            });
-        }
-        ui.add_space(14.0);
-        self.banners(ui, snap);
-
-        let sessions = self.b.sessions();
-        let at_own_relay = snap.relays.iter().any(|r| r.state == "home");
-        type Kind = (&'static str, &'static str, fn(&Dev) -> bool);
-        let kinds: [Kind; 3] = [
-            (tr("我的设备", "My Devices"), tr("连入本机免确认", "Auto-accept connections"), |d| d.listed && d.auto),
-            (tr("信任设备", "Trusted Devices"), tr("连入本机需确认", "Ask before connecting"), |d| d.listed && !d.auto),
-            (tr("临时设备", "Temporary Devices"), tr("关闭窗口后移除", "Removed when window closes"), |d| !d.listed),
-        ];
-        let mut any = false;
-        for (title, note, is) in kinds {
-            let ds: Vec<&Dev> = snap.devs.iter().filter(|d| is(d)).collect();
-            if ds.is_empty() {
-                continue;
+        ui.scope(|ui| {
+            // The demo's own spacing throughout (margins, `.gap18`, gaps of the grid).
+            ui.spacing_mut().item_spacing.y = 0.0;
+            self.dev_head(ui, snap);
+            if !snap.codes.is_empty() {
+                ui.add_space(10.0);
+                self.dev_codes(ui, snap);
             }
-            any = true;
-            section_head(ui, title, Some(note));
-            let last = ds.len() - 1;
-            group(ui, |ui| {
-                for (i, d) in ds.into_iter().enumerate() {
-                    self.row(ui, d, sessions.get(&d.id).map(|(_, info)| *info), i == 0, i == last, at_own_relay);
+            ui.add_space(20.0);
+            self.banners(ui, snap);
+
+            let sessions = self.b.sessions();
+            let at_own_relay = snap.relays.iter().any(|r| r.state == "home");
+            type Kind = (&'static str, &'static str, fn(&Dev) -> bool);
+            let kinds: [Kind; 3] = [
+                (tr("我的设备", "My Devices"), tr("连入本机免确认", "Auto-accept connections"), |d| d.listed && d.auto),
+                (tr("信任设备", "Trusted Devices"), tr("连入本机需确认", "Ask before connecting"), |d| d.listed && !d.auto),
+                (tr("临时设备", "Temporary Devices"), tr("关窗口后移除", "Removed when window closes"), |d| !d.listed),
+            ];
+            let mut any = false;
+            for (title, note, is) in kinds {
+                let ds: Vec<&Dev> = snap.devs.iter().filter(|d| is(d)).collect();
+                if ds.is_empty() {
+                    continue;
                 }
-            });
-            ui.add_space(12.0);
-        }
-        if !any && !snap.me.is_empty() {
-            ui.add_space(56.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(ic::DEVICES.to_string()).font(FontId::new(40.0, FontFamily::Name(ICONS.into()))).color(pal().text3));
-                ui.add_space(4.0);
-                ui.label(tr("还没有设备", "No devices yet"));
-                let hint = if snap.host_only {
-                    tr(
-                        "同一局域网会自动出现；跨网请复制连接码发给对方",
-                        "Devices on the same LAN appear automatically; across networks, copy your code and send it",
-                    )
-                } else {
-                    tr(
-                        "同一局域网会自动出现；跨网请复制连接码发给对方，或贴到上方",
-                        "Devices on the same LAN appear automatically; across networks, copy your code or paste one above",
-                    )
-                };
-                ui.label(RichText::new(hint).size(12.0).color(pal().text2));
-            });
-        }
+                if any {
+                    ui.add_space(22.0);
+                }
+                any = true;
+                section_head(ui, title, Some(note));
+                self.dev_grid(ui, &ds, &sessions, at_own_relay);
+            }
+            let empty = !any && !snap.me.is_empty();
+            dev_enter(ui.ctx(), Id::new("dev-empty"), empty, 0.5);
+            if empty {
+                self.dev_empty(ui, snap.host_only);
+            }
+        });
     }
 
-    /// Where the other side's connection code goes: a code goes in as soon
-    /// as it is pasted (or typed whole).
-    fn connect_field(&mut self, ui: &mut egui::Ui) {
-        let id = Id::new("connect");
-        let focused = ui.memory(|m| m.has_focus(id));
-        let focus_t = ui.ctx().animate_bool_with_time(id.with("focus"), focused, 0.14);
-        let mut submit = None;
-        let (border, bg) = {
-            // The demo's field: darkened glass, a white edge with the focus.
-            (veil(23).lerp_to_gamma(veil(200), focus_t), pal().field.lerp_to_gamma(pal().field_focus, focus_t))
-        };
-        let frame = Frame::new()
-            .fill(bg)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(8)
-            .inner_margin(Margin { left: 14, right: 6, top: 0, bottom: 0 })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().interact_size.y = 40.0;
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    glyph(ui.painter(), r.center(), ic::LINK, 16.0, pal().text2.lerp_to_gamma(link(), focus_t));
-                    let empty = self.paste.trim().is_empty();
-                    let btn_w = if empty { 0.0 } else { 58.0 };
-                    let mut edit = TextEdit::singleline(&mut self.paste)
-                        .id(id)
-                        .frame(Frame::NONE)
-                        .font(font(14.0))
-                        .margin(Margin::symmetric(0, 4))
-                        .desired_width((ui.available_width() - btn_w).max(60.0));
-                    if !focused {
-                        edit = edit.hint_text(
-                            RichText::new(tr("粘贴对方连接码，加入设备列表", "Paste a connection code to add a device")).color(pal().text3),
-                        );
-                    }
-                    let e = ui.add(edit);
-                    if e.changed() && ConnCode::find(&self.paste).is_some() {
-                        submit = Some(self.paste.clone());
-                    }
-                    if e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.paste.trim().is_empty() {
-                        submit = Some(self.paste.clone());
-                    }
-                    if !empty && Btn::new(tr("添加", "Add")).look(Look::Soft).small().show(ui).clicked() {
-                        submit = Some(self.paste.clone());
-                    }
-                });
-            });
-        if focus_t > 0.01 {
-            ui.painter().rect_stroke(
-                frame.response.rect.expand(1.5),
-                9.5,
-                Stroke::new(2.5, accent().gamma_multiply(0.10 * focus_t)),
-                StrokeKind::Outside,
-            );
+    /// `.head.devhead`: the title, the field for the other side's code and
+    /// 复制本机连接码 in one line, 38 high.
+    fn dev_head(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        let c = pal();
+        let ctx = ui.ctx().clone();
+        let w = ui.available_width();
+        let row = Rect::from_min_size(ui.cursor().min, vec2(w, 38.0));
+        let title = dev_text(ui, tr("设备", "Devices"), 28.0, true, c.text);
+        let title_w = title.size().x;
+        ui.painter().galley(pos2(row.left(), row.center().y - title.size().y / 2.0), title, c.text);
+
+        let done = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        if done {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
-        if submit.is_none() && frame.response.interact(Sense::click()).clicked() {
+        let copy = if done {
+            DevBtn::new(tr("已复制，1 小时内有效", "Copied (valid 1 hr)"), DevLook::Copied, 38.0, 13.0, 16.0).icon(ic::CHECK)
+        } else {
+            DevBtn::new(tr("复制本机连接码", "Copy Connection Code"), DevLook::Normal, 38.0, 13.0, 16.0)
+                .icon(ic::COPY)
+                .enabled(!snap.me.is_empty())
+        };
+        let r = copy.show_at(ui, Id::new("dev-copy"), row.right(), row.center().y);
+        if !done && r.clicked() {
+            match self.b.request("code") {
+                Ok(code) => {
+                    ctx.copy_text(code);
+                    self.copied = Some(Instant::now());
+                }
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            }
+        }
+        dev_copy_tip(&ctx, &r);
+        if !snap.host_only {
+            let field = Rect::from_min_max(pos2(row.left() + title_w + 14.0, row.top()), pos2(r.rect.left() - 14.0, row.bottom()));
+            self.connect_field(ui, field);
+        }
+        ui.advance_cursor_after_rect(row);
+    }
+
+    /// `.codes`: the codes copied and not used yet, each with 撤销.
+    fn dev_codes(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        let c = pal();
+        let w = ui.available_width();
+        let top = ui.cursor().min;
+        let right = top.x + w;
+        let (mut x, mut y) = (top.x, top.y);
+        let label = dev_text(
+            ui,
+            tr("未使用的连接码（对端连入时需确认）", "Unused connection codes (you'll be asked before connecting)"),
+            12.0,
+            false,
+            c.text2,
+        );
+        let lw = label.size().x;
+        ui.painter().galley(pos2(x, y + 14.0 - label.size().y / 2.0), label, c.text2);
+        x += lw + 6.0;
+        for code in &snap.codes {
+            let age = ago(code.age_s);
+            let text = if is_en() { format!("Copied {age}") } else { format!("{age}复制") };
+            let acc = if is_en() { format!("Revoke connection code copied {age}") } else { format!("撤销 {age}复制的连接码") };
+            let g = dev_text(ui, &text, 12.0, false, c.text);
+            let btn = DevBtn::new(tr("撤销", "Revoke"), DevLook::Ghost, 22.0, 12.0, 9.0).name(acc);
+            let cw = 12.0 + g.size().x + 4.0 + btn.width(ui) + 3.0;
+            if x + cw > right && x > top.x {
+                x = top.x;
+                y += 28.0 + 6.0;
+            }
+            let chip = Rect::from_min_size(pos2(x, y), vec2(cw, 28.0));
+            let p = ui.painter();
+            p.rect_filled(chip, 14.0, c.card);
+            p.rect_stroke(chip, 14.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+            p.galley(pos2(chip.left() + 12.0, chip.center().y - g.size().y / 2.0), g, c.text);
+            if btn.show_at(ui, Id::new(("dev-revoke", &code.token)), chip.right() - 3.0, chip.center().y).clicked() {
+                self.b.act(&format!("revoke\t{}", code.token));
+                self.toast(Tone::Info, tr("已撤销，该连接码已失效", "Revoked — this connection code can no longer be used"));
+            }
+            x += cw + 6.0;
+        }
+        ui.advance_cursor_after_rect(Rect::from_min_max(top, pos2(right, y + 28.0)));
+    }
+
+    /// A section's cards (`.group.devs`): as many columns of at least 268 as
+    /// fit, 8 apart; why a device cannot connect opens across the whole
+    /// width under its row.
+    fn dev_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        ds: &[&Dev],
+        sessions: &std::collections::BTreeMap<EndpointId, (String, SessionInfo)>,
+        at_own_relay: bool,
+    ) {
+        let w = ui.available_width();
+        let cols = (((w + DEV_GAP) / (DEV_CARD_MIN + DEV_GAP)).floor() as usize).max(1);
+        let cw = (w - DEV_GAP * (cols - 1) as f32) / cols as f32;
+        let top = ui.cursor().min;
+        let (mut y, mut col) = (top.y, 0usize);
+        for d in ds {
+            let rect = Rect::from_min_size(pos2(top.x + col as f32 * (cw + DEV_GAP), y), vec2(cw, ROW_HEIGHT));
+            self.row(ui, d, sessions.get(&d.id).map(|(_, info)| *info), rect);
+            col += 1;
+            if col == cols {
+                col = 0;
+                y += ROW_HEIGHT + DEV_GAP;
+            }
+            let why_id = Id::new(("dev-why", d.id));
+            if d.status == Status::Unreachable && self.why == Some(d.id) {
+                if col != 0 {
+                    col = 0;
+                    y += ROW_HEIGHT + DEV_GAP;
+                }
+                // `margin-top: -2px`: 6 under the row above.
+                let h = self.dev_why(ui, d, pos2(top.x, y - 2.0), w, at_own_relay);
+                y += h - 2.0 + DEV_GAP;
+            } else {
+                dev_enter(ui.ctx(), why_id, false, 0.35);
+            }
+        }
+        let bottom = if col == 0 { y - DEV_GAP } else { y + ROW_HEIGHT };
+        ui.advance_cursor_after_rect(Rect::from_min_max(top, pos2(top.x + w, bottom.max(top.y))));
+    }
+
+    /// `.why`: why a device cannot connect, and what to do about it.
+    fn dev_why(&mut self, ui: &mut egui::Ui, d: &Dev, top: Pos2, w: f32, at_own_relay: bool) -> f32 {
+        let ctx = ui.ctx().clone();
+        let id = Id::new(("dev-why", d.id));
+        // `slide-down .35s --ease-out`.
+        let e = dev_ease_out(dev_enter(&ctx, id, true, 0.35));
+        let c = pal();
+        let why = if at_own_relay {
+            tr(
+                "对端无法连接至您的自建中转，也无法建立直连，可能是对端网络无法连接至中转服务器。",
+                "The remote device cannot reach your private relay or establish a direct connection. Its network may be blocking access to the relay.",
+            )
+        } else {
+            tr(
+                "两台设备之间无法直连，通常由网络限制所致。可尝试启用路由器 IPv6，或在设置中配置自建中转。",
+                "Cannot establish a direct connection, usually due to NAT/firewall restrictions. Try enabling IPv6 on your router or adding a private relay in Settings.",
+            )
+        };
+        let g = ui.painter().layout(why.to_string(), font(13.0), c.text2, w - 32.0);
+        let gh = g.size().y;
+        let h = 12.0 + gh + 10.0 + 32.0 + 14.0;
+        let rect = Rect::from_min_size(top, vec2(w, h));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+        child.multiply_opacity(e);
+        let mark = dev_mark(&child);
+        let p = child.painter().clone();
+        let (dy, blur, spread, sh) = dev_sh_sm();
+        dev_shadow(&p, rect, DEV_RADIUS, dy, blur, spread, sh);
+        p.rect_filled(rect, DEV_RADIUS, c.card);
+        p.rect_stroke(rect, DEV_RADIUS, Stroke::new(1.0, c.amber_tint), StrokeKind::Inside);
+        p.galley(pos2(rect.left() + 16.0, rect.top() + 12.0), g, c.text2);
+        let by = rect.top() + 12.0 + gh + 10.0 + 16.0;
+        let mut bx = rect.left() + 16.0;
+        let mut next = |child: &mut egui::Ui, b: DevBtn, key: &str| {
+            let bw = b.width(child);
+            let r = b.show_at(child, id.with(key), bx + bw, by);
+            bx += bw + 8.0;
+            r.clicked()
+        };
+        let retry = next(&mut child, DevBtn::new(tr("重试", "Retry"), DevLook::Normal, 32.0, 13.0, 14.0), "retry");
+        let check = next(
+            &mut child,
+            DevBtn::new(tr("检测网络", "Check Network"), DevLook::Primary, 32.0, 13.0, 14.0).icon(ic::BOLT),
+            "check",
+        );
+        let to_settings = next(&mut child, DevBtn::new(tr("去设置", "Go to Settings"), DevLook::Normal, 32.0, 13.0, 14.0), "settings");
+        dev_transform_since(&child, mark, egui::emath::TSTransform::from_translation(vec2(0.0, -8.0 * (1.0 - e))), false);
+        if retry {
+            self.b.act(&format!("retry\t{}", d.id));
+        }
+        if check {
+            self.why = None;
+            let snap = self.b.snap();
+            self.jump_settings(SettingsTarget::NetCheck);
+            self.start_net_check(&ctx, &snap, None, None);
+        } else if to_settings {
+            self.why = None;
+            self.jump_settings(SettingsTarget::Relays);
+        }
+        h
+    }
+
+    /// `.empty`: no devices yet, rising into place (`rise .5s --ease-out`).
+    fn dev_empty(&self, ui: &mut egui::Ui, host_only: bool) {
+        let e = dev_ease_out(dev_enter(ui.ctx(), Id::new("dev-empty"), true, 0.5));
+        let c = pal();
+        let w = ui.available_width();
+        let top = ui.cursor().min;
+        let hint = if host_only {
+            tr(
+                "同一局域网会自动出现；跨网请复制连接码发给对方",
+                "Devices on the same LAN appear automatically; across networks, copy your code and send it",
+            )
+        } else {
+            tr(
+                "同一局域网会自动出现；跨网请复制连接码发给对方，或贴到上方",
+                "LAN devices appear automatically; across networks, copy your connection code or paste one above.",
+            )
+        };
+        let title = dev_text(ui, tr("还没有设备", "No devices yet"), 16.0, true, c.text);
+        let desc = ui.painter().layout(hint.to_string(), font(12.5), c.text2, w - 40.0);
+        let (th, dh) = (title.size().y, desc.size().y);
+        let h = 70.0 + 66.0 + 14.0 + th + 4.0 + dh + 70.0;
+        let area = Rect::from_min_size(top, vec2(w, h));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(area));
+        child.multiply_opacity(e);
+        let mark = dev_mark(&child);
+        let p = child.painter().clone();
+        let cx = area.center().x;
+        let icon = Rect::from_center_size(pos2(cx, top.y + 70.0 + 33.0), Vec2::splat(66.0));
+        p.rect_filled(icon, 22.0, c.fill);
+        dev_glyph(&p, icon.center(), ic::DEVICES, 30.0, c.text2, 0.0);
+        let y = icon.bottom() + 14.0;
+        p.galley(pos2(cx - title.size().x / 2.0, y), title, c.text);
+        p.galley(pos2(cx - desc.size().x / 2.0, y + th + 4.0), desc, c.text2);
+        dev_transform_since(&child, mark, egui::emath::TSTransform::from_translation(vec2(0.0, 12.0 * (1.0 - e))), false);
+        ui.advance_cursor_after_rect(area);
+    }
+
+    /// Where the other side's connection code goes (`.connect`, a 38 high
+    /// pill): a code goes in as soon as it is pasted (or typed whole).
+    fn connect_field(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let id = Id::new("connect");
+        let ctx = ui.ctx().clone();
+        let c = pal();
+        let focused = ui.memory(|m| m.has_focus(id));
+        let hovered = ui.rect_contains_pointer(rect);
+        let bg_t = dev_tween(&ctx, id.with("bg"), (focused || hovered) as u8 as f32, 0.3, dev_ease);
+        // Its shadows change from two inset ones to a ring and a glow: CSS
+        // cannot blend those lists, so they swap halfway through the 0.3 s.
+        let ring = dev_tween(&ctx, id.with("ring"), focused as u8 as f32, 0.3, dev_ease) >= 0.5;
+        let r = rect.height() / 2.0;
+        let p = ui.painter().clone();
+        let back = ui.interact(rect, id.with("back"), Sense::click());
+        if ring {
+            dev_shadow(&p, rect, r, 12.0, 30.0, -10.0, dev_glow());
+            p.rect_stroke(rect.expand(2.5), r + 2.5, Stroke::new(5.0, dev_tint(false)), StrokeKind::Middle);
+        }
+        p.rect_filled(rect, r, c.field.lerp_to_gamma(c.field_focus, bg_t));
+        if ring {
+            p.rect_stroke(rect, r, Stroke::new(1.5, dev_blue()), StrokeKind::Inside);
+        } else {
+            dev_inset_shadow(&p, rect, r, 2.0, 4.0, rgba(0x000000, 0.08));
+            p.rect_stroke(rect, r, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+        }
+        // The link icon turns and grows a little with the focus (`--spring`).
+        let turn = dev_tween(&ctx, id.with("turn"), focused as u8 as f32, 0.45, dev_spring);
+        let tint = dev_tween(&ctx, id.with("tint"), focused as u8 as f32, 0.2, dev_css_ease);
+        let at = pos2(rect.left() + 14.0 + 8.0, rect.center().y);
+        let mark = dev_mark(ui);
+        dev_glyph(&p, at, ic::LINK, 16.0, c.text3.lerp_to_gamma(dev_blue_text(), tint), (-20.0 * turn).to_radians());
+        dev_transform_since(ui, mark, dev_scale_about(at, 1.0 + 0.1 * turn), false);
+
+        let empty = self.paste.trim().is_empty();
+        let add = DevBtn::new(tr("添加", "Add"), DevLook::Soft, 32.0, 12.5, 14.0);
+        let add_w = if empty { 0.0 } else { add.width(ui) + 8.0 };
+        let input = Rect::from_min_max(pos2(at.x + 8.0 + 8.0, rect.top()), pos2(rect.right() - 3.0 - add_w, rect.bottom()));
+        let mut submit = None;
+        let ph = dev_tween(&ctx, id.with("ph"), if focused { 0.45 } else { 1.0 }, 0.2, dev_css_ease);
+        let mut child = ui.new_child(UiBuilder::new().max_rect(input).layout(Layout::left_to_right(Align::Center)));
+        let e = child.add(
+            TextEdit::singleline(&mut self.paste)
+                .id(id)
+                .frame(Frame::NONE)
+                .font(font(13.5))
+                .text_color(c.text)
+                .margin(Margin::ZERO)
+                .desired_width(input.width())
+                .hint_text(
+                    RichText::new(tr("粘贴对方连接码，加入设备列表", "Paste peer connection code to add device"))
+                        .color(c.text3.gamma_multiply(ph)),
+                ),
+        );
+        if e.changed() && ConnCode::find(&self.paste).is_some() {
+            submit = Some(self.paste.clone());
+        }
+        if e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.paste.trim().is_empty() {
+            submit = Some(self.paste.clone());
+        }
+        // 添加 pops in once there is something to add (`btn-swap .4s --spring`).
+        let pop = dev_enter(&ctx, id.with("add"), !empty, 0.4);
+        if !empty {
+            let k = dev_spring(pop);
+            let mut slot = ui.new_child(UiBuilder::new().max_rect(rect));
+            slot.multiply_opacity(k.clamp(0.0, 1.0));
+            let mark = dev_mark(&slot);
+            let r = add.show_at(&mut slot, id.with("add-btn"), rect.right() - 3.0, rect.center().y);
+            dev_transform_since(&slot, mark, dev_scale_about(r.rect.center(), 0.7 + 0.3 * k), false);
+            if r.clicked() {
+                submit = Some(self.paste.clone());
+            }
+        }
+        if back.clicked() && submit.is_none() {
             ui.memory_mut(|m| m.request_focus(id));
+        }
+        if back.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
         if let Some(t) = submit {
             self.submit_code(&t);
         }
     }
 
-    /// One device: its picture (what it is to this computer, a dot for its
-    /// status), its name and what is going on, its buttons. Double-click:
-    /// control it (rename lives in the `···` menu).
-    /// `at_own_relay`: this computer is at its own relay, so a device it
-    /// cannot get through to is not at that relay.
-    fn row(&mut self, ui: &mut egui::Ui, d: &Dev, session: Option<SessionInfo>, first: bool, last: bool, at_own_relay: bool) {
-        if session.is_some_and(|s| s.state == SessionState::Waiting) {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+    /// One device's card (`.group.devs > .row`): its picture with a dot for
+    /// its status, its name and what is going on, and on the right what can
+    /// be done: buttons when there is something to answer, else 「控制」 and
+    /// 「…」 showing while the pointer is on it. A click does what the card
+    /// is for (control, or why it cannot connect); a right click opens the
+    /// same menu as 「…」.
+    fn row(&mut self, ui: &mut egui::Ui, d: &Dev, session: Option<SessionInfo>, rect: Rect) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Tap {
+            Control,
+            Why,
+            Phone,
+            Offline,
+            Nothing,
+        }
+        #[derive(Clone, Copy)]
+        enum Act {
+            Agree,
+            Decline,
+            Cancel,
+            CancelRemember,
+            Remember,
+        }
+        let ctx = ui.ctx().clone();
+        let id = Id::new(("dev-card", d.id));
+        let state = session.map(|s| s.state);
+        if state == Some(SessionState::Waiting) {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
         let online = matches!(d.status, Status::Online { .. });
         let unreachable = d.status == Status::Unreachable;
         let asked = d.ask == Ask::In;
-        let why_open = unreachable && self.why == Some(d.id);
-        let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+        let renaming = self.renaming.as_ref().is_some_and(|(rid, _)| *rid == d.id);
+        // A session that was up and connects again is reconnecting (`view.rs`
+        // says `connecting` again after a drop or a route switch): the card
+        // stays green.
+        let up = matches!(state, Some(SessionState::Connected | SessionState::Paused));
+        let was_up: bool = ctx.data(|m| m.get_temp(id.with("up"))).unwrap_or(false);
+        let reconnecting = was_up && state == Some(SessionState::Connecting);
+        let ctl = up || reconnecting;
+        ctx.data_mut(|m| m.insert_temp(id.with("up"), ctl));
+        let tap = if renaming || session.is_some() || asked || d.ask == Ask::Out {
+            Tap::Nothing
+        } else if unreachable {
+            Tap::Why
+        } else if d.phone {
+            Tap::Phone
+        } else if d.status == Status::Offline {
+            Tap::Offline
+        } else if online && !self.host_only {
+            Tap::Control
+        } else {
+            Tap::Nothing
+        };
+
+        let card = ui.interact(rect, id, Sense::click());
+        card.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &d.name));
         if self.scroll_to_dev == Some(d.id) {
             self.scroll_to_dev = None;
             ui.scroll_to_rect(rect, Some(Align::Center));
         }
-        let hi = self.dev_highlight(ui.ctx(), d.id);
-        let row_ht = ui.ctx().animate_bool_with_time(row.id.with("hot"), row.hovered(), 0.12);
-        let p = ui.painter().clone();
-        let top = if first { GROUP_RADIUS } else { 0 };
-        let bottom = if last && !why_open { GROUP_RADIUS } else { 0 };
-        let corners = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
-        if asked {
-            p.rect_filled(rect, corners, veil(8));
-            let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 10.0), pos2(rect.left() + 3.0, rect.bottom() - 10.0));
-            p.rect_filled(bar, 2.0, pal().amber);
-        } else if hi > 0.0 {
-            p.rect_filled(rect, corners, accent().gamma_multiply(0.14 * hi));
-        } else if row_ht > 0.0 {
-            p.rect_filled(rect, corners, veil((8.0 * row_ht).round() as u8));
-        }
-        if !first {
-            p.hline(rect.left() + ROW_TEXT..=rect.right(), rect.top(), Stroke::new(1.0, veil(13)));
-        }
-        // The picture.
-        let av = Rect::from_min_size(pos2(rect.left() + 14.0, rect.center().y - 18.0), Vec2::splat(36.0));
-        let (fill, fg) = if !d.listed {
-            (veil(16), pal().text2)
-        } else if true {
-            (accent().gamma_multiply(0.10), link())
-        } else {
-            (hex(0x8b7cf6).gamma_multiply(0.16), hex(0xb6a8ff))
-        };
-        p.rect_filled(av, 9.0, fill);
-        glyph(&p, av.center(), if d.phone { ic::PHONE } else { ic::DESKTOP }, 18.0, fg);
-        let dot = av.right_bottom() - vec2(3.0, 3.0);
-        p.circle_filled(dot, 6.0, pal().dot_ring);
-        let dot_color = if session.is_some() { accent() } else if online { pal().green } else if unreachable { pal().amber } else { pal().gone };
-        p.circle_filled(dot, 4.0, dot_color);
+        let more_id = id.with("more");
+        let menu_open = egui::Popup::is_id_open(&ctx, more_id.with("popup")) || egui::Popup::is_id_open(&ctx, id.with("popup"));
+        // `:hover` (also over the card's buttons); `:focus-within` keeps 「…」.
+        let hot = ui.rect_contains_pointer(rect);
+        let shown = hot || menu_open || renaming;
+        let pointer = if hot { ctx.pointer_latest_pos() } else { None };
+        let c = pal();
+        let flash = self.dev_highlight(&ctx, d.id);
+        let lit = |col: Color32| dev_bright(col, 1.0 + 0.3 * flash);
+        let bg_t = dev_tween(&ctx, id.with("bg"), hot as u8 as f32, 0.2, dev_ease);
+        let av_s = dev_tween(&ctx, id.with("av"), if hot { 1.06 } else { 1.0 }, 0.5, dev_spring);
+        let down = tap == Tap::Control && card.is_pointer_button_down_on();
+        let press = dev_tween(&ctx, id.with("press"), if down { 0.975 } else { 1.0 }, if down { 0.08 } else { 0.5 }, dev_spring);
 
-        // The buttons, from the right.
-        let acts_rect = Rect::from_min_max(pos2(rect.left() + ROW_TEXT, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
-        let mut acts = ui.new_child(UiBuilder::new().max_rect(acts_rect).layout(Layout::right_to_left(Align::Center)));
-        acts.spacing_mut().item_spacing.x = 6.0;
-        self.row_menu(&mut acts, d);
+        let start = dev_mark(ui);
+        let p = ui.painter().clone();
+        let (dy, blur, spread, sh) = dev_sh_sm();
+        dev_shadow(&p, rect, DEV_RADIUS, dy, blur, spread, sh);
         if asked {
-            let agree_name = if is_en() { format!("Agree {}", d.name) } else { format!("同意 {}", d.name) };
-            if Btn::new(tr("同意", "Agree")).look(Look::Primary).name(agree_name).show(&mut acts).clicked() {
-                match self.b.request(&format!("agree\t{}", d.id)) {
-                    Ok(_) => {
-                        self.scroll_to_dev = Some(d.id);
-                        self.highlight_dev = Some((d.id, Instant::now()));
-                        let msg = if is_en() {
-                            format!("Remembered \"{}\" mutually; if this is your own device, set it as \"My Devices\" via ···", d.name)
-                        } else {
-                            format!("已和「{}」互相记住；若为本人设备，可在 ··· 设为「我的设备」", d.name)
-                        };
-                        self.toast(Tone::Ok, msg);
-                    }
-                    Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            dev_shadow(&p, rect, DEV_RADIUS, 10.0, 28.0, -14.0, c.ask_glow);
+        }
+        if ctl {
+            dev_shadow(&p, rect, DEV_RADIUS, 0.0, 18.0, -4.0, c.green);
+        }
+        let base = if ctl { c.green_tint } else { c.card.lerp_to_gamma(c.fill_hover, bg_t) };
+        let ask_stops = [(0.0, c.ask[0]), (0.55, c.ask[1]), (1.0, c.ask[2])];
+        if asked || pointer.is_some() {
+            dev_fill(&p, rect, DEV_RADIUS, |q| {
+                let mut col = base;
+                if asked {
+                    col = dev_over(dev_linear(rect, 115.0, &ask_stops, q), col);
                 }
-            }
-            let decline_name = if is_en() { format!("Decline {}", d.name) } else { format!("拒绝 {}", d.name) };
-            if Btn::new(tr("拒绝", "Decline")).look(Look::Ghost).name(decline_name).show(&mut acts).clicked() {
-                self.b.act(&format!("refuse\t{}", d.id));
-            }
+                lit(dev_over(dev_sheen(pointer, q), col))
+            });
         } else {
-            match session {
-                Some(SessionInfo { state: SessionState::Connecting | SessionState::Waiting, .. }) => {
-                    let acc = if is_en() { format!("Cancel controlling {}", d.name) } else { format!("取消控制 {}", d.name) };
-                    if Btn::new(tr("取消", "Cancel")).look(Look::Ghost).name(acc).show(&mut acts).clicked() {
-                        self.b.cancel_control(d.id);
-                    }
-                }
-                Some(_) => {}
-                None if unreachable => {
-                    let acc = if is_en() { format!("Details for {}", d.name) } else { format!("查看原因 {}", d.name) };
-                    if Btn::new(tr("查看原因", "Details")).look(Look::Ghost).name(acc).show(&mut acts).clicked() {
-                        self.why = if self.why == Some(d.id) { None } else { Some(d.id) };
-                    }
-                }
-                None if self.host_only || d.phone => {}
-                None => {
-                    let acc = if is_en() { format!("Control {}", d.name) } else { format!("控制 {}", d.name) };
-                    let r = Btn::new(tr("控制", "Control")).look(Look::Soft).enabled(online).name(acc).show(&mut acts);
-                    if r.clicked() {
-                        self.b.control(d.id, &d.name);
-                    }
-                }
-            }
+            p.rect_filled(rect, DEV_RADIUS, lit(base));
+        }
+        if state == Some(SessionState::Waiting) {
+            // `.row.waiting`: light sweeps across while the other side is asked.
+            let phase = dev_ease((ctx.input(|i| i.time) / 1.8).fract() as f32);
+            let band = rect.expand2(vec2(0.4 * rect.width(), 0.0));
+            let band = band.translate(vec2((-0.6 + 1.2 * phase) * band.width(), 0.0));
+            let clear = Color32::TRANSPARENT;
+            let stops = [(0.0, clear), (0.35, clear), (0.5, c.sheen), (0.65, clear), (1.0, clear)];
+            dev_fill(&p, rect, DEV_RADIUS, |q| dev_linear(band, 100.0, &stops, q));
+            ctx.request_repaint();
+        }
+
+        // The picture: a neutral tile, faded when the device is not there,
+        // green while controlled, warm while it asks.
+        let av = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 18.0), Vec2::splat(36.0));
+        let av_mark = dev_mark(ui);
+        let faded = !ctl && !online && !unreachable;
+        let warm = asked && !ctl && !faded;
+        if ctl {
+            dev_shadow(&p, av, 11.0, 4.0, 12.0, -4.0, c.green);
+        } else if warm {
+            dev_shadow(&p, av, 11.0, 4.0, 12.0, -4.0, rgba(0xff9f0a, 0.6));
+        } else {
+            dev_shadow(&p, av, 11.0, 2.0, 6.0, -3.0, rgba(0x000000, 0.35));
+        }
+        let (fill, fg, edge) = if ctl {
+            (c.green, Color32::WHITE, rgba(0xffffff, 0.35))
+        } else if faded {
+            (c.fill, c.text3, c.btn_rim)
+        } else if warm {
+            (Color32::TRANSPARENT, Color32::WHITE, rgba(0xffffff, 0.4))
+        } else {
+            (c.fill_hover, c.text, c.btn_rim)
+        };
+        if warm {
+            let stops = [(0.0, hex(0xffd36b)), (1.0, hex(0xff9f0a))];
+            dev_fill(&p, av, 11.0, |q| lit(dev_linear(av, 150.0, &stops, q)));
+        } else {
+            p.rect_filled(av, 11.0, lit(fill));
+        }
+        dev_edge_light(&p, av, 11.0, edge, true);
+        dev_glyph(&p, av.center(), if d.phone { ic::PHONE } else { ic::DESKTOP }, 18.0, lit(fg), 0.0);
+        let (dot, glow) = if ctl {
+            (c.green, false)
+        } else if online {
+            (c.green, true)
+        } else if unreachable {
+            (c.amber, true)
+        } else {
+            (c.gone, false)
+        };
+        dev_dot(ui, av.right_bottom() - vec2(3.0, 3.0), lit(dot), glow, ctl);
+        dev_transform_since(ui, av_mark, dev_scale_about(av.center(), av_s), false);
+
+        // From the right: 「…」, then 「控制」 (or 查看原因) when there are no
+        // buttons, else the buttons. 「…」 and the hint take no room until shown.
+        let cy = rect.center().y;
+        let mut x = rect.right() - 8.0;
+        let mw = dev_tween(&ctx, more_id.with("w"), shown as u8 as f32, 0.25, dev_ease);
+        let mo = dev_tween(&ctx, more_id.with("o"), shown as u8 as f32, 0.15, dev_css_ease);
+        let more_rect = Rect::from_min_max(pos2(x - 28.0 * mw, cy - 14.0), pos2(x, cy + 14.0));
+        x -= 32.0 * mw - 4.0;
+        let more = ui.interact(more_rect, more_id, if mw > 0.5 { Sense::click() } else { Sense::hover() });
+        let more_label = if is_en() { format!("More for {}", d.name) } else { format!("更多 {}", d.name) };
+        more.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &more_label));
+        if mo > 0.0 {
+            let mh = dev_tween(&ctx, more_id.with("hot"), (more.hovered() || menu_open) as u8 as f32, 0.15, dev_css_ease);
+            let mdown = more.is_pointer_button_down_on();
+            let ms = dev_tween(&ctx, more_id.with("down"), if mdown { 0.93 } else { 1.0 }, if mdown { 0.1 } else { 0.45 }, dev_spring);
+            let mark = dev_mark(ui);
+            let mp = p.with_clip_rect(p.clip_rect().intersect(more_rect));
+            mp.rect_filled(more_rect, 14.0, c.fill.gamma_multiply(mh * mo));
+            let fg = if more.hovered() || menu_open { c.text } else { c.text2 };
+            dev_glyph(&mp, more_rect.center(), ic::MORE, 14.0, fg.gamma_multiply(mo), 0.0);
+            dev_transform_since(ui, mark, dev_scale_about(more_rect.center(), ms), false);
+        }
+
+        let mut btns: Vec<(&str, DevLook, Option<char>, Act, String)> = Vec::new();
+        let named = |zh: &str, en: &str| if is_en() { format!("{en} {}", d.name) } else { format!("{zh} {}", d.name) };
+        if asked {
+            btns.push((tr("拒绝", "Decline"), DevLook::Ghost, None, Act::Decline, named("拒绝", "Decline")));
+            btns.push((tr("同意", "Agree"), DevLook::Primary, None, Act::Agree, named("同意", "Agree")));
+        } else {
             if !d.listed && d.ask == Ask::None {
-                let acc = if is_en() { format!("Remember {}", d.name) } else { format!("记住 {}", d.name) };
-                let r = Btn::new(tr("记住", "Remember")).look(Look::Ghost).icon(ic::ADD).name(acc).show(&mut acts);
-                if r.clicked() {
-                    match self.b.request(&format!("remember\t{}", d.id)) {
-                        Ok(both) if both.trim() == "both" => {
-                            self.scroll_to_dev = Some(d.id);
-                            self.highlight_dev = Some((d.id, Instant::now()));
-                            let msg = if is_en() {
-                                format!("Remembered \"{}\" mutually; if this is your own device, set it as \"My Devices\" via ···", d.name)
-                            } else {
-                                format!("已和「{}」互相记住；若为本人设备，可在 ··· 设为「我的设备」", d.name)
-                            };
-                            self.toast(Tone::Ok, msg);
-                        }
-                        Ok(_) => {}
-                        Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-                    }
-                }
+                btns.push((tr("记住", "Remember"), DevLook::Ghost, Some(ic::PLUS), Act::Remember, named("记住", "Remember")));
             } else if !d.listed && d.ask == Ask::Out && session.is_none() {
-                let acc = if is_en() { format!("Cancel remember {}", d.name) } else { format!("取消记住 {}", d.name) };
-                if Btn::new(tr("取消", "Cancel")).look(Look::Ghost).name(acc).show(&mut acts).clicked() {
-                    self.b.act(&format!("cancel-remember\t{}", d.id));
-                }
+                btns.push((tr("取消", "Cancel"), DevLook::Ghost, None, Act::CancelRemember, named("取消记住", "Cancel remember")));
+            }
+            if matches!(state, Some(SessionState::Connecting | SessionState::Waiting)) && !reconnecting {
+                btns.push((tr("取消", "Cancel"), DevLook::Ghost, None, Act::Cancel, named("取消控制", "Cancel controlling")));
             }
         }
-        let acts_used = acts.min_rect();
-        let on_acts = ui.input(|i| i.pointer.latest_pos().is_some_and(|pos| acts_used.contains(pos)));
-        if online && !self.host_only && !d.phone && session.is_none() && !asked && self.renaming.is_none() && !on_acts && row.double_clicked() {
-            self.b.control(d.id, &d.name);
+        let hint = match tap {
+            _ if !btns.is_empty() => None,
+            Tap::Control => Some((tr("控制", "Control"), false)),
+            Tap::Why => Some((tr("查看原因", "Details"), true)),
+            _ => None,
+        };
+        if let Some((text, why_look)) = hint {
+            // `.hint7`: not a button, the card takes the click.
+            let hw = dev_tween(&ctx, id.with("hint-w"), hot as u8 as f32, 0.25, dev_ease);
+            let ho = dev_tween(&ctx, id.with("hint-o"), hot as u8 as f32, 0.18, dev_css_ease);
+            let hs = dev_tween(&ctx, id.with("hint-s"), hot as u8 as f32, 0.45, dev_spring);
+            let (bg, fg) = if why_look { (c.fill_hover, c.text) } else { (c.btn_primary, c.on_accent) };
+            let g = dev_text(ui, text, 12.0, true, fg);
+            let w = (96.0 * hw).min(g.size().x + 24.0 * hw);
+            x -= 4.0;
+            let hr = Rect::from_min_max(pos2(x - w, cy - 13.0), pos2(x, cy + 13.0));
+            x -= w - 4.0 + 4.0 * hw;
+            if ho > 0.0 && w > 0.5 {
+                let mark = dev_mark(ui);
+                let hp = p.with_clip_rect(p.clip_rect().intersect(hr));
+                if !why_look && c.btn_primary != c.btn_primary_lo {
+                    let (hi, lo) = (c.btn_primary.gamma_multiply(ho), c.btn_primary_lo.gamma_multiply(ho));
+                    dev_fill(&hp, hr, 13.0, |q| dev_linear(hr, 180.0, &[(0.0, hi), (1.0, lo)], q));
+                } else {
+                    hp.rect_filled(hr, 13.0, bg.gamma_multiply(ho));
+                }
+                hp.galley(pos2(hr.left() + 12.0 * hw, cy - g.size().y / 2.0), g, fg.gamma_multiply(ho));
+                let t = egui::emath::TSTransform::from_translation(vec2(6.0 * (1.0 - hs), 0.0)) * dev_scale_about(hr.center(), 0.9 + 0.1 * hs);
+                dev_transform_since(ui, mark, t, true);
+            }
         }
-        let text_right = acts_used.left() - 12.0;
+        let mut act = None;
+        for (i, (text, look, icon, a, name)) in btns.iter().enumerate().rev() {
+            x -= 4.0;
+            let mut b = DevBtn::new(text, *look, 28.0, 12.0, 11.0).name(name.clone());
+            if let Some(ch) = icon {
+                b = b.icon(*ch);
+            }
+            let r = b.show_at(ui, id.with(("btn", i)), x, cy);
+            x = r.rect.left();
+            if r.clicked() {
+                act = Some(*a);
+            }
+        }
 
         // The name and the line under it.
-        let x = rect.left() + ROW_TEXT;
-        let w = text_right - x;
-        let (sub, sub_color, busy) = sub_line(d, session);
-        let name = one_line(ui, &d.name, font(15.0), pal().text, w);
-        let sub = one_line(ui, &sub, font(12.0), sub_color, w - if busy { 17.0 } else { 0.0 });
-        let (nh, sh) = (name.size().y, sub.size().y);
-        let y = rect.center().y - (nh + 1.0 + sh) / 2.0;
-        let renaming = self.renaming.as_ref().is_some_and(|(id, _)| *id == d.id);
+        let tx = rect.left() + ROW_TEXT;
+        let tw = (x.min(rect.right() - 8.0) - 11.0 - tx).max(10.0);
+        let (mut sub, mut sub_color, mut spin) = sub_line(d, session);
+        let mut sub_font = font(11.5);
+        if asked {
+            sub = tr("请求互相记住", "Wants to remember each other").into();
+        } else if reconnecting {
+            (sub, sub_color, spin) = (tr("正在重连…", "Reconnecting…").into(), c.amber_text, true);
+        } else if state == Some(SessionState::Connected) {
+            sub_font = bold(11.5);
+        }
+        let spin_w = if spin { 13.0 + 6.0 } else { 0.0 };
+        let sub_g = one_line(ui, &sub, sub_font, lit(sub_color), tw - spin_w);
+        let sub_cy = rect.top() + if renaming { 45.5 } else { 41.3 };
         if renaming {
-            let at = Rect::from_min_size(pos2(x - 8.0, y - 5.0), vec2(220.0_f32.min(w + 8.0), nh + 8.0));
-            let mut field = ui.new_child(UiBuilder::new().max_rect(at));
+            let field = Rect::from_min_size(pos2(tx, rect.top() + 8.2), vec2(200f32.min(tw), 28.0));
+            p.rect_stroke(field.expand(2.0), 12.0, Stroke::new(4.0, dev_tint(false)), StrokeKind::Middle);
+            p.rect_filled(field, 10.0, c.field_focus);
+            p.rect_stroke(field, 10.0, Stroke::new(1.5, dev_blue()), StrokeKind::Inside);
+            let mut child = ui.new_child(UiBuilder::new().max_rect(field.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
             let (_, text) = self.renaming.as_mut().unwrap();
-            let e = field.add(TextEdit::singleline(text).font(font(15.0)).desired_width(at.width() - 16.0).margin(Margin::symmetric(8, 2)));
+            let e = child.add(
+                TextEdit::singleline(text)
+                    .id(id.with("rename"))
+                    .frame(Frame::NONE)
+                    .font(bold(13.5))
+                    .text_color(c.text)
+                    .margin(Margin::ZERO)
+                    .desired_width(field.width() - 20.0),
+            );
             if !e.has_focus() && !e.lost_focus() {
                 e.request_focus();
             }
-            if field.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if child.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.renaming = None;
             } else if e.lost_focus() {
-                let (id, text) = self.renaming.take().unwrap();
+                let (rid, text) = self.renaming.take().unwrap();
                 let cleaned = text.replace(['\t', '\r', '\n'], " ");
                 let trimmed = cleaned.trim();
                 if !trimmed.is_empty() && trimmed != d.name {
-                    self.b.act(&format!("rename\t{id}\t{trimmed}"));
+                    self.b.act(&format!("rename\t{rid}\t{trimmed}"));
                 }
             }
         } else {
-            p.galley(pos2(x, y), name, pal().text);
+            let name_g = one_line(ui, &d.name, bold(13.5), lit(c.text), tw);
+            p.galley(pos2(tx, rect.top() + 21.8 - name_g.size().y / 2.0), name_g, c.text);
         }
-        let mut sx = x;
-        if busy {
-            spin(ui, pos2(x + 5.5, y + nh + 1.0 + sh / 2.0), 5.0, 1.5, pal().text2);
-            sx += 17.0;
+        if spin {
+            dev_spin(ui, pos2(tx + 6.5, sub_cy));
         }
-        p.galley(pos2(sx, y + nh + 1.0), sub, sub_color);
+        p.galley(pos2(tx + spin_w, sub_cy - sub_g.size().y / 2.0), sub_g, sub_color);
 
-        let b = self.b.clone();
-        let mut to_settings = false;
-        let mut to_net_check = false;
-        reveal(ui, Id::new(("why", d.id)), why_open, 0.0, |ui| {
-            Frame::new().inner_margin(Margin { left: ROW_TEXT as i8, right: 14, top: 0, bottom: 14 }).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let why = if at_own_relay {
-                    tr(
-                        "对端无法连接至您的自建中转，也无法建立直连，可能是对端网络无法连接至中转服务器。",
-                        "The remote device cannot reach your private relay or establish a direct connection. Its network may be blocking access to the relay.",
-                    )
-                } else {
-                    tr(
-                        "两台设备之间无法直连，通常由网络限制所致。可尝试启用路由器 IPv6，或在设置中配置自建中转。",
-                        "Cannot establish a direct connection, usually due to NAT/firewall restrictions. Try enabling IPv6 on your router or adding a private relay in Settings.",
-                    )
-                };
-                ui.label(RichText::new(why).size(13.0).color(pal().text2));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if Btn::new(tr("重试", "Retry")).show(ui).clicked() {
-                        b.act(&format!("retry\t{}", d.id));
-                    }
-                    to_net_check = Btn::new(tr("检测网络", "Check Network")).icon(ic::BOLT).look(Look::Primary).show(ui).clicked();
-                    to_settings = Btn::new(tr("去设置", "Go to Settings")).show(ui).clicked();
-                });
-            });
-        });
-        if to_net_check {
-            let snap = self.b.snap();
-            self.jump_settings(SettingsTarget::NetCheck);
-            self.start_net_check(ui.ctx(), &snap, None, None);
-        } else if to_settings {
-            self.jump_settings(SettingsTarget::Relays);
+        // Its own rim on top (`::after`); a green ring while controlled.
+        if ctl {
+            p.rect_stroke(rect, DEV_RADIUS, Stroke::new(1.5, c.green), StrokeKind::Inside);
+        } else {
+            rim(&p, rect, DEV_RADIUS);
         }
-    }
+        dev_transform_since(ui, start, dev_scale_about(rect.center(), press), false);
+        if card.hovered() && matches!(tap, Tap::Control | Tap::Why) {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
-    fn row_menu(&mut self, ui: &mut egui::Ui, d: &Dev) {
-        let online = matches!(d.status, Status::Online { .. });
-        let more_label = if is_en() { format!("More for {}", d.name) } else { format!("更多 {}", d.name) };
-        let more = icon_button(ui, ic::MORE, 32.0, 16.0, &more_label, false);
-        let can_term = !self.host_only && !d.phone;
+        if card.clicked() {
+            match tap {
+                Tap::Control => self.b.control(d.id, &d.name),
+                Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
+                Tap::Phone => self.toast(
+                    Tone::Info,
+                    tr("手机只能控制电脑，不能被控制", "Phones can control PCs but can't be controlled"),
+                ),
+                Tap::Offline => {
+                    let msg = if is_en() {
+                        format!("\"{}\" is offline. Click it again once it's online.", d.name)
+                    } else {
+                        format!("「{}」离线，上线后点一下就能控制", d.name)
+                    };
+                    self.toast(Tone::Info, msg);
+                }
+                Tap::Nothing => {}
+            }
+        }
+        let remembered = |d: &Dev| {
+            if is_en() {
+                format!("Remembered \"{}\" mutually; if this is your own device, set it as \"My Devices\" via ···", d.name)
+            } else {
+                format!("已和「{}」互相记住；若为本人设备，可在 ··· 设为「我的设备」", d.name)
+            }
+        };
+        match act {
+            Some(Act::Agree) => match self.b.request(&format!("agree\t{}", d.id)) {
+                Ok(_) => {
+                    self.scroll_to_dev = Some(d.id);
+                    self.highlight_dev = Some((d.id, Instant::now()));
+                    self.toast(Tone::Ok, remembered(d));
+                }
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            },
+            Some(Act::Decline) => self.b.act(&format!("refuse\t{}", d.id)),
+            Some(Act::Cancel) => self.b.cancel_control(d.id),
+            Some(Act::CancelRemember) => self.b.act(&format!("cancel-remember\t{}", d.id)),
+            Some(Act::Remember) => match self.b.request(&format!("remember\t{}", d.id)) {
+                Ok(both) if both.trim() == "both" => {
+                    self.scroll_to_dev = Some(d.id);
+                    self.highlight_dev = Some((d.id, Instant::now()));
+                    self.toast(Tone::Ok, remembered(d));
+                }
+                Ok(_) => {}
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            },
+            None => {}
+        }
         egui::Popup::menu(&more).align(RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
             ui.set_width(MENU_WIDTH);
             ui.spacing_mut().item_spacing.y = 0.0;
-            if can_term && menu_item_enabled(ui, Some(ic::TERM), tr("终端", "Terminal"), None, false, false, online).clicked() {
-                ui.close();
-                if super::backend::PREVIEW {
-                    self.b.preview_only();
-                } else if let Err(e) = crate::term::open_window(d.id, &d.name) {
-                    let msg = if is_en() { format!("Could not open terminal: {e:#}") } else { format!("无法打开终端：{e:#}") };
-                    self.toast(Tone::Err, msg);
-                }
+            self.row_menu(ui, d);
+        });
+        egui::Popup::context_menu(&card).show(|ui| {
+            ui.set_width(MENU_WIDTH);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            self.row_menu(ui, d);
+        });
+    }
+
+    /// What 「…」 and a right click on a card offer.
+    fn row_menu(&mut self, ui: &mut egui::Ui, d: &Dev) {
+        let online = matches!(d.status, Status::Online { .. });
+        let can_term = !self.host_only && !d.phone;
+        if can_term && menu_item_enabled(ui, Some(ic::TERM), tr("终端", "Terminal"), None, false, false, online).clicked() {
+            ui.close();
+            if super::backend::PREVIEW {
+                self.b.preview_only();
+            } else if let Err(e) = crate::term::open_window(d.id, &d.name) {
+                let msg = if is_en() { format!("Could not open terminal: {e:#}") } else { format!("无法打开终端：{e:#}") };
+                self.toast(Tone::Err, msg);
             }
-            if d.listed {
-                if menu_item(ui, Some(ic::RENAME), tr("重命名", "Rename"), None, false, false).clicked() {
-                    self.renaming = Some((d.id, d.name.clone()));
+        }
+        if d.listed {
+            if menu_item(ui, Some(ic::RENAME), tr("重命名", "Rename"), None, false, false).clicked() {
+                self.renaming = Some((d.id, d.name.clone()));
+                ui.close();
+            }
+            menu_sep(ui);
+            menu_head(ui, tr("该设备连入本机时", "When controlling this PC"));
+            for (auto, title, sub) in [
+                (true, tr("我的设备", "My Devices"), tr("免确认", "Auto-accept")),
+                (false, tr("信任设备", "Trusted Devices"), tr("需确认", "Ask first")),
+            ] {
+                if menu_item(ui, None, title, Some(sub), d.auto == auto, false).clicked() {
                     ui.close();
-                }
-                menu_sep(ui);
-                menu_head(ui, tr("该设备连入本机时", "When controlling this PC"));
-                for (auto, title, sub) in [
-                    (true, tr("我的设备", "My Devices"), tr("免确认", "Auto-accept")),
-                    (false, tr("信任设备", "Trusted Devices"), tr("需确认", "Ask first")),
-                ] {
-                    if menu_item(ui, None, title, Some(sub), d.auto == auto, false).clicked() {
-                        ui.close();
-                        if d.auto != auto {
-                            self.b.act(&format!("auto\t{}\t{}", d.id, auto as u8));
-                            self.scroll_to_dev = Some(d.id);
-                            self.highlight_dev = Some((d.id, Instant::now()));
-                            let msg = if auto {
-                                if is_en() {
-                                    format!(
-                                        "\"{}\" can now connect without confirmation (set it on the other device too for two-way auto-accept)",
-                                        d.name
-                                    )
-                                } else if d.phone {
-                                    format!("「{}」以后连入本机免确认", d.name)
-                                } else {
-                                    format!("「{}」以后连入本机免确认（如需双向免确认，请在对方设备同样设置）", d.name)
-                                }
-                            } else if is_en() {
-                                format!("\"{}\" will now ask before connecting to this PC", d.name)
+                    if d.auto != auto {
+                        self.b.act(&format!("auto\t{}\t{}", d.id, auto as u8));
+                        self.scroll_to_dev = Some(d.id);
+                        self.highlight_dev = Some((d.id, Instant::now()));
+                        let msg = if auto {
+                            if is_en() {
+                                format!(
+                                    "\"{}\" can now connect without confirmation (set it on the other device too for two-way auto-accept)",
+                                    d.name
+                                )
+                            } else if d.phone {
+                                format!("「{}」以后连入本机免确认", d.name)
                             } else {
-                                format!("「{}」以后连入本机需确认", d.name)
-                            };
-                            self.toast(Tone::Ok, msg);
-                        }
+                                format!("「{}」以后连入本机免确认（如需双向免确认，请在对方设备同样设置）", d.name)
+                            }
+                        } else if is_en() {
+                            format!("\"{}\" will now ask before connecting to this PC", d.name)
+                        } else {
+                            format!("「{}」以后连入本机需确认", d.name)
+                        };
+                        self.toast(Tone::Ok, msg);
                     }
                 }
             }
-            if d.listed || can_term {
-                menu_sep(ui);
-            }
-            if menu_item(ui, Some(ic::DEL), tr("删除", "Remove"), None, false, true).clicked() {
-                ui.close();
-                let there = matches!(d.status, Status::Online { .. } | Status::Unreachable);
-                self.confirm = Some(Confirm { id: d.id, name: d.name.clone(), there });
-            }
-        });
+        }
+        if d.listed || can_term {
+            menu_sep(ui);
+        }
+        if menu_item(ui, Some(ic::DEL), tr("删除", "Remove"), None, false, true).clicked() {
+            ui.close();
+            let there = matches!(d.status, Status::Online { .. } | Status::Unreachable);
+            self.confirm = Some(Confirm { id: d.id, name: d.name.clone(), there });
+        }
     }
 
     /// 删除 asks first: the window dims under a small dialog.

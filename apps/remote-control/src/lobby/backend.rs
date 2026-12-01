@@ -160,8 +160,20 @@ fn preview_snap() -> String {
         (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0"),
         (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0"),
     ];
+    // `RC_PREVIEW_EMPTY=1`: no devices (the empty page); `RC_PREVIEW_STATES=1`:
+    // more of what a card can show (see `Backend::start`).
+    if std::env::var_os("RC_PREVIEW_EMPTY").is_some() {
+        return t;
+    }
     for (n, listed, auto, st, rtt, path, lan, name, ask, phone) in devs {
         t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\n", id(n)));
+    }
+    if std::env::var_os("RC_PREVIEW_STATES").is_some() {
+        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\n", id(7)));
+        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\n", id(8)));
+        t.push_str("asking\t台式机\n");
+        t.push_str("code\tpreview-a\t40\n");
+        t.push_str("code\tpreview-b\t900\n");
     }
     t
 }
@@ -576,6 +588,25 @@ impl Backend {
         if PREVIEW {
             *sh.trouble.lock().unwrap() = None;
             *sh.snap.lock().unwrap() = parse_snap(&preview_snap()).0;
+            if std::env::var_os("RC_PREVIEW_STATES").is_some() {
+                // 笔记本 controlled, 台式机 waiting for its user; 无头服务器
+                // controlled, dropping into a reconnect after 3 s.
+                let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
+                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), child_pid: None, cancelled: false };
+                let mut s = sh.sessions.lock().unwrap();
+                s.insert(id(1), entry("笔记本", SessionState::Connected));
+                s.insert(id(3), entry("无头服务器", SessionState::Connected));
+                s.insert(id(4), entry("台式机", SessionState::Waiting));
+                drop(s);
+                let s2 = sh.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    if let Some(e) = s2.sessions.lock().unwrap().get_mut(&id(3)) {
+                        e.state = SessionState::Connecting;
+                    }
+                    s2.changed();
+                });
+            }
             log!("lobby: preview: made-up devices, no node, no service");
             return Ok(Backend { sh });
         }
