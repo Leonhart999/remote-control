@@ -843,7 +843,7 @@ impl EncodeBridge {
         timeout: Duration,
     ) -> Result<Option<crate::encode::Encoded>> {
         match self {
-            EncodeBridge::Direct => enc.encode(pic, timeout, None),
+            EncodeBridge::Direct => enc.encode(pic, timeout),
             EncodeBridge::CrossGpu { alt_gpu, src_staging, dst_staging, dst_pics, dst_gen, width, height } => {
                 if slot_gen == 0 || dst_gen.get(slot).copied() != Some(slot_gen) {
                     unsafe {
@@ -879,7 +879,7 @@ impl EncodeBridge {
                         *g = slot_gen;
                     }
                 }
-                enc.encode(&dst_pics[slot], timeout, None)
+                enc.encode(&dst_pics[slot], timeout)
             }
             EncodeBridge::Software { src_staging, nv12_buf, width, height } => {
                 unsafe {

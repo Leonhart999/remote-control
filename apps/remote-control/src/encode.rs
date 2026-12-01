@@ -575,11 +575,10 @@ impl Encoder {
 
     /// Encodes one NV12 (AYUV if `yuv444`) frame and waits up to `timeout` for the result.
     /// `None` means the encoder has not produced it yet; it comes with a later call.
-    /// `qp`: the quantiser for this frame, in QP-control mode.
-    pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration, qp: Option<u32>) -> Result<Option<Encoded>> {
+    pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration) -> Result<Option<Encoded>> {
         match &mut self.backend {
-            Backend::Qsv(q) => q.encode(nv12, timeout, qp, &mut self.rekeys_on_rate_change),
-            Backend::Mf(m) => m.encode(nv12, timeout, qp, &mut self.rekeys_on_rate_change),
+            Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.rekeys_on_rate_change),
+            Backend::Mf(m) => m.encode(nv12, timeout, &mut self.rekeys_on_rate_change),
             Backend::SwMf(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
         }
     }
@@ -599,7 +598,6 @@ impl MfEncoder {
         &mut self,
         nv12: &ID3D11Texture2D,
         timeout: Duration,
-        qp: Option<u32>,
         rekeys_on_rate_change: &mut bool,
     ) -> Result<Option<Encoded>> {
         let deadline = Instant::now() + timeout;
@@ -614,10 +612,6 @@ impl MfEncoder {
         }
         let dur = 10_000_000 / self.fps as i64;
         let sample = mf::sample_from_texture(nv12, self.index * dur, dur)?;
-        if let Some(qp) = qp {
-            let _ = mf::set_u64(&self.codec, &CODECAPI_AVEncVideoEncodeQP, qp as u64);
-            unsafe { sample.SetUINT64(&MFSampleExtension_VideoEncodeQP, qp as u64)? };
-        }
         self.index += 1;
         loop {
             match unsafe { self.mft.ProcessInput(0, &sample, 0) } {

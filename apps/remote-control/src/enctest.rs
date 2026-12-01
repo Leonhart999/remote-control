@@ -462,7 +462,7 @@ pub fn run(a: EncTestArgs) -> Result<()> {
             let budget = r as f64 / 8.0 / a.fps as f64;
             let t = Instant::now();
             conv.blt(src, 0, &nv12, full)?;
-            let Some(e) = enc.encode(&nv12, Duration::from_millis(200), None)? else { continue };
+            let Some(e) = enc.encode(&nv12, Duration::from_millis(200))? else { continue };
             enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             let pct = e.data.len() as f64 / budget * 100.0;
             if e.key || warm {
@@ -579,7 +579,7 @@ fn run_keys(
         let y = if measure { Some(luma(gpu, nv12, 0, w, h, &mut st_src)?) } else { None };
         pending.push_back((i, y));
         i += 1;
-        let out = enc.encode(nv12, Duration::from_millis(200), None)?;
+        let out = enc.encode(nv12, Duration::from_millis(200))?;
         if forced && a.key_mbps.is_some() {
             enc.set_bitrate((a.mbps * 1e6) as u32);
         }
@@ -723,7 +723,7 @@ fn run_yuv444(a: &EncTestArgs, gpu: &Gpu, cap: &mut Capture, (w, h): (u32, u32))
         for _ in 0..frames {
             let t = Instant::now();
             let e = loop {
-                if let Some(e) = enc.encode(&tex, Duration::from_millis(200), None)? {
+                if let Some(e) = enc.encode(&tex, Duration::from_millis(200))? {
                     break e;
                 }
             };
@@ -868,7 +868,7 @@ fn run_refine(
         let measure_moving = i + 1 == frames;
         let y = if measure_moving { Some(luma(gpu, nv12, 0, w, h, &mut st_src)?) } else { None };
         let e = loop {
-            if let Some(e) = enc.encode(nv12, Duration::from_millis(200), None)? {
+            if let Some(e) = enc.encode(nv12, Duration::from_millis(200))? {
                 break e;
             }
         };
@@ -964,7 +964,7 @@ fn run_churn(
             }
             i += 1;
             conv.blt(&tex, 0, nv12, full)?;
-            match enc.encode(nv12, Duration::from_millis(200), None) {
+            match enc.encode(nv12, Duration::from_millis(200)) {
                 Ok(Some(e)) => {
                     frames += 1;
                     if since_change >= 1 && !e.key {

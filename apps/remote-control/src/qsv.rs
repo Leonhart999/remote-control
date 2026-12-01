@@ -1255,7 +1255,6 @@ impl QsvEncoder {
         &mut self,
         nv12: &ID3D11Texture2D,
         timeout: Duration,
-        qp: Option<u32>,
         rekeys_on_rate_change: &mut bool,
     ) -> Result<Option<Encoded>> {
         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
@@ -1291,10 +1290,9 @@ impl QsvEncoder {
         let asked_key = std::mem::take(&mut self.key_next);
         let mut ctrl = MfxEncodeCtrl {
             frame_type: if asked_key { MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF | MFX_FRAMETYPE_IDR } else { 0 },
-            qp: qp.map_or(0, |q| q.min(51) as u16),
             ..Default::default()
         };
-        let ctrl_ptr = if asked_key || qp.is_some() { &mut ctrl as *mut MfxEncodeCtrl } else { std::ptr::null_mut() };
+        let ctrl_ptr = if asked_key { &mut ctrl as *mut MfxEncodeCtrl } else { std::ptr::null_mut() };
 
         let deadline = Instant::now() + timeout;
         let mut buf_retries = 0u32;
@@ -1371,7 +1369,7 @@ impl QsvEncoder {
                 *rekeys_on_rate_change = true;
                 crate::log!("encoder starts a key frame on every bitrate change; changing the bitrate rarely from now on");
             }
-            return Ok(Some(Encoded { data, key, qp, padding }));
+            return Ok(Some(Encoded { data, key, qp: None, padding }));
         }
     }
 }
