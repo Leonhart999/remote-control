@@ -1381,8 +1381,9 @@ fn apply_rate_params(params: &mut MfxVideoParam, bitrate_bps: u32, fps: u32, vbv
     let buf_kb = ((bitrate_bps as f64 / 8.0 / fps.max(1) as f64 * vbv_frames) / 1000.0).ceil().max(8.0) as u32;
     let scaled_buf = (buf_kb / mult).clamp(2, u16::MAX as u32) as u16;
     // Capped VBR (target == max) respects the bandwidth ceiling under motion
-    // while allowing still desktop frames to drop near 0 bytes instead of
-    // CBR-stuffing 49 KB/frame on QSV H.264 or starving keyframes on Tiger Lake HEVC.
+    // instead of CBR-stuffing 49 KB/frame on QSV H.264 or starving keyframes on
+    // Tiger Lake HEVC. A still picture still comes out at about half the budget
+    // per frame on HEVC; `refine_flat` in pipeline.rs ends the refining then.
     params.mfx.rate_control_method = MFX_RATECONTROL_VBR;
     params.mfx.brc_param_multiplier = BRC_MULT;
     params.mfx.target_kbps = scaled_kbps;
