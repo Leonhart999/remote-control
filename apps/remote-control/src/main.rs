@@ -46,7 +46,6 @@ mod pipeline;
 mod power;
 mod present;
 mod proto;
-mod qprate;
 mod qsv;
 mod quality;
 mod service;

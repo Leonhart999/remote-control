@@ -116,7 +116,6 @@ impl HostArgs {
                 vbv_frames: self.vbv.map(|v| v.clamp(0.25, 120.0)),
                 layers_hint: !self.no_hints,
                 scenario_hint: !self.no_hints,
-                qp_control: false,
                 yuv444: false,
                 allow_untrusted_hevc: false,
             },

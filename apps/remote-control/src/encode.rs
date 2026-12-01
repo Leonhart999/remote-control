@@ -191,9 +191,6 @@ pub struct EncOptions {
     pub layers_hint: bool,
     /// Tell the encoder this is desktop streaming (Chromium does this for Intel).
     pub scenario_hint: bool,
-    /// Choose the quantiser for every frame ourselves (see `qprate`) instead
-    /// of letting the encoder hold a bitrate.
-    pub qp_control: bool,
     /// HEVC only: full colour resolution (Main 4:4:4 profile, AYUV input)
     /// instead of 4:2:0 (NV12), so coloured text stays sharp.
     pub yuv444: bool,
@@ -210,7 +207,6 @@ impl Default for EncOptions {
             vbv_frames: None,
             layers_hint: true,
             scenario_hint: true,
-            qp_control: false,
             yuv444: false,
             allow_untrusted_hevc: false,
         }
@@ -276,7 +272,7 @@ impl Encoder {
         opts: EncOptions,
         extra: &[(&'static str, GUID, u64)],
     ) -> Result<Encoder> {
-        if extra.is_empty() && !opts.yuv444 && !opts.qp_control && crate::qsv::is_available(luid) {
+        if extra.is_empty() && !opts.yuv444 && crate::qsv::is_available(luid) {
             match crate::qsv::QsvEncoder::try_new(device, luid, width, height, fps, bitrate, opts) {
                 Ok(qsv) => {
                     let name = qsv.name.clone();
@@ -324,8 +320,8 @@ impl Encoder {
             let codec: ICodecAPI = mft.cast().context("no ICodecAPI")?;
             // Not every encoder takes every setting; the essential ones are the
             // rate control mode, the bitrate and low latency.
-            let mode = if opts.qp_control { eAVEncCommonRateControlMode_Quality } else { eAVEncCommonRateControlMode_CBR };
-            mf::set_u32(&codec, &CODECAPI_AVEncCommonRateControlMode, mode.0 as u32).context("rate control mode")?;
+            mf::set_u32(&codec, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32)
+                .context("rate control mode")?;
             mf::set_u32(&codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate).context("bitrate")?;
             mf::set_bool(&codec, &CODECAPI_AVLowLatencyMode, true).context("low latency mode")?;
             // A small rate buffer keeps every frame near its share of the
@@ -559,7 +555,7 @@ impl Encoder {
     /// (QSV: the rate it was made with). None: any.
     pub fn max_bitrate(&self) -> Option<u32> {
         match &self.backend {
-            Backend::Qsv(q) => q.max_bitrate(),
+            Backend::Qsv(q) => Some(q.max_bitrate()),
             Backend::Mf(_) | Backend::SwMf(_) => None,
         }
     }

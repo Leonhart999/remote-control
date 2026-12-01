@@ -74,7 +74,6 @@ const MFX_PICSTRUCT_PROGRESSIVE: u16 = 0x01;
 const MFX_CHROMAFORMAT_YUV420: u16 = 1;
 
 const MFX_RATECONTROL_VBR: u16 = 2;
-const MFX_RATECONTROL_CQP: u16 = 3;
 
 const MFX_TARGETUSAGE_BEST_QUALITY: u16 = 1;
 const MFX_TARGETUSAGE_BALANCED: u16 = 4;
@@ -880,7 +879,6 @@ pub struct QsvEncoder {
     index: u64,
     key_next: bool,
     rate_changed: bool,
-    qp_control: bool,
     reset_failed_until: Option<Instant>,
 }
 
@@ -1127,7 +1125,7 @@ impl QsvEncoder {
                 num_ext_param: 3,
                 ..Default::default()
             };
-            apply_rate_params(&mut params, bitrate, fps, vbv_frames, opts.qp_control);
+            apply_rate_params(&mut params, bitrate, fps, vbv_frames);
 
             // Try LowPower=ON (dedicated VDENC fixed-function hardware) first;
             // fall back to LowPower=OFF on older Gen iGPUs without VDENC, and
@@ -1167,7 +1165,7 @@ impl QsvEncoder {
             );
 
             let init_max_kbps = params.mfx.max_kbps.max(params.mfx.target_kbps).max(1);
-            let actual_bitrate = if !opts.qp_control && params.mfx.target_kbps > 0 {
+            let actual_bitrate = if params.mfx.target_kbps > 0 {
                 (params.mfx.target_kbps as u32) * (params.mfx.brc_param_multiplier.max(1) as u32) * 1000
             } else {
                 bitrate
@@ -1199,7 +1197,6 @@ impl QsvEncoder {
                 index: 0,
                 key_next: true,
                 rate_changed: false,
-                qp_control: opts.qp_control,
                 reset_failed_until: None,
             })
         }
@@ -1210,19 +1207,13 @@ impl QsvEncoder {
     }
 
     /// The highest bitrate `set_bitrate` reaches, bits/s: the rate the
-    /// encoder was made with (`init_max_kbps`). None in QP-control mode.
-    pub fn max_bitrate(&self) -> Option<u32> {
-        if self.qp_control {
-            return None;
-        }
+    /// encoder was made with (`init_max_kbps`).
+    pub fn max_bitrate(&self) -> u32 {
         let mult = self.params.mfx.brc_param_multiplier.max(1) as u32;
-        Some((self.init_max_kbps as u32).saturating_mul(mult).saturating_mul(1000))
+        (self.init_max_kbps as u32).saturating_mul(mult).saturating_mul(1000)
     }
 
     pub fn set_bitrate(&mut self, bps: u32) {
-        if self.qp_control {
-            return;
-        }
         if self.reset_failed_until.is_some_and(|t| Instant::now() < t) {
             return;
         }
@@ -1385,30 +1376,21 @@ impl QsvEncoder {
     }
 }
 
-fn apply_rate_params(params: &mut MfxVideoParam, bitrate_bps: u32, fps: u32, vbv_frames: f64, qp_control: bool) {
-    if qp_control {
-        params.mfx.rate_control_method = MFX_RATECONTROL_CQP;
-        params.mfx.brc_param_multiplier = 1;
-        params.mfx.initial_delay_in_kb = 26; // QPI
-        params.mfx.target_kbps = 26; // QPP
-        params.mfx.max_kbps = 26; // QPB
-        params.mfx.buffer_size_in_kb = 0;
-    } else {
-        let kbps = (bitrate_bps / 1000).max(100);
-        let mult = BRC_MULT as u32;
-        let scaled_kbps = (kbps / mult).clamp(1, u16::MAX as u32) as u16;
-        let buf_kb = ((bitrate_bps as f64 / 8.0 / fps.max(1) as f64 * vbv_frames) / 1000.0).ceil().max(8.0) as u32;
-        let scaled_buf = (buf_kb / mult).clamp(2, u16::MAX as u32) as u16;
-        // Capped VBR (target == max) respects the bandwidth ceiling under motion
-        // while allowing still desktop frames to drop near 0 bytes instead of
-        // CBR-stuffing 49 KB/frame on QSV H.264 or starving keyframes on Tiger Lake HEVC.
-        params.mfx.rate_control_method = MFX_RATECONTROL_VBR;
-        params.mfx.brc_param_multiplier = BRC_MULT;
-        params.mfx.target_kbps = scaled_kbps;
-        params.mfx.max_kbps = scaled_kbps;
-        params.mfx.buffer_size_in_kb = scaled_buf;
-        params.mfx.initial_delay_in_kb = (scaled_buf / 2).max(1);
-    }
+fn apply_rate_params(params: &mut MfxVideoParam, bitrate_bps: u32, fps: u32, vbv_frames: f64) {
+    let kbps = (bitrate_bps / 1000).max(100);
+    let mult = BRC_MULT as u32;
+    let scaled_kbps = (kbps / mult).clamp(1, u16::MAX as u32) as u16;
+    let buf_kb = ((bitrate_bps as f64 / 8.0 / fps.max(1) as f64 * vbv_frames) / 1000.0).ceil().max(8.0) as u32;
+    let scaled_buf = (buf_kb / mult).clamp(2, u16::MAX as u32) as u16;
+    // Capped VBR (target == max) respects the bandwidth ceiling under motion
+    // while allowing still desktop frames to drop near 0 bytes instead of
+    // CBR-stuffing 49 KB/frame on QSV H.264 or starving keyframes on Tiger Lake HEVC.
+    params.mfx.rate_control_method = MFX_RATECONTROL_VBR;
+    params.mfx.brc_param_multiplier = BRC_MULT;
+    params.mfx.target_kbps = scaled_kbps;
+    params.mfx.max_kbps = scaled_kbps;
+    params.mfx.buffer_size_in_kb = scaled_buf;
+    params.mfx.initial_delay_in_kb = (scaled_buf / 2).max(1);
 }
 
 impl Drop for QsvEncoder {
@@ -1427,7 +1409,7 @@ mod tests {
     #[test]
     fn rate_params_scale_high_bitrates_without_u16_overflow() {
         let mut p = MfxVideoParam::default();
-        apply_rate_params(&mut p, 80_000_000, 120, 1.0, false);
+        apply_rate_params(&mut p, 80_000_000, 120, 1.0);
         assert_eq!(p.mfx.rate_control_method, MFX_RATECONTROL_VBR);
         assert_eq!(p.mfx.brc_param_multiplier, BRC_MULT);
         assert_eq!(p.mfx.target_kbps as u32 * p.mfx.brc_param_multiplier as u32, 80_000);
@@ -1435,7 +1417,7 @@ mod tests {
         assert!(p.mfx.buffer_size_in_kb >= 2);
         assert!(p.mfx.initial_delay_in_kb >= 1);
 
-        apply_rate_params(&mut p, 150_000_000, 120, 1.0, false);
+        apply_rate_params(&mut p, 150_000_000, 120, 1.0);
         assert_eq!(p.mfx.target_kbps as u32 * p.mfx.brc_param_multiplier as u32, 150_000);
     }
 }
