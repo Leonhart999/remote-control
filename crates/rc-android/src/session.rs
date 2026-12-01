@@ -674,7 +674,7 @@ struct ConnTasks {
 }
 
 impl ConnTasks {
-    fn abort_all(self) {
+    fn abort_all(&self) {
         self.writer.abort();
         self.reader.abort();
         self.pinger.abort();
@@ -1024,6 +1024,7 @@ async fn run_session(
         }
 
         let mut lost: Option<Rejoin> = None;
+        let mut fresh = None;
         match ev {
             LoopEvent::Outbound(Some(msg)) => {
                 let _ = tasks.out_tx.send(msg);
@@ -1099,24 +1100,7 @@ async fn run_session(
                             return;
                         }
                         line = new_line;
-                        conn = new_conn;
-                        *conn_slot.lock().unwrap() = Some(conn.clone());
-                        *ep_slot.lock().unwrap() = line.own_ep();
-                        fast_rtt.reset();
-                        last_emitted_rtt = 0;
-                        peer.audio.runtime.request_reset();
-                        tasks = spawn_conn_tasks(
-                            &conn,
-                            new_send,
-                            new_recv,
-                            &ctrl_tx,
-                            &frame_q,
-                            &audio_tx,
-                            &peer.away,
-                        );
-                        last_heard = Instant::now();
-                        live = false;
-                        consent = false;
+                        fresh = Some((new_conn, new_send, new_recv));
                     }
                     Err(err2) => {
                         if !cancel.load(Ordering::Relaxed) {
@@ -1303,56 +1287,54 @@ async fn run_session(
             },
         }
 
-        let Some(why) = lost else { continue };
-        tasks.abort_all();
-        let since = *rejoin_since.get_or_insert_with(Instant::now);
-        cb.on_session_state(
-            "connecting",
-            match why {
-                Rejoin::Handoff => "对方正在切换后台服务，重连中…",
-                Rejoin::Lost => "连接中断，重连中…",
-            },
-        );
-        let rejoined = rejoin(&peer, &mut line, why, since + REJOIN_FOR, &cancel, &ep_slot, &net_change, &cb).await;
-        match rejoined {
-            Ok((new_conn, new_send, new_recv)) => {
-                if cancel.load(Ordering::Relaxed) {
-                    new_conn.close(0u32.into(), b"cancelled");
+        if let Some(why) = lost {
+            tasks.abort_all();
+            let since = *rejoin_since.get_or_insert_with(Instant::now);
+            cb.on_session_state(
+                "connecting",
+                match why {
+                    Rejoin::Handoff => "对方正在切换后台服务，重连中…",
+                    Rejoin::Lost => "连接中断，重连中…",
+                },
+            );
+            let rejoined = rejoin(&peer, &mut line, why, since + REJOIN_FOR, &cancel, &ep_slot, &net_change, &cb).await;
+            match rejoined {
+                Ok(parts) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        parts.0.close(0u32.into(), b"cancelled");
+                        line.close().await;
+                        return;
+                    }
+                    fresh = Some(parts);
+                }
+                Err(e) => {
+                    if !cancel.load(Ordering::Relaxed) {
+                        cb.on_session_state("disconnected", &e);
+                    }
                     line.close().await;
                     return;
                 }
-                // Taps and keys from while it was down are stale; the view
-                // settings went along in the hello.
-                while ctrl_rx.try_recv().is_ok() {}
-                conn = new_conn;
-                *conn_slot.lock().unwrap() = Some(conn.clone());
-                *ep_slot.lock().unwrap() = line.own_ep();
-                fast_rtt.reset();
-                last_emitted_rtt = 0;
-                peer.audio.runtime.request_reset();
-                tasks = spawn_conn_tasks(
-                    &conn,
-                    new_send,
-                    new_recv,
-                    &ctrl_tx,
-                    &frame_q,
-                    &audio_tx,
-                    &peer.away,
-                );
-                last_heard = Instant::now();
-                live = false;
-                consent = false;
-                // `Info` on the new connection says "connected" again.
-                connected_notified = false;
-            }
-            Err(e) => {
-                if !cancel.load(Ordering::Relaxed) {
-                    cb.on_session_state("disconnected", &e);
-                }
-                line.close().await;
-                return;
             }
         }
+
+        // A new connection (redialed or another line).
+        let Some((new_conn, new_send, new_recv)) = fresh else { continue };
+        // Taps and keys from while it was down or switching are stale; the
+        // view settings went along in the hello.
+        while ctrl_rx.try_recv().is_ok() {}
+        conn = new_conn;
+        *conn_slot.lock().unwrap() = Some(conn.clone());
+        *ep_slot.lock().unwrap() = line.own_ep();
+        fast_rtt.reset();
+        last_emitted_rtt = 0;
+        peer.audio.runtime.request_reset();
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away);
+        last_heard = Instant::now();
+        live = false;
+        consent = false;
+        // `Info` on the new connection says "connected" again (the host may
+        // ask its user first).
+        connected_notified = false;
     }
 
     if !cancel.load(Ordering::Relaxed) {

@@ -530,8 +530,9 @@ const PAUSE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Video and input never go through a public relay: while the only way left
 /// is one, the picture pauses; if no direct way (or own relay) comes back
-/// within `PAUSE_LIMIT`, the session ends. The picture also pauses (with no
-/// limit and nothing told the viewer) while the viewer is in the background.
+/// within `PAUSE_LIMIT` (not counting time the viewer is away), the session
+/// ends. The picture also pauses (with no limit and nothing told the viewer)
+/// while the viewer is in the background.
 async fn watch_path(
     conn: Connection,
     tx: Arc<VideoTx>,
@@ -546,6 +547,11 @@ async fn watch_path(
         tick.tick().await;
         let (kind, addr, _) = net::selected_path(&conn);
         let public = kind == net::PathKind::Public;
+        let away = sh.viewer_away.load(Ordering::Relaxed);
+        // Nothing is shown while the viewer is away: the limit runs once it is back.
+        if away && since.is_some() {
+            since = Some(Instant::now());
+        }
         match (public, since) {
             (true, None) => {
                 log!("only a public relay ({addr}) between us: picture paused");
@@ -564,7 +570,7 @@ async fn watch_path(
             }
             _ => {}
         }
-        let want = since.is_some() || sh.viewer_away.load(Ordering::Relaxed);
+        let want = since.is_some() || away;
         if want != paused {
             paused = want;
             tx.paused.store(want, Ordering::Relaxed);
@@ -929,6 +935,9 @@ async fn control_loop(
             }
             Msg::Throttle { fps } => {
                 if sh.viewer_away.swap(false, Ordering::Relaxed) {
+                    // Its clock may not have run while it slept: the next tick starts anew.
+                    input_guard = crate::input_guard::InputGuard::new();
+                    batch_verdict = crate::input_guard::InputVerdict::Accept;
                     sh.wake_win_watch();
                     log!("viewer is back: picture goes on");
                 }
