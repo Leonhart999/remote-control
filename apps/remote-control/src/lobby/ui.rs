@@ -1568,10 +1568,15 @@ fn set_rows_id() -> Id {
 /// by the card under its lines.
 fn set_row_hover(ui: &egui::Ui, rect: Rect, id: Id, hot: bool) {
     let ht = w_anim(ui.ctx(), id.with("hot"), hot as u8 as f32, 0.2, W_EASE);
-    if ht > 0.0 {
+    set_row_fill(ui, rect, ht);
+}
+
+/// Has the card paint `rect` with the hover colour at `t` (0..1).
+fn set_row_fill(ui: &egui::Ui, rect: Rect, t: f32) {
+    if t > 0.0 {
         ui.ctx().data_mut(|d| {
             if let Some(rows) = d.get_temp_mut_or_default::<Option<Vec<(Rect, f32)>>>(set_rows_id()) {
-                rows.push((rect, ht));
+                rows.push((rect, t));
             }
         });
     }
@@ -1712,7 +1717,7 @@ fn set_field(ui: &mut egui::Ui, edit: TextEdit<'_>, size: Vec2, pad: i8, font: F
     let r = child.add_enabled(enabled, edit.font(font).text_color(pal().text).frame(frame).desired_width(size.x));
     let c = pal();
     let f = w_anim(ui.ctx(), r.id.with("focus"), r.has_focus() as u8 as f32, 0.2, W_EASE);
-    let radius = if size.y >= 32.0 { 10.0 } else { 9.0 };
+    let radius = 10.0;
     let mut shapes = Vec::new();
     if f > 0.0 {
         shapes.push(egui::Shape::rect_stroke(rect, radius, Stroke::new(4.0 * f, w_accent_tint().gamma_multiply(f)), StrokeKind::Outside));
@@ -1798,11 +1803,37 @@ struct Item<'a> {
     first: bool,
     enabled: bool,
     right_width: f32,
+    /// A line under another (`.item.vd-sub`): no icon, 54px high.
+    sub: bool,
+    /// A "?" after the title (`.vd-info`): whether what it opens is open, and its name.
+    info: Option<(bool, &'a str)>,
 }
 
 impl<'a> Item<'a> {
     fn new(lead: Lead, title: &'a str) -> Self {
-        Item { title, title_font: bold(14.0), title_badge: None, desc: None, desc_suffix: None, lead, first: false, enabled: true, right_width: 260.0 }
+        Item {
+            title,
+            title_font: bold(14.0),
+            title_badge: None,
+            desc: None,
+            desc_suffix: None,
+            lead,
+            first: false,
+            enabled: true,
+            right_width: 260.0,
+            sub: false,
+            info: None,
+        }
+    }
+
+    fn sub(mut self) -> Self {
+        self.sub = true;
+        self
+    }
+
+    fn title_info(mut self, open: bool, name: &'a str) -> Self {
+        self.info = Some((open, name));
+        self
     }
 
     fn title_badge(mut self, text: &'a str, bg: Color32, fg: Color32) -> Self {
@@ -1830,7 +1861,8 @@ impl<'a> Item<'a> {
         self
     }
 
-    fn show(self, ui: &mut egui::Ui, right: impl FnOnce(&mut egui::Ui)) {
+    /// Returns the "?" after the title, if it has one.
+    fn show(self, ui: &mut egui::Ui, right: impl FnOnce(&mut egui::Ui)) -> Option<egui::Response> {
         // padding 10 14 10 16, an 18px icon, 14px to the text.
         const LEFT: f32 = 16.0;
         const RIGHT: f32 = 14.0;
@@ -1858,7 +1890,7 @@ impl<'a> Item<'a> {
             ui.painter().layout_job(job)
         });
         let text_h = title_h + desc.as_ref().map_or(0.0, |g| g.size().y);
-        let h = (text_h + 20.0).max(60.0);
+        let h = (text_h + 20.0).max(if self.sub { 54.0 } else { 60.0 });
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         if !self.first {
             ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
@@ -1870,6 +1902,7 @@ impl<'a> Item<'a> {
         }
         let lead_at = pos2(rect.left() + LEFT + 9.0, rect.center().y);
         match self.lead {
+            _ if self.sub => {}
             Lead::Icon(ch) => glyph(&p, lead_at, ch, 17.0, w_accent_text()),
             Lead::Dot(col) => w_dot(&p, lead_at, col),
             Lead::Spin => spin(ui, lead_at, 8.0, 2.0, w_accent_text()),
@@ -1882,7 +1915,7 @@ impl<'a> Item<'a> {
             let g = p.layout_no_wrap(tag.to_string(), bold(10.5), fg);
             let bw = g.size().x + 14.0;
             let bh = g.size().y + 2.0;
-            let bx = x + title_w + 6.0;
+            let bx = x + title_w + 7.0;
             let by = y + (title_h - bh) / 2.0;
             p.rect_filled(Rect::from_min_size(pos2(bx, by), vec2(bw, bh)), bh / 2.0, bg);
             p.galley(pos2(bx + 7.0, by + 1.0), g, fg);
@@ -1890,6 +1923,16 @@ impl<'a> Item<'a> {
         if let Some(g) = desc {
             p.galley(pos2(x, y + title_h), g, c.text2);
         }
+        // A 17px ring with a bold "?": brighter under the pointer or while open (.2s).
+        let info = self.info.map(|(open, name)| {
+            let at = Rect::from_min_size(pos2(x + title_w + 7.0, y + (title_line - 17.0) / 2.0), Vec2::splat(17.0));
+            let r = ui.interact(at, resp.id.with("info"), Sense::click());
+            r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, name));
+            let k = w_anim(ui.ctx(), r.id.with("hot"), (open || r.hovered()) as u8 as f32, 0.2, W_CSS_EASE);
+            p.rect_stroke(at, 8.5, Stroke::new(1.5, c.text3.lerp_to_gamma(c.text2, k)), StrokeKind::Inside);
+            p.text(at.center(), Align2::CENTER_CENTER, "?", bold(10.5), c.text2.lerp_to_gamma(c.text, k));
+            r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name)
+        });
         let right_rect = Rect::from_min_max(pos2(rect.right() - RIGHT - right_w, rect.top()), pos2(rect.right() - RIGHT, rect.bottom()));
         ui.scope_builder(UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1907,7 +1950,121 @@ impl<'a> Item<'a> {
         // The scope moves the cursor to below what it holds, which sits in
         // the middle of the line (or is nothing): the next line starts below this one.
         ui.advance_cursor_after_rect(rect);
+        info
     }
+}
+
+/// A paragraph `indent` in from the left, wrapped to the rest of the width.
+fn set_para(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32, line: f32, indent: f32) {
+    let w = ui.available_width();
+    let g = set_text(ui, text, font, color, line, w - indent);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
+    ui.painter().galley(rect.min + vec2(indent, 0.0), g, color);
+}
+
+/// A faint band under a line of a card (`.vd-help`): `body` in 13px, then
+/// `dim` in the third text colour with a `hide` link at the end of its
+/// line. Returns whether the link was clicked.
+fn set_band(ui: &mut egui::Ui, body: &str, color: Color32, dim: &str, hide: &str) -> bool {
+    let c = pal();
+    let w = ui.available_width();
+    let text_w = w - 48.0 - 16.0;
+    let g = set_text(ui, body, font(13.0), color, 18.85, text_w);
+    let d = (!dim.is_empty()).then(|| set_text(ui, dim, font(13.0), c.text3, 18.85, text_w - 80.0));
+    let row_h = d.as_ref().map_or(0.0, |d| d.size().y).max(26.0);
+    let gh = g.size().y;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 10.0 + gh + row_h + 12.0), Sense::hover());
+    set_row_fill(ui, rect, 1.0);
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
+    let x = rect.left() + 48.0;
+    ui.painter().galley(pos2(x, rect.top() + 10.0), g, color);
+    let row = Rect::from_min_size(pos2(x, rect.top() + 10.0 + gh), vec2(rect.right() - 16.0 - x, row_h));
+    if let Some(d) = d {
+        ui.painter().galley(pos2(x, row.bottom() - d.size().y), d, c.text3);
+    }
+    let mut hit = false;
+    ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)), |ui| {
+        hit = Btn::new(hide).look(Look::Link).height(26.0).show(ui).clicked();
+    });
+    ui.advance_cursor_after_rect(rect);
+    hit
+}
+
+/// The line that adds one more (`.item.add`), its icon `indent` in: bold,
+/// in the accent's text colour, its plus turning a quarter and growing on
+/// hover (.5s spring). With a `note` (at the limit) it is grey, shows the
+/// note on the right, and does nothing.
+fn set_add_row(ui: &mut egui::Ui, label: &str, indent: f32, first: bool, note: Option<&str>) -> egui::Response {
+    let on = note.is_none();
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), if on { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, label));
+    let c = pal();
+    if !first {
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep));
+    }
+    let hot = on && r.hovered();
+    set_row_hover(ui, rect, r.id, hot);
+    let k = w_anim(ui.ctx(), r.id.with("plus"), hot as u8 as f32, 0.5, W_SPRING);
+    let col = if on { w_accent_text() } else { c.text3 };
+    let p = ui.painter();
+    w_glyph(p, pos2(rect.left() + indent + 9.0, rect.center().y), ic::PLUS, 17.0 * (1.0 + 0.15 * k), col, k * std::f32::consts::FRAC_PI_2);
+    p.text(pos2(rect.left() + indent + 32.0, rect.center().y), Align2::LEFT_CENTER, label, bold(14.0), col);
+    if let Some(n) = note {
+        p.text(pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, n, font(12.0), c.text3);
+    }
+    if on { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
+}
+
+/// A row of the new-display form (`.vd-row`, padding 4 6): a 52px label,
+/// 6px, then `add` (chips 4px apart).
+fn set_vd_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let (r, _) = ui.allocate_exact_size(vec2(52.0, 28.0), Sense::hover());
+        if !label.is_empty() {
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, font(12.0), pal().text2);
+        }
+        ui.add_space(2.0);
+        add(ui);
+    });
+    ui.add_space(4.0);
+}
+
+/// A preset of the new-display form (`.vd-chip`): a 28px pill; chosen, the
+/// primary fill. It shrinks while pressed and springs back.
+fn set_chip(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let c = pal();
+    let f = if on { bold(12.0) } else { font(12.0) };
+    let g = ui.painter().layout_no_wrap(text.to_string(), f.clone(), Color32::PLACEHOLDER);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 28.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, text));
+    let down = r.is_pointer_button_down_on();
+    let ht = w_anim(ui.ctx(), r.id.with("hot"), r.hovered() as u8 as f32, 0.15, W_CSS_EASE);
+    let press = w_anim(ui.ctx(), r.id.with("down"), down as u8 as f32, if down { 0.08 } else { 0.4 }, W_SPRING);
+    let br = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.1 * press));
+    let rad = br.height() / 2.0;
+    let p = ui.painter();
+    let text_col = if on {
+        p.add(w_shadow(br, rad, WShadow::outer(0.0, 4.0, 12.0, -6.0, rgba(0x000000, 0.45))));
+        p.add(w_fill(br, rad, c.btn_primary, c.btn_primary_lo));
+        p.add(w_shadow(br, rad, WShadow::inset(0.0, 1.0, 0.0, 0.0, rgba(0xffffff, 0.3))));
+        c.on_accent
+    } else {
+        p.rect(br, rad, c.fill.lerp_to_gamma(c.fill_hover, ht), Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+        c.text
+    };
+    let g = if press > 0.0 { p.layout_no_wrap(text.to_string(), FontId::new(f.size * (1.0 - 0.1 * press), f.family), text_col) } else { g };
+    p.galley(br.center() - g.size() / 2.0, g, text_col);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A number of the new-display form (`input.field.vd-num`): 66×28, centred,
+/// digits only.
+fn set_num(ui: &mut egui::Ui, text: &mut String) {
+    let edit = TextEdit::singleline(text).horizontal_align(Align::Center);
+    set_field(ui, edit, vec2(66.0, 28.0), 4, font(12.0), true);
+    text.retain(|c| c.is_ascii_digit());
 }
 
 /// A wide button with an icon in the side pane; `on`: the page shown, with
@@ -3438,7 +3595,7 @@ impl App {
                     } else {
                         tr("安装中…", "Installing…")
                     };
-                    Btn::new(label).enabled(false).show(ui);
+                    Btn::new(label).busy().enabled(false).show(ui);
                 } else if !installed {
                     if Btn::new(tr("安装", "Install")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
                         b.service(true);
@@ -3737,183 +3894,160 @@ impl App {
         copy_report: &mut Option<String>,
     ) {
         use crate::doctor::{FixAction, Level};
-
-        // Subtle separator from the Network Check item row above.
-        let sep = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover()).0;
-        ui.painter().line_segment([sep.left_center(), sep.right_center()], Stroke::new(1.0, veil(14)));
-
-        Frame::new().inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 14 }).show(ui, |ui| {
+        let c = pal();
+        // `.doc`: under the network check line, past its icon (padding 4 16 16 48).
+        let top = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, c.sep));
+        // Icon, its colour, and the tint of the card it is on.
+        let look = |l: Level| match l {
+            Level::Ok => (ic::OK, c.green, c.green_tint),
+            Level::Warn => (ic::WARN, c.amber_text, c.amber_tint),
+            Level::Err => (ic::ERR, c.danger, c.red_tint),
+            Level::Info => (ic::INFO, w_accent_text(), w_accent_tint()),
+        };
+        Frame::new().inner_margin(Margin { left: 48, right: 16, top: 4, bottom: 16 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
 
-            // 1. Overall verdict banner
-            let (v_base, v_fg, v_icon) = match rep.level {
-                Level::Ok => (pal().green, pal().green, ic::OK),
-                Level::Warn => (pal().amber, pal().amber_text, ic::WARN),
-                Level::Err => (pal().red, pal().danger, ic::ERR),
-                Level::Info => (accent(), link(), ic::INFO),
-            };
-            Frame::new()
-                .fill(v_base.gamma_multiply(0.10))
-                .stroke(Stroke::new(1.0, v_base.gamma_multiply(0.24)))
-                .corner_radius(8)
-                .inner_margin(Margin { left: 12, right: 10, top: 9, bottom: 9 })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let full = ui.available_rect_before_wrap();
-                    let mut acts = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(Rect::from_min_size(full.min, vec2(full.width(), 44.0)))
-                            .layout(Layout::right_to_left(Align::Center)),
-                    );
-                    if Btn::new(tr("复制报告", "Copy Report")).icon(ic::COPY).look(Look::Ghost).show(&mut acts).clicked() {
-                        *copy_report = Some(rep.to_plain_text());
-                    }
-                    let btn_left = if acts.min_rect().width() > 0.0 { acts.min_rect().left() - 8.0 } else { full.right() };
-                    let icon_r = Rect::from_min_size(full.min, vec2(18.0, 22.0));
-                    glyph(ui.painter(), icon_r.center(), v_icon, 16.0, v_fg);
-                    let text_x = full.left() + 22.0;
-                    let label_w = (btn_left - text_x).max(60.0);
-                    let mut left = ui.new_child(
-                        UiBuilder::new().max_rect(Rect::from_min_size(pos2(text_x, full.top()), vec2(label_w, f32::INFINITY))),
-                    );
-                    left.spacing_mut().item_spacing.y = 2.0;
-                    left.add(egui::Label::new(RichText::new(&rep.headline).font(bold(13.5)).color(pal().text)).wrap());
-                    if !rep.summary.is_empty() {
-                        left.add(egui::Label::new(RichText::new(&rep.summary).size(12.0).color(pal().text2)).wrap());
-                    }
-                    let total_h = left.min_rect().height().max(acts.min_rect().height()).max(22.0);
-                    ui.allocate_exact_size(vec2(full.width(), total_h), Sense::hover());
-                });
+            // `.doc-verdict`: the overall result on its colour, 复制报告 at the top right.
+            let (v_icon, v_fg, v_bg) = look(rep.level);
+            Frame::new().fill(v_bg).corner_radius(14).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 12 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let full = ui.available_rect_before_wrap();
+                let mut acts = ui.new_child(
+                    UiBuilder::new().max_rect(Rect::from_min_size(full.min, vec2(full.width(), 30.0))).layout(Layout::right_to_left(Align::Min)),
+                );
+                if Btn::new(tr("复制报告", "Copy Report")).icon(ic::COPY).look(Look::Ghost).height(30.0).show(&mut acts).clicked() {
+                    *copy_report = Some(rep.to_plain_text());
+                }
+                let text_x = full.left() + 19.0 + 10.0;
+                let text_w = (acts.min_rect().left() - 10.0 - text_x).max(60.0);
+                glyph(ui.painter(), pos2(full.left() + 9.5, full.top() + 10.5), v_icon, 17.0, v_fg);
+                let mut y = full.top();
+                let h = set_text(ui, &rep.headline, bold(13.5), c.text, 19.6, text_w);
+                let hh = h.size().y;
+                ui.painter().galley(pos2(text_x, y), h, c.text);
+                y += hh;
+                if !rep.summary.is_empty() {
+                    let s = set_text(ui, &rep.summary, font(12.0), c.text2, 17.4, text_w);
+                    let sh = s.size().y;
+                    ui.painter().galley(pos2(text_x, y), s, c.text2);
+                    y += sh;
+                }
+                ui.allocate_exact_size(vec2(full.width(), (y - full.top()).max(30.0)), Sense::hover());
+            });
 
-            // 2. Expanded cards for Err / Warn (and Info items that have guidance/actions)
+            // `.doc-issue`: what to fix, each on a faint card ringed in its colour.
             let expanded: Vec<_> = rep
                 .items
                 .iter()
                 .filter(|it| matches!(it.level, Level::Err | Level::Warn) || (it.level == Level::Info && (!it.guidance.is_empty() || !it.actions.is_empty())))
                 .collect();
             for item in expanded {
-                let (base, fg, icon) = match item.level {
-                    Level::Err => (pal().red, pal().danger, ic::ERR),
-                    Level::Warn => (pal().amber, pal().amber_text, ic::WARN),
-                    Level::Info => (accent(), link(), ic::INFO),
-                    Level::Ok => (pal().green, pal().green, ic::OK),
-                };
-                Frame::new()
-                    .fill(veil(5))
-                    .stroke(Stroke::new(1.0, base.gamma_multiply(0.26)))
-                    .corner_radius(8)
-                    .inner_margin(Margin { left: 12, right: 12, top: 9, bottom: 10 })
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal(|ui| {
-                            let ir = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover()).0;
-                            glyph(ui.painter(), ir.center(), icon, 14.0, fg);
-                            ui.add_space(3.0);
-                            ui.add(egui::Label::new(RichText::new(&item.title).font(bold(13.0)).color(pal().text)).wrap());
-                        });
-                        if !item.detail.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&item.detail).size(12.0).color(pal().text2)).wrap());
-                        }
-                        if !item.guidance.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&item.guidance).size(12.5).color(pal().text.gamma_multiply(0.92))).wrap());
-                        }
-                        if !item.actions.is_empty() {
-                            ui.add_space(3.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                for act in &item.actions {
-                                    let is_direct_fix = matches!(
-                                        act,
-                                        FixAction::EnablePublicRelays
-                                            | FixAction::EnableLanDiscovery
-                                            | FixAction::EnableIpv6 { .. }
-                                            | FixAction::AllowFirewall
-                                            | FixAction::SetPrivateNetwork
-                                    );
-                                    let mut btn = Btn::new(act.label());
-                                    if is_direct_fix {
-                                        btn = btn.look(Look::Primary).enabled(!busy);
-                                        if act.needs_admin() {
-                                            btn = btn.icon(ic::SHIELD);
-                                        }
-                                    } else if matches!(act, FixAction::CopyText { .. }) {
-                                        btn = btn.icon(ic::COPY);
-                                    } else if matches!(
-                                        act,
-                                        FixAction::OpenUrl { .. } | FixAction::OpenNetworkAdapters | FixAction::OpenNetworkSettings
-                                    ) {
-                                        btn = btn.icon(ic::LINK);
-                                    }
-                                    if btn.show(ui).clicked() {
-                                        *pending_action = Some(act.clone());
-                                    }
+                ui.add_space(8.0);
+                let (icon, fg, ring) = look(item.level);
+                let card = Frame::new().fill(w_row_hover()).corner_radius(14).inner_margin(Margin::symmetric(13, 11)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let w = ui.available_width();
+                    let g = set_text(ui, &item.title, bold(13.0), c.text, 18.85, w - 24.0);
+                    let (head, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
+                    glyph(ui.painter(), pos2(head.left() + 8.0, head.center().y), icon, 15.0, fg);
+                    ui.painter().galley(pos2(head.left() + 24.0, head.top()), g, c.text);
+                    if !item.detail.is_empty() {
+                        ui.add_space(2.0);
+                        set_para(ui, &item.detail, font(12.0), c.text2, 17.4, 24.0);
+                    }
+                    if !item.guidance.is_empty() {
+                        ui.add_space(4.0);
+                        set_para(ui, &item.guidance, font(12.5), c.text, 18.1, 24.0);
+                    }
+                    if !item.actions.is_empty() {
+                        ui.add_space(9.0);
+                        let at = ui.cursor().min + vec2(24.0, 0.0);
+                        let mut row = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(Rect::from_min_size(at, vec2(w - 24.0, f32::INFINITY)))
+                                .layout(Layout::left_to_right(Align::Min).with_main_wrap(true)),
+                        );
+                        row.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        for act in &item.actions {
+                            let is_direct_fix = matches!(
+                                act,
+                                FixAction::EnablePublicRelays
+                                    | FixAction::EnableLanDiscovery
+                                    | FixAction::EnableIpv6 { .. }
+                                    | FixAction::AllowFirewall
+                                    | FixAction::SetPrivateNetwork
+                            );
+                            let mut btn = Btn::new(act.label()).height(30.0);
+                            if is_direct_fix {
+                                btn = btn.look(Look::Primary).enabled(!busy);
+                                if act.needs_admin() {
+                                    btn = btn.icon(ic::SHIELD);
                                 }
-                            });
+                            } else if matches!(act, FixAction::CopyText { .. }) {
+                                btn = btn.icon(ic::COPY);
+                            } else if matches!(act, FixAction::OpenUrl { .. } | FixAction::OpenNetworkAdapters | FixAction::OpenNetworkSettings) {
+                                btn = btn.icon(ic::LINK);
+                            }
+                            if btn.show(&mut row).clicked() {
+                                *pending_action = Some(act.clone());
+                            }
                         }
-                    });
+                        let h = row.min_rect().height();
+                        ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                    }
+                });
+                ui.painter().rect_stroke(card.response.rect, 14.0, Stroke::new(1.0, ring), StrokeKind::Inside);
             }
 
-            // 3. Compact passed rows (Ok & plain Info)
+            // `.doc-pass`: what is fine, one short line each.
             let compact: Vec<_> = rep
                 .items
                 .iter()
                 .filter(|it| it.level == Level::Ok || (it.level == Level::Info && it.guidance.is_empty() && it.actions.is_empty()))
                 .collect();
             if !compact.is_empty() {
-                Frame::new()
-                    .fill(veil(4))
-                    .stroke(Stroke::new(1.0, veil(12)))
-                    .corner_radius(8)
-                    .inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 })
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        for item in compact {
-                            ui.horizontal(|ui| {
-                                let (icon, col) = if item.level == Level::Ok { (ic::CHECK, pal().green) } else { (ic::INFO, link()) };
-                                let ir = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover()).0;
-                                glyph(ui.painter(), ir.center(), icon, 11.5, col);
-                                ui.add_space(3.0);
-                                let line = if item.detail.is_empty() {
-                                    item.title.clone()
-                                } else {
-                                    format!("{}  ·  {}", item.title, item.detail)
-                                };
-                                ui.add(egui::Label::new(RichText::new(line).size(12.5).color(pal().text2)).wrap());
-                            });
-                        }
-                    });
+                ui.add_space(8.0);
+                Frame::new().fill(w_row_hover()).corner_radius(14).inner_margin(Margin::symmetric(13, 7)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let w = ui.available_width();
+                    for item in compact {
+                        let (icon, col) = if item.level == Level::Ok { (ic::OK, c.green) } else { (ic::INFO, w_accent_text()) };
+                        let line = if item.detail.is_empty() { item.title.clone() } else { format!("{}  ·  {}", item.title, item.detail) };
+                        let g = set_text(ui, &line, font(12.5), c.text2, 24.4, w - 22.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
+                        glyph(ui.painter(), pos2(rect.left() + 7.0, rect.top() + 12.2), icon, 13.0, col);
+                        ui.painter().galley(pos2(rect.left() + 22.0, rect.top()), g, c.text2);
+                    }
+                });
             }
 
-            // 4. Optional collapsible technical details
+            // `.doc-foot`: the technical details toggle, and how long it took.
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let label = if self.net_check.show_raw {
                     tr("收起技术详情", "Hide Technical Details")
                 } else {
                     tr("查看技术详情", "Show Technical Details")
                 };
-                if Btn::new(label).look(Look::Ghost).show(ui).clicked() {
+                if Btn::new(label).look(Look::Ghost).height(28.0).show(ui).clicked() {
                     self.net_check.show_raw = !self.net_check.show_raw;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ms = rep.elapsed_ms;
                     let note = if is_en() { format!("Completed in {ms} ms") } else { format!("耗时 {ms} ms") };
-                    ui.label(RichText::new(note).size(11.5).color(pal().text3));
+                    ui.label(RichText::new(note).size(11.5).color(c.text3));
                 });
             });
             if self.net_check.show_raw && !rep.raw_lines.is_empty() {
-                Frame::new()
-                    .fill(veil(4))
-                    .stroke(Stroke::new(1.0, veil(12)))
-                    .corner_radius(6)
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let text = rep.raw_lines.join("\n");
-                        ui.add(egui::Label::new(RichText::new(text).monospace().size(11.5).color(pal().text2)).wrap());
-                    });
+                ui.add_space(4.0);
+                Frame::new().fill(c.field).corner_radius(10).inner_margin(Margin::symmetric(11, 9)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let g = set_text(ui, &rep.raw_lines.join("\n"), FontId::monospace(11.5), c.text2, 18.4, ui.available_width());
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y), Sense::hover());
+                    ui.painter().galley(rect.min, g, c.text2);
+                });
             }
         });
     }
@@ -4100,23 +4234,8 @@ impl App {
                 let g = ui.painter().layout_job(job);
                 ui.painter().galley(pos2(rect.left() + 48.0, top + 32.0 + 5.0), g, c.text2);
             });
-            if !adding {
-                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-                let add_label = tr("添加中转服务器", "Add Private Relay");
-                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, add_label));
-                if !first {
-                    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal().sep));
-                }
-                let hot = r.hovered();
-                set_row_hover(ui, rect, r.id, hot);
-                // `.item.add:hover svg`: the plus turns a quarter and grows (.5s spring).
-                let k = w_anim(ui.ctx(), r.id.with("plus"), hot as u8 as f32, 0.5, W_SPRING);
-                let col = w_accent_text();
-                w_glyph(ui.painter(), pos2(rect.left() + 25.0, rect.center().y), ic::PLUS, 17.0 * (1.0 + 0.15 * k), col, k * std::f32::consts::FRAC_PI_2);
-                ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, add_label, bold(14.0), col);
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.adding_relay = true;
-                }
+            if !adding && set_add_row(ui, tr("添加中转服务器", "Add Private Relay"), 16.0, first, None).clicked() {
+                self.adding_relay = true;
             }
         });
         if self.scroll_to_settings == Some(SettingsTarget::Relays) {
@@ -4141,133 +4260,82 @@ impl App {
         }
 
         let vd_resp = group_highlighted(ui, vd_hi, |ui| {
-            // Driver row
+            let c = pal();
+            // The driver line: its title with a "?" that opens what it is for.
             let drv_title = tr("虚拟屏驱动", "Virtual Display Driver");
-            let drv_desc: String = if installed {
-                "SudoVDA".into()
-            } else if failed {
-                tr("安装失败", "Installation failed").into()
-            } else if busy {
-                tr("正在配置 SudoVDA 驱动…", "Configuring SudoVDA driver…").into()
-            } else {
-                tr("安装后支持无显示器远程控制与扩展副屏", "Required for headless control and extra displays").into()
-            };
-            Item::new(Lead::Icon(ic::DESKTOP), drv_title)
-                .desc(&drv_desc)
-                .first(true)
-                .right_width(300.0)
-                .show(ui, |ui| {
-                    if busy {
-                        Btn::new(tr("处理中…", "Working…")).enabled(false).show(ui);
-                    } else if installed {
-                        if Btn::new(tr("卸载", "Uninstall"))
-                            .look(Look::Ghost)
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.b.vdisplay_driver(false, snap.service);
-                        }
-                        ui.label(RichText::new(tr("已安装", "Installed")).font(font(13.0)).color(pal().green));
-                        if icon_button(
-                            ui,
-                            ic::INFO,
-                            28.0,
-                            14.0,
-                            tr("虚拟屏说明", "About virtual displays"),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.vdisp_info_open = !self.vdisp_info_open;
-                        }
-                    } else if failed {
-                        let mut btn = Btn::new(tr("重试", "Retry")).look(Look::Primary);
-                        if !snap.service {
-                            btn = btn.icon(ic::SHIELD);
-                        }
-                        if btn.show(ui).clicked() {
-                            self.b.vdisplay_driver(true, snap.service);
-                        }
-                        if icon_button(
-                            ui,
-                            ic::INFO,
-                            28.0,
-                            14.0,
-                            tr("查看失败原因", "Show failure details"),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.vdisp_err_open = !self.vdisp_err_open;
-                        }
-                        ui.label(RichText::new(tr("安装失败", "Failed")).font(font(13.0)).color(pal().danger));
-                    } else {
-                        let mut btn = Btn::new(tr("安装", "Install")).look(Look::Primary);
-                        if !snap.service {
-                            btn = btn.icon(ic::SHIELD);
-                        }
-                        if btn.show(ui).clicked() {
-                            self.b.vdisplay_driver(true, snap.service);
-                        }
-                        if icon_button(
-                            ui,
-                            ic::INFO,
-                            28.0,
-                            14.0,
-                            tr("虚拟屏说明", "About virtual displays"),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.vdisp_info_open = !self.vdisp_info_open;
-                        }
+            let help_open = self.vdisp_info_open && !failed;
+            let mut line = Item::new(Lead::Icon(ic::DESKTOP), drv_title).first(true).right_width(300.0);
+            if !failed {
+                line = line.title_info(help_open, tr("虚拟屏说明", "About virtual displays"));
+            }
+            let info = line.show(ui, |ui| {
+                if busy {
+                    Btn::new(tr("处理中…", "Working…")).busy().enabled(false).show(ui);
+                } else if installed {
+                    if Btn::new(tr("卸载", "Uninstall")).look(Look::Ghost).show(ui).clicked() {
+                        self.b.vdisplay_driver(false, snap.service);
                     }
-                });
+                    ui.label(RichText::new(tr("已安装", "Installed")).font(bold(13.0)).color(c.green));
+                } else if failed {
+                    let mut btn = Btn::new(tr("重试", "Retry")).look(Look::Primary);
+                    if !snap.service {
+                        btn = btn.icon(ic::SHIELD);
+                    }
+                    if btn.show(ui).clicked() {
+                        self.b.vdisplay_driver(true, snap.service);
+                    }
+                    if icon_button(ui, ic::INFO, 28.0, 14.0, tr("查看失败原因", "Show failure details"), false).clicked() {
+                        self.vdisp_err_open = !self.vdisp_err_open;
+                    }
+                    ui.label(RichText::new(tr("安装失败", "Failed")).font(bold(13.0)).color(c.danger));
+                } else {
+                    let mut btn = Btn::new(tr("安装", "Install")).look(Look::Primary);
+                    if !snap.service {
+                        btn = btn.icon(ic::SHIELD);
+                    }
+                    if btn.show(ui).clicked() {
+                        self.b.vdisplay_driver(true, snap.service);
+                    }
+                }
+            });
+            if info.is_some_and(|r| r.clicked()) {
+                self.vdisp_info_open = !self.vdisp_info_open;
+            }
 
-            if self.vdisp_info_open && !failed {
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
-                ui.painter().rect_filled(rect, 0.0, veil(6));
-                let tx = rect.left() + 48.0;
+            // `.vd-help`: what the driver is for, on a faint band (slides down).
+            reveal(ui, Id::new("vd-help"), help_open, 0.0, |ui| {
                 let info_text = tr(
                     "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏\n如无需要，可不安装",
                     "Enables:\n· Remote desktop even with no monitor or laptop lid closed\n· Extra virtual displays for phones or other PCs as side screens\nOptional if you don't need it",
                 );
-                ui.painter().text(pos2(tx, rect.top() + 8.0), Align2::LEFT_TOP, info_text, font(12.0), pal().text2);
-                let btn_area = Rect::from_min_max(pos2(rect.right() - 90.0, rect.bottom() - 34.0), pos2(rect.right() - 14.0, rect.bottom() - 8.0));
-                ui.scope_builder(UiBuilder::new().max_rect(btn_area).layout(Layout::right_to_left(Align::Center)), |ui| {
-                    if Btn::new(tr("收起", "Hide")).look(Look::Ghost).show(ui).clicked() {
-                        self.vdisp_info_open = false;
-                    }
-                });
-            }
-
-            if failed && self.vdisp_err_open {
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
-                ui.painter().rect_filled(rect, 0.0, veil(6));
+                let lines: Vec<&str> = info_text.lines().collect();
+                let (body, last) = lines.split_at(lines.len().saturating_sub(1));
+                let hide = set_band(ui, &body.join("\n"), c.text2, last.first().copied().unwrap_or(""), tr("收起", "Hide"));
+                if hide {
+                    self.vdisp_info_open = false;
+                }
+            });
+            reveal(ui, Id::new("vd-err"), failed && self.vdisp_err_open, 0.0, |ui| {
                 let msg = if fail_err.is_empty() {
                     tr("安装未完成，可尝试以管理员身份运行 remote-control vdisplay install", "Install did not complete; try running remote-control vdisplay install as administrator").to_string()
                 } else {
                     fail_err.to_string()
                 };
-                let g = ui.painter().layout(msg, font(12.0), pal().danger, (rect.width() - 140.0).max(120.0));
-                ui.painter().galley(pos2(rect.left() + 48.0, rect.center().y - g.size().y / 2.0), g, pal().danger);
-                let btn_area = Rect::from_min_max(pos2(rect.right() - 90.0, rect.top()), pos2(rect.right() - 14.0, rect.bottom()));
-                ui.scope_builder(UiBuilder::new().max_rect(btn_area).layout(Layout::right_to_left(Align::Center)), |ui| {
-                    if Btn::new(tr("收起", "Hide")).look(Look::Ghost).show(ui).clicked() {
-                        self.vdisp_err_open = false;
-                    }
-                });
-            }
+                if set_band(ui, &msg, c.danger, "", tr("收起", "Hide")) {
+                    self.vdisp_err_open = false;
+                }
+            });
 
             if !installed {
                 return;
             }
 
             for d in &snap.vdisplays {
+                // `.vd-tag.host / .auto / .temp`.
                 let (kind_tag, tag_bg, tag_fg) = match d.kind.as_str() {
-                    "persistent" => (tr("常驻", "Pinned"), hex(0x303d53), hex(0x8db6f0)),
-                    "auto" => (tr("自动", "Auto"), hex(0x304438), hex(0x8fe39c)),
-                    _ => (tr("临时", "Temp"), hex(0x3e3c57), hex(0xc3b6ff)),
+                    "persistent" => (tr("常驻", "Pinned"), w_accent_tint(), c.text),
+                    "auto" => (tr("自动", "Auto"), c.green_tint, c.green),
+                    _ => (tr("临时", "Temp"), rgba(0xaf82ff, 0.18), hex(0xb99bff)),
                 };
                 let title = if is_en() {
                     format!("Virtual {}", d.slot)
@@ -4314,40 +4382,41 @@ impl App {
                     }
                 };
                 let desc = format!("{}×{} · {}Hz · {src_desc}", d.width, d.height, d.hz);
-                Item::new(Lead::Dot(accent()), &title)
+                Item::new(Lead::Icon(ic::DESKTOP), &title)
+                    .sub()
                     .title_badge(kind_tag, tag_bg, tag_fg)
                     .desc(&desc)
                     .right_width(120.0)
                     .show(ui, |ui| {
-                        if Btn::new(tr("关闭", "Close")).look(Look::Normal).enabled(!busy).show(ui).clicked() {
+                        if Btn::new(tr("关闭", "Close")).enabled(!busy).show(ui).clicked() {
                             self.b.vdisplay_close(d.id.clone());
                         }
                     });
             }
 
             let at_limit = snap.vdisplays.len() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
-            if self.vdisp_add_open && !at_limit {
-                if !self.vdisp_form_init {
-                    let (lw, lh, lhz) = vd
-                        .map(|v| (v.last_width, v.last_height, v.last_hz))
-                        .unwrap_or((crate::vdisplay::DEFAULT_WIDTH, crate::vdisplay::DEFAULT_HEIGHT, crate::vdisplay::DEFAULT_HZ));
-                    self.vdisp_w = lw.to_string();
-                    self.vdisp_h = lh.to_string();
-                    self.vdisp_hz = lhz.to_string();
-                    self.vdisp_form_init = true;
-                }
-                let top_y = ui.cursor().top();
-                let xr = ui.max_rect().x_range();
-                ui.painter().hline(xr, top_y, Stroke::new(1.0, veil(13)));
-                Frame::NONE.inner_margin(Margin { left: 48, right: 14, top: 12, bottom: 12 }).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+            let form_open = self.vdisp_add_open && !at_limit;
+            if form_open && !self.vdisp_form_init {
+                let (lw, lh, lhz) = vd
+                    .map(|v| (v.last_width, v.last_height, v.last_hz))
+                    .unwrap_or((crate::vdisplay::DEFAULT_WIDTH, crate::vdisplay::DEFAULT_HEIGHT, crate::vdisplay::DEFAULT_HZ));
+                self.vdisp_w = lw.to_string();
+                self.vdisp_h = lh.to_string();
+                self.vdisp_hz = lhz.to_string();
+                self.vdisp_form_init = true;
+            }
+            // `.item.vd-form` (padding 8 14 10 42), its rows `.vd-row` (padding 4 6).
+            reveal(ui, Id::new("vd-form"), form_open, 0.0, |ui| {
+                let top = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, c.sep));
+                Frame::NONE.inner_margin(Margin { left: 48, right: 20, top: 8, bottom: 10 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                     let parsed_w = self.vdisp_w.trim().parse::<u16>().ok();
                     let parsed_h = self.vdisp_h.trim().parse::<u16>().ok();
                     let parsed_hz = self.vdisp_hz.trim().parse::<u16>().ok();
 
-                    // Resolution presets + numeric inputs
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("分辨率", "Size")).font(font(12.5)).color(pal().text2)));
+                    set_vd_row(ui, tr("分辨率", "Size"), |ui| {
                         for &(pw, ph, label) in &[
                             (1280u16, 720u16, "1280×720"),
                             (1920, 1080, "1920×1080"),
@@ -4355,44 +4424,29 @@ impl App {
                             (2560, 1600, "2560×1600"),
                             (3840, 2160, "3840×2160"),
                         ] {
-                            let active = parsed_w == Some(pw) && parsed_h == Some(ph);
-                            let r = Btn::new(label)
-                                .look(if active { Look::Primary } else { Look::Normal })
-                                .show(ui);
-                            if r.clicked() {
+                            if set_chip(ui, label, parsed_w == Some(pw) && parsed_h == Some(ph)).clicked() {
                                 self.vdisp_w = pw.to_string();
                                 self.vdisp_h = ph.to_string();
                             }
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.add_space(66.0);
-                        ui.add(TextEdit::singleline(&mut self.vdisp_w).desired_width(62.0).margin(FIELD_MARGIN));
-                        self.vdisp_w.retain(|c| c.is_ascii_digit());
-                        ui.label(RichText::new("×").font(font(13.0)).color(pal().text2));
-                        ui.add(TextEdit::singleline(&mut self.vdisp_h).desired_width(62.0).margin(FIELD_MARGIN));
-                        self.vdisp_h.retain(|c| c.is_ascii_digit());
+                    set_vd_row(ui, "", |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        set_num(ui, &mut self.vdisp_w);
+                        ui.label(RichText::new("×").size(12.0).color(c.text2));
+                        set_num(ui, &mut self.vdisp_h);
                     });
-
-                    // Refresh rate presets + numeric input on next row
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("刷新率", "Refresh")).font(font(12.5)).color(pal().text2)));
+                    set_vd_row(ui, tr("刷新率", "Refresh"), |ui| {
                         for &phz in &[60u16, 120, 144, 165, 240] {
-                            let active = parsed_hz == Some(phz);
-                            let label = phz.to_string();
-                            let r = Btn::new(&label)
-                                .look(if active { Look::Primary } else { Look::Normal })
-                                .show(ui);
-                            if r.clicked() {
+                            if set_chip(ui, &phz.to_string(), parsed_hz == Some(phz)).clicked() {
                                 self.vdisp_hz = phz.to_string();
                             }
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.add_space(66.0);
-                        ui.add(TextEdit::singleline(&mut self.vdisp_hz).desired_width(62.0).margin(FIELD_MARGIN));
-                        self.vdisp_hz.retain(|c| c.is_ascii_digit());
-                        ui.label(RichText::new("Hz").font(font(12.5)).color(pal().text2));
+                    set_vd_row(ui, "", |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        set_num(ui, &mut self.vdisp_hz);
+                        ui.label(RichText::new("Hz").size(12.0).color(c.text2));
                     });
 
                     let spec_ok = match (parsed_w, parsed_h, parsed_hz) {
@@ -4400,58 +4454,38 @@ impl App {
                         (Some(_), Some(_), None) => Err(anyhow::anyhow!("{}", tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz"))),
                         _ => Err(anyhow::anyhow!("{}", tr("分辨率范围：1280×720 到 3840×2160（横竖都可以）", "Resolution: 1280×720 to 3840×2160 (landscape or portrait)"))),
                     };
+                    // `.vd-err`: always 16px, so the form keeps its height.
+                    let (err_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                     if let Err(err) = &spec_ok {
-                        ui.horizontal(|ui| {
-                            ui.add_space(66.0);
-                            ui.label(RichText::new(format!("{err}")).font(font(12.0)).color(pal().danger));
-                        });
+                        ui.painter().text(err_rect.left_center() + vec2(58.0, 0.0), Align2::LEFT_CENTER, format!("{err}"), font(11.5), c.danger);
                     }
 
+                    // `.vd-btns` (padding 10 6 2): the note on the left, 取消 and 创建.
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot"))
-                                .font(font(12.0))
-                                .color(pal().text2),
-                        );
+                        ui.add_space(-6.0);
+                        ui.label(RichText::new(tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot")).size(11.5).color(c.text2));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Btn::new(tr("创建", "Create")).look(Look::Primary).enabled(!busy && spec_ok.is_ok()).show(ui).clicked()
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if Btn::new(tr("创建", "Create")).look(Look::Primary).height(30.0).enabled(!busy && spec_ok.is_ok()).show(ui).clicked()
                                 && let Ok((w, h, hz)) = spec_ok
                             {
                                 self.b.vdisplay_add(w, h, hz);
                                 self.vdisp_add_open = false;
                                 self.vdisp_form_init = false;
                             }
-                            if Btn::new(tr("取消", "Cancel")).look(Look::Ghost).show(ui).clicked() {
+                            if Btn::new(tr("取消", "Cancel")).look(Look::Ghost).height(30.0).show(ui).clicked() {
                                 self.vdisp_add_open = false;
                                 self.vdisp_form_init = false;
                             }
                         });
                     });
+                    ui.add_space(2.0);
                 });
-            } else {
-                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), if at_limit { Sense::hover() } else { Sense::click() });
-                let label = tr("新建虚拟屏", "New virtual display");
-                if !at_limit {
-                    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-                }
-                ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, veil(13)));
-                if !at_limit && r.hovered() {
-                    let corners = CornerRadius { nw: 0, ne: 0, sw: GROUP_RADIUS, se: GROUP_RADIUS };
-                    ui.painter().rect_filled(rect, corners, veil(6));
-                }
-                let color = if at_limit { pal().gone } else { link() };
-                glyph(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), ic::PLUS, 16.0, color);
-                ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, label, font(14.0), color);
-                if at_limit {
-                    ui.painter().text(
-                        pos2(rect.right() - 14.0, rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        tr("最多 4 块虚拟屏", "Max 4 virtual displays"),
-                        font(12.0),
-                        pal().text3,
-                    );
-                }
-                if !at_limit && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            });
+            if !form_open {
+                let note = at_limit.then(|| tr("最多 4 块虚拟屏", "Max 4 virtual displays"));
+                if set_add_row(ui, tr("新建虚拟屏", "New virtual display"), 48.0, false, note).clicked() {
                     self.vdisp_add_open = true;
                     self.vdisp_form_init = false;
                 }
