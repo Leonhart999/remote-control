@@ -240,11 +240,6 @@ fn status_fill(_c: Color32, _a: f32) -> Color32 {
     veil(13)
 }
 
-/// Menus, dialogs and toasts.
-fn raised() -> Color32 {
-    pal().pop
-}
-
 /// A card's 1px rim, the demo's `linear-gradient(165deg, rim-hi, rim-mid
 /// 30%, transparent 60%, rim-lo)`.
 fn rim(p: &egui::Painter, rect: Rect, radius: f32) {
@@ -274,14 +269,16 @@ const GROUP_RADIUS: u8 = 10;
 /// Around the text in text fields: as tall as a button.
 const FIELD_MARGIN: Margin = Margin::symmetric(10, 6);
 /// How long a toast stays, and one with 撤回.
-const TOAST_LIFE: f32 = 4.5;
-const TOAST_UNDO_LIFE: f32 = 8.0;
-const TOAST_IN: f32 = 0.28;
-const TOAST_OUT: f32 = 0.22;
+const TOAST_LIFE: f32 = 4.8;
+const TOAST_UNDO_LIFE: f32 = 6.5;
+/// The toast's way in (`island`), and how long it shrinks away before it
+/// is taken out.
+const TOAST_IN: f32 = 0.6;
+const TOAST_OUT: f32 = 0.19;
 /// The toasts at most on screen; a newer one pushes out the oldest.
 const TOASTS_MAX: usize = 3;
-/// Width of a popup menu.
-const MENU_WIDTH: f32 = 236.0;
+/// Width of a popup menu's lines (`.menu`: 216 wide, padded 6).
+const MENU_WIDTH: f32 = 204.0;
 /// A device row, and where its text starts (past the picture).
 const ROW_HEIGHT: f32 = 62.0;
 const ROW_TEXT: f32 = 62.0;
@@ -308,7 +305,6 @@ mod ic {
     pub const INFO: char = '\u{E946}';
     pub const OK: char = '\u{E930}';
     pub const SHIELD: char = '\u{EA18}';
-    pub const CLOSE: char = '\u{E8BB}';
     pub const PLUS: char = '\u{E710}';
     pub const GLOBE: char = '\u{E774}';
     pub const WIFI: char = '\u{E701}';
@@ -757,9 +753,15 @@ fn apply_theme(ctx: &egui::Context) {
     v.window_fill = c.pop;
     v.window_stroke = Stroke::new(1.0, c.stroke);
     v.window_corner_radius = CornerRadius::same(8);
-    v.menu_corner_radius = CornerRadius::same(8);
+    // Menus and tooltips (`.menu`): 14-point corners, the demo's `--sh-md`
+    // as one shadow.
+    v.menu_corner_radius = CornerRadius::same(14);
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
-    v.popup_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: c.shadow };
+    v.popup_shadow = if light {
+        Shadow { offset: [0, 14], blur: 70, spread: 0, color: rgba(0x282c36, 0.22) }
+    } else {
+        Shadow { offset: [0, 16], blur: 80, spread: 0, color: rgba(0x000000, 0.5) }
+    };
     v.extreme_bg_color = c.field;
     v.text_edit_bg_color = Some(c.field);
     v.faint_bg_color = veil(6);
@@ -786,7 +788,8 @@ fn apply_theme(ctx: &egui::Context) {
         s.visuals = v;
         s.spacing.item_spacing = Vec2::new(10.0, 8.0);
         s.spacing.button_padding = Vec2::new(12.0, 6.0);
-        s.spacing.menu_margin = Margin::same(4);
+        s.spacing.menu_margin = Margin::same(6);
+        s.interaction.tooltip_delay = 0.35;
         // Win11-style floating scrollbar: thin at rest, widens smoothly on hover/drag.
         s.spacing.scroll = egui::style::ScrollStyle {
             floating: true,
@@ -1279,9 +1282,9 @@ fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// One line of a popup menu: clickable across its width, lit while the
-/// pointer is on it (red for `danger`). `sub`: dim text after the title;
-/// `tick`: the choice in force.
+/// One line of a popup menu (`.menu .it`): clickable across its width, lit
+/// while the pointer is on it (red for `danger`). `sub`: dim text after the
+/// title; `tick`: the choice in force.
 fn menu_item_enabled(
     ui: &mut egui::Ui,
     icon: Option<char>,
@@ -1291,28 +1294,33 @@ fn menu_item_enabled(
     danger: bool,
     enabled: bool,
 ) -> egui::Response {
+    chrome_menu_motion(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), if enabled { Sense::click() } else { Sense::hover() });
     r.widget_info(|| WidgetInfo::selected(WidgetType::Button, enabled, tick, text));
-    let t = if enabled { ui.ctx().animate_bool_with_time(r.id, ui.rect_contains_pointer(rect), 0.1) } else { 0.0 };
+    let hot = enabled && ui.rect_contains_pointer(rect);
+    let t = chrome_tween(ui.ctx(), r.id.with("hot"), hot as u8 as f32, 0.12, chrome_ease);
     let p = ui.painter();
+    let c = pal();
+    let (fill, lit) = if danger { (c.red, Color32::WHITE) } else { (c.fill_hover, c.text) };
     if t > 0.0 {
-        let fill = veil(16).gamma_multiply(t);
-        p.rect_filled(rect, CONTROL_RADIUS, fill);
+        p.rect_filled(rect, 9.0, fill.gamma_multiply(t));
     }
-    let color = if !enabled { pal().text3 } else if danger { pal().danger } else { pal().text };
-    if let Some(c) = icon {
-        let ic_color = if !enabled { pal().text3 } else if danger { pal().danger } else { pal().text2 };
-        glyph(p, pos2(rect.left() + 18.0, rect.center().y), c, 14.0, ic_color);
+    let fade = if enabled { 1.0 } else { 0.4 };
+    let base = if danger { c.danger } else { c.text };
+    let text_color = base.lerp_to_gamma(lit, t).gamma_multiply(fade);
+    let dim = (if danger { c.danger } else { c.text2 }).lerp_to_gamma(lit, t).gamma_multiply(fade);
+    if let Some(ch) = icon {
+        glyph(p, pos2(rect.left() + 17.5, rect.center().y), ch, 15.0, dim);
     }
-    let g = p.layout_no_wrap(text.to_string(), font(14.0), color);
-    let x = rect.left() + 36.0;
+    let g = p.layout_no_wrap(text.to_string(), font(13.5), text_color);
+    let x = rect.left() + 35.0;
     let w = g.size().x;
-    p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, color);
+    p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, text_color);
     if let Some(s) = sub {
-        p.text(pos2(x + w + 8.0, rect.center().y), Align2::LEFT_CENTER, s, font(12.0), if enabled { pal().text2 } else { pal().text3 });
+        p.text(pos2(x + w + 4.0, rect.center().y), Align2::LEFT_CENTER, s, font(12.0), dim);
     }
     if tick {
-        glyph(p, pos2(rect.right() - 16.0, rect.center().y), ic::CHECK, 12.0, if enabled { link() } else { pal().text3 });
+        glyph(p, pos2(rect.right() - 17.5, rect.center().y), ic::CHECK, 13.0, text_color);
     }
     if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
 }
@@ -1321,14 +1329,52 @@ fn menu_item(ui: &mut egui::Ui, icon: Option<char>, text: &str, sub: Option<&str
     menu_item_enabled(ui, icon, text, sub, tick, danger, true)
 }
 
+/// `.menu .sep`: a hairline, 5 points above and below.
 fn menu_sep(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
-    ui.painter().hline(rect.left() + 6.0..=rect.right() - 6.0, rect.center().y, Stroke::new(1.0, veil(18)));
+    chrome_menu_motion(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 11.0), Sense::hover());
+    ui.painter().rect_filled(
+        Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 5.0), pos2(rect.right() - 8.0, rect.top() + 6.0)),
+        0.0,
+        pal().sep,
+    );
 }
 
+/// `.menu .mhead`: what the lines under it are about.
 fn menu_head(ui: &mut egui::Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, text, font(12.0), pal().text2);
+    chrome_menu_motion(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.7), Sense::hover());
+    ui.painter().text(pos2(rect.left() + 10.0, rect.top() + 5.0 + 8.3), Align2::LEFT_CENTER, text, bold(11.5), pal().text3);
+}
+
+/// What every popup menu does once a frame, from its first line: the light
+/// along its top edge, and the demo's `pop` as it opens (from 90 % and 6
+/// points up, out of its top right corner; out of the bottom when it opened
+/// upwards), on the spring-soft curve.
+fn chrome_menu_motion(ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    let layer = ui.layer_id();
+    let key = Id::new(("chrome-menu", layer.id));
+    let pass = ctx.cumulative_pass_nr();
+    if ctx.data(|d| d.get_temp::<u64>(key)) == Some(pass) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, pass));
+    let Some(st) = egui::AreaState::load(ctx, layer.id) else { return };
+    let frame = if st.size.is_some() { st.rect() } else { ui.max_rect().expand(6.0) };
+    ctx.layer_painter(layer).add(chrome_top_light(frame, 14.0, pal().btn_rim));
+    let t = st.last_became_visible_at.map_or(1.0, |t0| ((ctx.input(|i| i.time) - t0) / 0.38) as f32);
+    if t >= 1.0 {
+        ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
+        return;
+    }
+    ctx.request_repaint();
+    let p = chrome_spring_soft(t.max(0.0));
+    let up = ctx.input(|i| i.pointer.press_origin()).is_some_and(|o| frame.bottom() <= o.y + 1.0);
+    let origin = if up { frame.right_bottom() } else { frame.right_top() };
+    let s = 0.9 + 0.1 * p;
+    let dy = if up { 6.0 } else { -6.0 } * (1.0 - p);
+    ctx.set_transform_layer(layer, egui::emath::TSTransform::new(origin.to_vec2() * (1.0 - s) + vec2(0.0, dy), s));
 }
 
 // ---- The window's shell: title bar, motion curves, small painting helpers ----
@@ -1386,6 +1432,9 @@ fn chrome_spring(t: f32) -> f32 {
 }
 fn chrome_ease_out(t: f32) -> f32 {
     chrome_bezier(0.16, 1.0, 0.3, 1.0, t)
+}
+fn chrome_spring_soft(t: f32) -> f32 {
+    chrome_bezier(0.25, 1.25, 0.4, 1.0, t)
 }
 
 /// A CSS transition: the value heads for `target` over `dur` seconds along
@@ -1633,6 +1682,50 @@ fn chrome_scrollbar(ui: &mut egui::Ui, out: &egui::scroll_area::ScrollAreaOutput
     }
 }
 
+/// A toast's icon and its colour (`.toast.ok` …): the island is dark in
+/// both themes.
+fn chrome_toast_tone(t: Tone) -> (char, Color32) {
+    match t {
+        Tone::Ok => (ic::OK, hex(0x30d158)),
+        Tone::Info => (ic::INFO, hex(0x64b5ff)),
+        Tone::Warn => (ic::WARN, hex(0xffb340)),
+        Tone::Err => (ic::ERR, hex(0xff6961)),
+    }
+}
+
+/// A toast's close button (`.toast button.icon`), 28 round.
+fn chrome_toast_close(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("关闭", "Close")));
+    let ctx = ui.ctx().clone();
+    let hot = chrome_tween(&ctx, r.id.with("bg"), r.hovered() as u8 as f32, 0.2, chrome_ease_demo);
+    let press = chrome_press_btn(&ctx, r.id, r.is_pointer_button_down_on());
+    ui.with_visual_transform(chrome_scale_about(rect.center(), press), |ui| {
+        let p = ui.painter();
+        if hot > 0.0 {
+            p.rect_filled(rect, 14.0, rgba(0xffffff, 0.1).gamma_multiply(hot));
+        }
+        chrome_icon_close(p, rect.center(), 14.0, rgba(0xffffff, 0.55).lerp_to_gamma(Color32::WHITE, hot));
+    });
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The demo's `close` icon, `size` points square.
+fn chrome_icon_close(p: &egui::Painter, at: Pos2, size: f32, color: Color32) {
+    let k = size / 16.0;
+    let q = |x: f32, y: f32| at + vec2((x - 8.0) * k, (y - 8.0) * k);
+    let stroke = Stroke::new(1.6 * k, color);
+    // Round caps: each end half the stroke further.
+    let d = vec2(0.8, 0.8) * k * std::f32::consts::FRAC_1_SQRT_2;
+    p.line_segment([q(3.5, 3.5) - d, q(12.5, 12.5) + d], stroke);
+    p.line_segment([q(12.5, 3.5) + vec2(d.x, -d.y), q(3.5, 12.5) - vec2(d.x, -d.y)], stroke);
+}
+
+/// `button:active { transform: scale(.93) }`.
+fn chrome_press_btn(ctx: &egui::Context, id: Id, down: bool) -> f32 {
+    chrome_tween(ctx, id.with("chrome-press"), if down { 0.93 } else { 1.0 }, if down { 0.1 } else { 0.45 }, chrome_spring)
+}
+
 /// A card at the foot of the side pane (`.relays`): its title with 管理
 /// sliding in while the pointer is on it, then a line per item (a dot, its
 /// name, how it is).
@@ -1872,15 +1965,6 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
     (format!("{s}{via}"), color, busy)
 }
 
-fn tone_look(t: Tone) -> (char, Color32) {
-    match t {
-        Tone::Ok => (ic::OK, pal().green),
-        Tone::Info => (ic::INFO, link()),
-        Tone::Warn => (ic::WARN, pal().amber),
-        Tone::Err => (ic::ERR, pal().danger),
-    }
-}
-
 /// `relay.example.com` of `https://relay.example.com:7843/`; an address stays whole.
 fn short_host(urls: &str) -> String {
     let first = host_of(urls.split(',').next().unwrap_or(""));
@@ -2065,7 +2149,9 @@ impl App {
         if open >= TOASTS_MAX
             && let Some(old) = self.toasts.iter_mut().find(|t| t.closing.is_none())
         {
-            old.closing = Some(Instant::now());
+            // The demo takes the oldest away at once.
+            let now = Instant::now();
+            old.closing = Some(now.checked_sub(Duration::from_secs_f32(TOAST_OUT)).unwrap_or(now));
         }
         let id = self.new_id();
         let life = if undo.is_some() { TOAST_UNDO_LIFE } else { TOAST_LIFE };
@@ -2921,55 +3007,84 @@ impl App {
         });
     }
 
-    /// 删除 asks first: the window dims under a small dialog.
+    /// 删除 asks first (`.veil` and `.dialog`): the window dims, and the
+    /// dialog springs up in the middle (`dlg-in`).
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = self.confirm.clone() else { return };
         let screen = ctx.content_rect();
-        egui::Area::new(Id::new("veil")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        let now = ctx.input(|i| i.time);
+        let since = |id: Id| egui::AreaState::load(ctx, id).and_then(|s| s.last_became_visible_at).map_or(0.0, |t| (now - t) as f32);
+        // `.veil`: `fade .3s var(--ease)`; egui has no blur for what is under it.
+        let veil = Id::new("veil");
+        let fade = chrome_ease_demo((since(veil) / 0.3).min(1.0));
+        let scrim = if theme::light() { rgba(0xe4e5e9, 0.38) } else { rgba(0x020308, 0.48) };
+        egui::Area::new(veil).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(128));
+            ui.painter().rect_filled(r, 0.0, scrim.gamma_multiply(fade));
         });
+        // `dlg-in .55s var(--spring-soft)`: from transparent, 86 % and 10 lower.
+        let dlg = Id::new("confirm");
+        let t = since(dlg);
+        let p = chrome_spring_soft((t / 0.55).min(1.0));
+        if t < 0.55 || fade < 1.0 {
+            ctx.request_repaint();
+        }
+        let width = 400.0f32.min(screen.width() * 0.92);
         let (mut cancel, mut delete) = (false, false);
-        egui::Area::new(Id::new("confirm")).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            Frame::new()
-                .fill(raised())
-                .stroke(Stroke::new(1.0, pal().stroke))
-                .corner_radius(12)
-                .inner_margin(20)
-                .shadow(Shadow { offset: [0, 24], blur: 60, spread: 0, color: Color32::from_black_alpha(140) })
-                .show(ui, |ui| {
-                    ui.set_width(340.0);
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        let (badge, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        ui.painter().rect_filled(badge, 10.0, pal().red.gamma_multiply(0.16));
-                        glyph(ui.painter(), badge.center(), ic::DEL, 20.0, pal().danger);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            let title = if is_en() { format!("Remove \"{}\"?", c.name) } else { format!("删除「{}」？", c.name) };
-                            ui.add(egui::Label::new(RichText::new(title).font(bold(16.0))).wrap());
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(tr(
-                                        "双方设备列表将互相移除，本机中转也会立即停止为其转发；后续如需连接请重新发送连接码。",
-                                        "Both devices will forget each other, and this PC's relay will stop forwarding for it immediately. To reconnect later, share a new connection code.",
-                                    ))
-                                    .size(13.0)
-                                    .color(pal().text2),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_space(ui.available_width() - 2.0 * 84.0 - 8.0);
-                        cancel = Btn::new(tr("取消", "Cancel")).min_width(84.0).show(ui).clicked();
-                        delete = Btn::new(tr("删除", "Remove")).look(Look::Danger).min_width(84.0).show(ui).clicked();
+        let shown = egui::Area::new(dlg).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, Vec2::ZERO).fade_in(false).show(ctx, |ui| {
+            ui.set_opacity(p.clamp(0.0, 1.0));
+            let bg = ui.painter().add(egui::Shape::Noop);
+            let frame = Frame::new().inner_margin(22).show(ui, |ui| {
+                ui.set_width(width - 44.0);
+                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    let (badge, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                    ui.painter().rect_filled(badge, 14.0, pal().red_tint);
+                    glyph(ui.painter(), badge.center(), ic::DEL, 19.0, pal().danger);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let title = if is_en() { format!("Remove \"{}\"?", c.name) } else { format!("删除「{}」？", c.name) };
+                        ui.add(egui::Label::new(RichText::new(title).font(bold(17.0)).color(pal().text)).wrap());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    "双方设备列表将互相移除，本机中转也会立即停止为其转发；后续如需连接请重新发送连接码。",
+                                    "Both devices will forget each other, and this PC's relay will stop forwarding for it immediately. To reconnect later, share a new connection code.",
+                                ))
+                                .size(13.0)
+                                .color(pal().text2),
+                            )
+                            .wrap(),
+                        );
                     });
                 });
+                ui.add_space(20.0);
+                ui.horizontal(|ui| {
+                    // `.btns button { min-width: 88px; height: 36px }`.
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_space(ui.available_width() - 2.0 * 88.0 - 8.0);
+                    cancel = Btn::new(tr("取消", "Cancel")).min_width(88.0).show(ui).clicked();
+                    delete = Btn::new(tr("删除", "Remove")).look(Look::Danger).min_width(88.0).show(ui).clicked();
+                });
+            });
+            // `--pop` with `inset 0 0 0 1px var(--stroke), inset 0 1px 0
+            // var(--btn-rim), var(--sh-lg)`.
+            let rect = frame.response.rect;
+            let (far, near) = if theme::light() {
+                (chrome_shadow(rect.shrink(24.0).translate(vec2(0.0, 40.0)), 22.0, 200.0, rgba(0x282c36, 0.32)), chrome_shadow(rect.translate(vec2(0.0, 10.0)), 22.0, 60.0, rgba(0x282c36, 0.1)))
+            } else {
+                (chrome_shadow(rect.shrink(20.0).translate(vec2(0.0, 40.0)), 22.0, 200.0, rgba(0x000000, 0.7)), chrome_shadow(rect.translate(vec2(0.0, 12.0)), 22.0, 64.0, rgba(0x000000, 0.35)))
+            };
+            let fill = egui::Shape::Rect(egui::epaint::RectShape::new(rect, 22.0, pal().pop, Stroke::new(1.0, pal().stroke), StrokeKind::Inside));
+            ui.painter().set(bg, egui::Shape::Vec(vec![far, near, fill, chrome_top_light(rect, 22.0, pal().btn_rim)]));
         });
+        let s = 0.86 + 0.14 * p;
+        let lift = if p >= 1.0 {
+            egui::emath::TSTransform::IDENTITY
+        } else {
+            egui::emath::TSTransform::new(shown.response.rect.center().to_vec2() * (1.0 - s) + vec2(0.0, 10.0 * (1.0 - p)), s)
+        };
+        ctx.set_transform_layer(shown.response.layer_id, lift);
         if delete {
             self.confirm = None;
             self.delete(c);
@@ -4236,62 +4351,91 @@ impl App {
         }
     }
 
-    /// The toasts, centred at the top of the page: they slide in, stay a
-    /// few seconds (longer with 撤回, the clock stopped while the pointer is
-    /// on one), and slide out; the ones below move up.
-    fn toasts(&mut self, ctx: &egui::Context, area: Rect) {
+    /// The toasts (`.toast`): dark islands stacked under the title bar, in
+    /// the middle of the window, the newest at the bottom. One opens out of
+    /// its top like the demo's `island` and shrinks away upwards (`.out`).
+    fn toasts(&mut self, ctx: &egui::Context, _area: Rect) {
         if self.toasts.is_empty() {
             return;
         }
         let now = Instant::now();
-        // Repaint at full rate only while sliding; a still toast wakes when its time is up.
+        let screen = ctx.content_rect();
+        // Repaint at full rate only while moving; a still toast wakes when its time is up.
         let mut animating = false;
         let mut next_due: Option<Duration> = None;
-        let max_text = (area.width() - 180.0).clamp(80.0, 420.0);
-        let mut y = area.top() + 14.0;
+        let mut y = screen.top() + host::CAPTION_H + 8.0;
         let mut undone = Vec::new();
         for t in &mut self.toasts {
             // Frames come at least once a second while shown; a longer gap was minimized.
             let dt = now.saturating_duration_since(t.last_tick).as_secs_f32().min(1.0);
             t.last_tick = now;
-            let enter_t = t.born.elapsed().as_secs_f32() / TOAST_IN;
-            animating |= enter_t < 1.0 || t.closing.is_some();
-            let enter = easing::cubic_out(enter_t.min(1.0));
-            let exit = t.closing.map_or(0.0, |c| easing::cubic_in((c.elapsed().as_secs_f32() / TOAST_OUT).min(1.0)));
-            let ty = ctx.animate_value_with_time(Id::new(("toast-y", t.id)), y, 0.22);
-            let pos = pos2(area.center().x, ty - 10.0 * (1.0 - enter) - 10.0 * exit);
-            let alpha = enter * (1.0 - exit);
+            let age = t.born.elapsed().as_secs_f32();
+            animating |= age < TOAST_IN || t.closing.is_some();
+            // In: the transform eases over the whole .6 s; the opacity is
+            // full by 45 % of it (`@keyframes island`).
+            let p = chrome_spring_soft((age / TOAST_IN).min(1.0));
+            let (mut sx, mut sy, mut ty) = (0.35 + 0.65 * p, 0.5 + 0.5 * p, -14.0 * (1.0 - p));
+            let mut alpha = chrome_spring_soft((age / (0.45 * TOAST_IN)).min(1.0)).clamp(0.0, 1.0);
+            if let Some(c) = t.closing {
+                // Out: `opacity .25s`, `transform .3s var(--ease)`, cut off
+                // when the toast is taken away.
+                let s = c.elapsed().as_secs_f32();
+                let k = chrome_ease_demo((s / 0.3).min(1.0));
+                (sx, sy, ty) = (sx * (1.0 - 0.15 * k), sy * (1.0 - 0.4 * k), ty - 10.0 * k);
+                alpha *= 1.0 - chrome_ease((s / 0.25).min(1.0));
+            }
+            let origin = pos2(screen.center().x, y);
+            let content_k = 0.5 * (sx + sy);
+            let lift = egui::emath::TSTransform::new(origin.to_vec2() * (1.0 - content_k) + vec2(0.0, sy * ty), content_k);
             let (mut close, mut undo) = (false, false);
             let r = egui::Area::new(Id::new(("toast", t.id)))
                 .order(Order::Foreground)
                 .pivot(Align2::CENTER_TOP)
-                .fixed_pos(pos)
+                .fixed_pos(origin)
                 .constrain(false)
+                .fade_in(false)
                 .show(ctx, |ui| {
                     ui.set_opacity(alpha);
-                    Frame::new()
-                        .fill(raised())
-                        .stroke(Stroke::new(1.0, veil(18)))
-                        .corner_radius(10)
-                        .shadow(Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(115) })
-                        .inner_margin(Margin { left: 12, right: 6, top: 5, bottom: 5 })
-                        .show(ui, |ui| {
-                            ui.spacing_mut().interact_size.y = 30.0;
+                    let bg = ui.painter().add(egui::Shape::Noop);
+                    let inner = ui.with_visual_transform(lift, |ui| {
+                        // The shared link button is 32 high, the demo's 28: less
+                        // margin keeps the island 40.
+                        let v = if t.undo.is_some() { 4 } else { 6 };
+                        Frame::new().inner_margin(Margin { left: 14, right: 6, top: v, bottom: v }).show(ui, |ui| {
+                            ui.spacing_mut().interact_size.y = 28.0;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                let (c, color) = tone_look(t.tone);
-                                let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                                glyph(ui.painter(), r.center(), c, 15.0, color);
-                                let g = ui.painter().layout(t.text.clone(), font(13.0), pal().text, max_text);
-                                let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
-                                ui.painter().galley(r.min, g, pal().text);
-                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let (c, color) = chrome_toast_tone(t.tone);
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                glyph(ui.painter(), r.center(), c, 18.0, color);
+                                // `max-width: 480px` for the whole island.
+                                let room = 480.0 - 20.0 - 18.0 - 10.0 - 10.0 - 28.0 - if t.undo.is_some() { 66.0 } else { 0.0 };
+                                let g = ui.painter().layout(t.text.clone(), font(13.0), hex(0xf5f5f7), room);
+                                let (r, _) = ui.allocate_exact_size(vec2(g.size().x, g.size().y.max(28.0)), Sense::hover());
+                                ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, hex(0xf5f5f7));
                                 if t.undo.is_some() {
-                                    undo = Btn::new(tr("撤回", "Undo")).look(Look::Link).show(ui).clicked();
+                                    // `.toast button.link`: the shared link button in the island's blue.
+                                    undo = Btn::new(tr("撤回", "Undo")).look(Look::Link).color(hex(0x64b5ff)).show(ui).clicked();
                                 }
-                                close = icon_button(ui, ic::CLOSE, 28.0, 10.0, tr("关闭", "Close"), false).clicked();
+                                close = chrome_toast_close(ui).clicked();
                             });
-                        });
+                        })
+                    });
+                    // The island, stretched as the demo scales it.
+                    let rect = inner.inner.response.rect;
+                    let rect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height().max(40.0)));
+                    let q = |p: Pos2| pos2(origin.x + sx * (p.x - origin.x), origin.y + sy * (p.y - origin.y + ty));
+                    let island = Rect::from_min_max(q(rect.min), q(rect.max));
+                    let rad = 20.0 * sx.min(sy);
+                    let shadow = chrome_shadow(island.shrink(8.0).translate(vec2(0.0, 14.0)), rad, 68.0, rgba(0x000000, 0.5));
+                    let fill = egui::Shape::Rect(egui::epaint::RectShape::new(
+                        island,
+                        rad,
+                        rgba(0x0c0c0e, 0.86),
+                        Stroke::new(1.0, rgba(0xffffff, 0.08)),
+                        StrokeKind::Inside,
+                    ));
+                    ui.painter().set(bg, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(island, rad, rgba(0xffffff, 0.1))]));
                 });
             let hovered = r.response.contains_pointer();
             if t.closing.is_none() {
@@ -4315,7 +4459,7 @@ impl App {
                     next_due = Some(next_due.map_or(rem, |m| m.min(rem)));
                 }
             }
-            y += (r.response.rect.height() + 8.0) * (1.0 - exit);
+            y += r.response.rect.height().max(40.0) + 8.0;
         }
         for id in undone {
             self.b.cancel_undoable(id);
