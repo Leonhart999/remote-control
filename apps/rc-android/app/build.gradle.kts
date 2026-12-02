@@ -115,6 +115,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            excludes += listOf("**/libiroh.so", "**/libiroh_relay.so")
         }
         dex {
             useLegacyPackaging = true
@@ -140,13 +141,13 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Offline QR code scanner (CameraX + bundled ML Kit barcode model, zero GMS required)
+    // Offline QR code scanner (CameraX + lightweight C++ zxing-cpp, zero GMS required)
     val cameraXVersion = "1.4.1"
     implementation("androidx.camera:camera-core:$cameraXVersion")
     implementation("androidx.camera:camera-camera2:$cameraXVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
     implementation("androidx.camera:camera-view:$cameraXVersion")
-    implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    implementation("io.github.zxing-cpp:android:2.3.0")
 
     testImplementation("junit:junit:4.13.2")
 }

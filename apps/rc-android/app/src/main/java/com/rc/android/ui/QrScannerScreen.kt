@@ -3,15 +3,14 @@ package com.rc.android.ui
 import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.ImageDecoder
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -104,15 +103,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import zxingcpp.BarcodeReader
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 private enum class ScanVisualState {
@@ -141,9 +140,20 @@ internal fun extractValidRcCode(raw: String?): String? {
     return trimmed.split(Regex("\\s+")).firstOrNull { RC_CODE_REGEX.matches(it) }
 }
 
+private fun createQrReader(): BarcodeReader = BarcodeReader(
+    BarcodeReader.Options(
+        formats = setOf(BarcodeReader.Format.QR_CODE),
+        tryHarder = true,
+        tryRotate = true,
+        tryInvert = true,
+        tryDownscale = true,
+        maxNumberOfSymbols = 1,
+    ),
+)
+
 /**
  * Full-screen immersive Liquid Glass QR code scanner strictly aligned with `docs/redesign/android.html`:
- * - CameraX live preview + bundled offline ML Kit QR scanner (zero GMS required)
+ * - CameraX live preview + lightweight offline C++ zxing-cpp QR reader (zero GMS required)
  * - Rounded viewfinder cutout + 4 animated Liquid Glass corner brackets + flowing cyan scan beam
  * - Torch toggle + Android native Photo Picker (zero storage permission) + switch to manual paste
  */
@@ -184,18 +194,13 @@ fun QrScannerScreen(
     var lastBadAtMs by remember { mutableStateOf(0L) }
     val shakeOffset = remember { Animatable(0f) }
 
-    val barcodeScanner = remember {
-        val opts = BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .build()
-        BarcodeScanning.getClient(opts)
-    }
     val analysisPaused = remember { AtomicBoolean(false) }
     val flow = remember {
         object {
             var closing = false
             var decodeJob: Job? = null
             var invalidJob: Job? = null
+            var albumJob: Job? = null
         }
     }
 
@@ -207,6 +212,8 @@ fun QrScannerScreen(
         flow.decodeJob = null
         flow.invalidJob?.cancel()
         flow.invalidJob = null
+        flow.albumJob?.cancel()
+        flow.albumJob = null
         action()
     }
 
@@ -216,8 +223,8 @@ fun QrScannerScreen(
             analysisPaused.set(true)
             flow.decodeJob?.cancel()
             flow.invalidJob?.cancel()
+            flow.albumJob?.cancel()
             runCatching { boundCamera?.cameraControl?.enableTorch(false) }
-            runCatching { barcodeScanner.close() }
         }
     }
 
@@ -281,20 +288,36 @@ fun QrScannerScreen(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri: Uri? ->
         if (uri == null || flow.closing || scanState == ScanVisualState.Locked) return@rememberLauncherForActivityResult
-        runCatching { InputImage.fromFilePath(context, uri) }
-            .onSuccess { image ->
-                barcodeScanner.process(image)
-                    .addOnSuccessListener { barcodes ->
-                        val raw = barcodes.firstNotNullOfOrNull { it.rawValue }
-                        handleQrCandidate(raw, fromAlbum = true)
+        flow.albumJob?.cancel()
+        flow.albumJob = scope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                runCatching {
+                    val source = ImageDecoder.createSource(context.contentResolver, uri)
+                    val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.isMutableRequired = false
+                        val maxSide = max(info.size.width, info.size.height)
+                        if (maxSide > 1600) {
+                            val scale = 1600f / maxSide.toFloat()
+                            decoder.setTargetSize(
+                                (info.size.width * scale).roundToInt().coerceAtLeast(1),
+                                (info.size.height * scale).roundToInt().coerceAtLeast(1),
+                            )
+                        }
                     }
-                    .addOnFailureListener {
-                        handleQrCandidate(null, fromAlbum = true)
+                    try {
+                        createQrReader()
+                            .read(bitmap)
+                            .firstNotNullOfOrNull { it.text?.takeIf(String::isNotBlank) }
+                    } finally {
+                        bitmap.recycle()
                     }
+                }.getOrNull()
             }
-            .onFailure {
-                handleQrCandidate(null, fromAlbum = true)
+            if (!flow.closing) {
+                handleQrCandidate(raw, fromAlbum = true)
             }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -326,7 +349,6 @@ fun QrScannerScreen(
         if (hasCameraPerm) {
             CameraPreviewAndAnalyzer(
                 lifecycleOwner = lifecycleOwner,
-                barcodeScanner = barcodeScanner,
                 analysisPaused = analysisPaused,
                 onCameraBound = { cam ->
                     boundCamera = cam
@@ -858,11 +880,9 @@ private fun ScanBeamOverlay(modifier: Modifier = Modifier) {
     )
 }
 
-@OptIn(ExperimentalGetImage::class)
 @Composable
 private fun CameraPreviewAndAnalyzer(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
-    barcodeScanner: com.google.mlkit.vision.barcode.BarcodeScanner,
     analysisPaused: AtomicBoolean,
     onCameraBound: (Camera?) -> Unit,
     onQrDetected: (String) -> Unit,
@@ -881,6 +901,8 @@ private fun CameraPreviewAndAnalyzer(
 
     DisposableEffect(lifecycleOwner, previewView) {
         val analysisExecutor = Executors.newSingleThreadExecutor()
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val qrReader = createQrReader()
         var disposed = false
         val disposedAtomic = AtomicBoolean(false)
         var boundProvider: ProcessCameraProvider? = null
@@ -902,33 +924,19 @@ private fun CameraPreviewAndAnalyzer(
                 .build()
                 .also { analysis ->
                     analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                        if (disposedAtomic.get() || analysisPaused.get()) {
-                            imageProxy.close()
-                            return@setAnalyzer
-                        }
-                        val mediaImage = imageProxy.image
-                        if (mediaImage == null) {
-                            imageProxy.close()
-                            return@setAnalyzer
-                        }
-                        try {
-                            val inputImage = InputImage.fromMediaImage(
-                                mediaImage,
-                                imageProxy.imageInfo.rotationDegrees,
-                            )
-                            barcodeScanner.process(inputImage)
-                                .addOnSuccessListener { barcodes ->
-                                    if (disposedAtomic.get() || analysisPaused.get()) return@addOnSuccessListener
-                                    val raw = barcodes.firstNotNullOfOrNull { it.rawValue }
-                                    if (!raw.isNullOrBlank()) {
+                        imageProxy.use { proxy ->
+                            if (disposedAtomic.get() || analysisPaused.get()) return@setAnalyzer
+                            val raw = runCatching {
+                                qrReader.read(proxy)
+                                    .firstNotNullOfOrNull { it.text?.takeIf(String::isNotBlank) }
+                            }.getOrNull()
+                            if (!raw.isNullOrBlank() && !disposedAtomic.get() && !analysisPaused.get()) {
+                                mainExecutor.execute {
+                                    if (!disposedAtomic.get() && !analysisPaused.get()) {
                                         currentOnQr(raw)
                                     }
                                 }
-                                .addOnCompleteListener {
-                                    imageProxy.close()
-                                }
-                        } catch (_: Throwable) {
-                            imageProxy.close()
+                            }
                         }
                     }
                 }
@@ -948,7 +956,7 @@ private fun CameraPreviewAndAnalyzer(
             }.onFailure {
                 runCatching { analyzer.clearAnalyzer() }
             }
-        }, ContextCompat.getMainExecutor(context))
+        }, mainExecutor)
 
         onDispose {
             disposed = true
