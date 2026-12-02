@@ -9,8 +9,9 @@
   </p>
   <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent cross-device control tool</strong></p>
   <p>
-    Built with Rust &amp; iroh. No accounts, no ads, native frosted-glass UI;<br />
-    144 fps / 4:4:4 / virtual displays, Android Hub with offline QR pairing, and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.
+    Built with Rust &amp; iroh. No accounts, native frosted-glass UI;<br />
+    144 fps / 4:4:4 / SudoVDA virtual displays, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
+    Direct P2P first, tuned for packet loss on weak networks; when hole-punching fails, <strong>self-hosted relay only (no free public relay)</strong>.
   </p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download Latest (GitHub)</strong></a> ·
@@ -34,41 +35,51 @@
 ## Key Highlights
 
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex call `devices`, `shell`, `exec`, and `cp` across your Windows PCs, reusing lobby connections and permissions.
-- **High-FPS Desktop + Virtual Displays**: GPU hardware codec, up to 144 fps, 4:4:4 crisp text, FEC packet-loss recovery, and lossless 24-bit PCM audio; built-in SudoVDA virtual displays, cross-display window pulling, full clipboard sync (files/folders included), and lock-screen / UAC control.
-- **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; Trackpad & Direct-Touch modes, two-finger scroll, offline QR scanner (`zxing-cpp`), and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
-- **Native Glass UI, Zero Bloat**: Native Windows 11 Acrylic / Mica Light & Dark themes + split QR share card; ~23 MB single portable `.exe`, zero accounts, zero ads, no update nags.
-- **Direct P2P First + Single-Container Multi-Relay**: Direct hole-punching by default (public nodes never relay video); self-host one Docker container (`7842/UDP` fast path with automatic `7843/TCP` fallback and fast multi-relay failover).
+- **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
+- **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
+- **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light & Dark themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
+- **Weak-Network Resilience & Multi-Relay Failover**: Built on QUIC with floored BBRv3 congestion control plus FEC and fast retransmission for steadier streams over mobile hotspots and cross-border links; self-hosted `rc-relay` adds a UDP fast path and fast multi-relay failover.
 - **End-to-End Encrypted + Built-in Doctor**: QUIC TLS with local Ed25519 keys everywhere; built-in **Network Diagnostics** (`remote-control doctor`) inspects IPv6, NAT, firewall, and relays in one click.
 
 ---
 
 ## Comparison
 
-| | Remote Control | RustDesk | Sunshine + Moonlight | UU Remote | ToDesk / Sunlogin |
+| | Remote Control | RustDesk | Sunshine + Moonlight / Apollo | UU Remote | ToDesk / Sunlogin |
 | --- | --- | --- | --- | --- | --- |
 | **AI Agent / CLI** | **Native `devices`/`shell`/`exec`/`cp` + Skill** | None | None | None | None |
-| **Video & Audio** | **Free 144 fps · 4:4:4 · 24-bit lossless** | Free 60 fps | **Free 120+ fps · HDR** | **Free 4K 144 fps** | Free tier caps quality / FPS |
-| **Virtual & Multi-Display** | **Built-in SudoVDA + window pulling** | No built-in virtual display | Requires external driver | Built-in virtual & multi-display | Paid tier only |
-| **Mobile UX** | **PC Hub + Dock + dual modes + offline QR** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
+| **Video & Audio** | 144 fps · 4:4:4 · 24-bit lossless | Up to 120 fps · 4:4:4 | **120+ fps · 4:4:4 · True HDR** | Up to 4K 144 fps (paid tier) | Free tier caps quality / FPS |
+| **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
+| **Mobile UX** | PC Hub + Dock + **Trackpad / Direct-Touch modes** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
 | **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
-| **Account & Limits** | **No account · FOSS · no ads** | No account · FOSS | No account · FOSS | Phone login · closed-source | Account required · free limits |
-| **Connection & Relay** | **P2P first · single-container `rc-relay` (failover)** | P2P first · public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
-| **Size & Platforms** | Win 23 MB single exe + Android 7.2 MB | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
+| **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
+| **Connection & Relay** | P2P first · **Self-hosted `rc-relay` only (no free relay)** | P2P first · free public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
+| **Platforms** | Windows 10/11 + Android 10+ (controller only) | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
 
 ---
 
-## Network Connectivity
+## Current Limitations
+
+- **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile only supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no iOS / iPadOS app.
+- **No free public relay**: Public iroh nodes only exchange hole-punching addresses and never forward video or input. If both sides sit behind symmetric NAT or block all UDP, **you must self-host `rc-relay`**.
+- **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
+- **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no privacy black-screen or Wake-on-LAN.
+
+---
+
+## Network Performance & Self-Hosted Relay
 
 | Network Environment | Connection Method |
 | --- | --- |
 | Same LAN / Wi-Fi | Direct LAN (1–5 ms) |
 | Both IPv6 / Either public IP / Home broadband | Direct / NAT hole-punching |
 | EasyTier / Tailscale / virtual LAN | Direct over virtual adapter |
-| Strict symmetric NAT on both sides | **Requires private relay** |
-| Firewall blocks all UDP | **Requires private relay** (auto TCP) |
+| Strict symmetric NAT on both sides | **Self-hosted relay required** (no free public relay) |
+| Firewall blocks all UDP | **Self-hosted relay required** (auto TCP fallback) |
 
-- **Public Relay Assist**: Free public iroh nodes only exchange addresses for hole-punching — **never relay video or input** (can be turned off in Settings).
-- **Multi-Relay Failover**: Connects to all configured relays simultaneously (`7842/UDP` fast path, `7843/TCP` fallback); direct always wins, relays auto-select by RTT/loss, and an optional **Primary relay** fails over in ~2.5 s and switches back after 30 s stable.
+- **Public nodes never relay traffic — private relay must be self-hosted**: Default public iroh nodes only exchange addresses for hole-punching (can be disabled in Settings) and never touch video or input. When P2P fails, **there is no free public media relay — you must run `rc-relay` yourself**.
+- **Built for weak & cross-border links**: Everything runs over QUIC to avoid TCP head-of-line blocking, using floored BBRv3 (prevents rate collapse on a still desktop) and active probing to distinguish random packet loss from real congestion. Under hotspot or cross-border loss, it raises video Reed-Solomon FEC and audio RED redundancy instead of blindly tanking bitrate, and drops stale frames rather than queueing latency.
+- **UDP relay fast path + fast multi-relay failover**: `rc-relay` prefers a **`7843/UDP` fast path** to avoid TCP-over-TCP head-of-line blocking, seamlessly falling back to `7843/TCP` when UDP is blocked (`7842/UDP` assists hole-punching), with concurrent IPv4/IPv6 dialing. Clients connect to all configured relays simultaneously, probe paths every 500 ms, fall back from a dropped direct path in ~2 s, pick by RTT/loss, and fail over an optional **Primary relay** in ~2.5 s (switching back after 30 s stable).
 - **Network Diagnostics**: Run **Settings → Network Diagnostics** or `remote-control doctor` to check IPv6, firewall, TUN adapters, and relay reachability.
 
 ---
@@ -82,13 +93,13 @@ Download `remote-control.exe` from [GitHub Releases](https://github.com/Peterooo
 - **LAN**: Click **Control** under **Temporary Devices** and wait for approval.
 - **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
-- **Virtual Displays & Window Pulling**: Create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
+- **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
 
 ### 2. Control a PC from Your Phone / Tablet
 
-Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code offline / pick a QR image from your gallery** (long-press **+** for direct scan).
+Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code / pick a QR image from your gallery** (long-press **+** for direct scan).
 
-- Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. See the [Android Guide](docs/guides/android.en.md) for all gestures.
+- Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, and stylus support — see the [Android Guide](docs/guides/android.en.md) for all gestures.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
@@ -130,7 +141,7 @@ remote-control cp .\report.pdf laptop:Desktop   # Upload file/folder (reverse ar
 
 </details>
 
-### 5. Deploy a Private Relay (Optional)
+### 5. Deploy a Private Relay (Required When P2P Fails)
 
 ```yaml
 services:
@@ -146,7 +157,7 @@ volumes:
   rc-relay:
 ```
 
-1. Open `7843/TCP` and `7842/UDP` in your firewall / cloud security group.
+1. Open `7843/TCP`, `7843/UDP` (relay & UDP fast path), and `7842/UDP` (NAT hole-punching) in your firewall / cloud security group.
 2. Copy the relay code from `docker logs rc-relay` or `docker exec -it rc-relay ui` into **Settings → Private Relays**.
 3. For Raspberry Pi / home broadband setups see [Home Broadband Relay Guide](docs/guides/home-relay.en.md); for custom domains & TLS see [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md).
 
