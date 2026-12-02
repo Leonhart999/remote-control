@@ -25,7 +25,8 @@ use rc_proto::{
         AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
         FORM_TABLET, FORM_UNKNOWN, HOST_VOL_UNCHANGED, MEET_ALPN, Msg, PLATFORM_ANDROID,
         REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN,
-        THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word, normalize_form, read_msg,
+        REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word, normalize_form,
+        read_msg,
     },
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
@@ -413,6 +414,7 @@ struct Inner {
     endpoint: Mutex<Option<Endpoint>>,
     peers: Mutex<BTreeMap<EndpointId, PeerState>>,
     broadcasts: Mutex<Vec<Ipv4Addr>>,
+    last_lan_ifaces: Mutex<Option<Vec<(Ipv4Addr, u8)>>>,
     session: Mutex<Option<ActiveSession>>,
     audio: Mutex<AudioEngineState>,
     audio_runtime: Arc<AudioRuntime>,
@@ -503,6 +505,7 @@ impl Engine {
             endpoint: Mutex::new(Some(ep.clone())),
             peers: Mutex::new(initial_peers),
             broadcasts: Mutex::new(Vec::new()),
+            last_lan_ifaces: Mutex::new(None),
             session: Mutex::new(None),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(true, 100)),
@@ -513,7 +516,7 @@ impl Engine {
             guests_wake: Arc::new(Notify::new()),
         });
 
-        spawn_accept_loop(&rt, inner.clone(), ep);
+        spawn_endpoint_loops(&rt, inner.clone(), ep);
 
         // Start peer loops for already-saved computers.
         let ids: Vec<EndpointId> = inner.peers.lock().unwrap().keys().copied().collect();
@@ -1695,20 +1698,18 @@ impl Engine {
                     p.ask = Ask::None;
                     p.say_no = false;
                     p.keeper = None;
+                    // Close an incoming connection opened by the peer (matching Windows
+                    // `drop_guest`) so it redials, receives REFUSE_FORGOTTEN, and drops us.
+                    if let Some(c) = p.conn.take_if(|c| c.side().is_server()) {
+                        c.close(0u32.into(), b"forgotten");
+                        p.conn_since = None;
+                        p.status = PeerStatus::Offline;
+                    }
                     p.wake.clone()
                 })
             } else {
                 if let Some(p) = peers.get_mut(&target) {
-                    p.remembered = false;
-                    p.tell_remember = false;
-                    p.ask = Ask::None;
-                    p.say_no = false;
-                    p.keeper = None;
-                    p.code_addrs.clear();
-                    p.saved_addrs.clear();
-                    p.home_relays.clear();
-                    p.invite_relays.clear();
-                    p.token = None;
+                    reset_peer_for_lan(p);
                     if p.lan_addr().is_none() {
                         if let Some(c) = p.conn.take() {
                             c.close(0u32.into(), b"removed");
@@ -1746,12 +1747,9 @@ async fn rebuild_endpoint(inner: &Arc<Inner>) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
     }
     let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured).await?;
-    let ep_for_accept = new_ep.clone();
+    let ep_for_loops = new_ep.clone();
     *inner.endpoint.lock().unwrap() = Some(new_ep);
-    let inner_accept = inner.clone();
-    tokio::spawn(async move {
-        accept_loop(inner_accept, ep_for_accept).await;
-    });
+    spawn_endpoint_loops_current(inner.clone(), ep_for_loops);
     let wakes: Vec<Arc<Notify>> = inner
         .peers
         .lock()
@@ -2198,8 +2196,29 @@ async fn lan_discovery_loop(inner: Arc<Inner>) {
 }
 
 async fn scan_once(inner: &Arc<Inner>) {
+    let live_ifaces = net_util::local_lan_v4_ifaces();
+    let iface_key: Vec<(Ipv4Addr, u8)> = live_ifaces.iter().map(|&(ip, p, _)| (ip, p)).collect();
+    let ifaces_changed = {
+        let mut last = inner.last_lan_ifaces.lock().unwrap();
+        let changed = last.as_ref().is_some_and(|prev| prev != &iface_key);
+        *last = Some(iface_key);
+        changed
+    };
+    // Tethering / hotspot toggles do not trigger ConnectivityManager's default network callback;
+    // when local LAN interfaces appear or vanish while no desktop session runs, refresh iroh too.
+    if ifaces_changed && inner.session.lock().unwrap().is_none() {
+        let ep = inner.endpoint.lock().unwrap().clone();
+        if let Some(ep) = ep {
+            ep.network_change().await;
+        }
+    }
+
+    let ifaces: Vec<(Ipv4Addr, Ipv4Addr)> = live_ifaces
+        .iter()
+        .map(|&(ip, _, bcast)| (ip, bcast))
+        .collect();
     let broadcasts = inner.broadcasts.lock().unwrap().clone();
-    let found = match discovery::scan_targets(LAN_SCAN_WAIT, &inner.me, &broadcasts).await {
+    let found = match discovery::scan_ifaces(LAN_SCAN_WAIT, &inner.me, &ifaces, &broadcasts).await {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -2210,20 +2229,24 @@ async fn scan_once(inner: &Arc<Inner>) {
         let mut st = inner.store.lock().unwrap();
         let mut peers = inner.peers.lock().unwrap();
         for f in found {
-            if st.is_forgotten(&f.id) {
-                continue;
-            }
+            let forgotten = st.is_forgotten(&f.id);
             let p = peers.entry(f.id).or_insert_with(|| {
-                changed = true;
-                PeerState { met_lan: true, ..PeerState::new() }
+                if !forgotten {
+                    changed = true;
+                }
+                PeerState { met_lan: !forgotten, ..PeerState::new() }
             });
             if p.name.is_empty() && !f.name.is_empty() {
                 p.name = f.name.clone();
-                changed = true;
+                if !forgotten {
+                    changed = true;
+                }
             }
             if f.form != FORM_UNKNOWN && p.form != f.form {
                 p.form = f.form;
-                changed = true;
+                if !forgotten {
+                    changed = true;
+                }
                 let id_str = f.id.to_string();
                 if st.data.devices.iter().any(|d| d.id == id_str) {
                     st.upsert_device(&f.id, None, None, &[], None, f.form);
@@ -2231,13 +2254,13 @@ async fn scan_once(inner: &Arc<Inner>) {
             }
             let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
             p.lan = Some((f.addr, now));
-            if addr_changed || matches!(p.status, PeerStatus::Offline) {
-                if addr_changed {
+            if addr_changed || matches!(p.status, PeerStatus::Offline) || forgotten {
+                if addr_changed && !forgotten {
                     changed = true;
                 }
-                // It answered on the LAN: worth a dial now, whatever the backoff. A
-                // refusal keeps its own backoff unless the address moved, or every
-                // scan would redial a computer that keeps saying no.
+                // It answered on the LAN: worth a dial now, whatever the backoff. For a
+                // pending-delete (`forgotten`) peer, waking lets `peer_loop` deliver
+                // `EVENT_FORGET` and clear the tombstone (matching Windows `discovery_loop`).
                 p.fails = 0;
                 p.wake.notify_one();
             }
@@ -2278,9 +2301,30 @@ async fn scan_once(inner: &Arc<Inner>) {
     }
 }
 
-fn spawn_accept_loop(rt: &Runtime, inner: Arc<Inner>, ep: Endpoint) {
-    rt.spawn(async move {
-        accept_loop(inner, ep).await;
+fn spawn_endpoint_loops(rt: &Runtime, inner: Arc<Inner>, ep: Endpoint) {
+    let _guard = rt.enter();
+    spawn_endpoint_loops_current(inner, ep);
+}
+
+fn spawn_endpoint_loops_current(inner: Arc<Inner>, ep: Endpoint) {
+    let accept_inner = inner.clone();
+    let accept_ep = ep.clone();
+    tokio::spawn(async move {
+        accept_loop(accept_inner, accept_ep).await;
+    });
+    tokio::spawn(async move {
+        let r = discovery::respond_until_closed(ep, move |_asker| {
+            if inner.is_background() {
+                return None;
+            }
+            let name = inner.device_name.lock().unwrap().clone();
+            let form = inner.self_form.load(Ordering::Relaxed);
+            Some((name, form))
+        })
+        .await;
+        if let Err(e) = r {
+            tracing::info!("LAN discovery responder off: UDP port {}: {e}", discovery::PORT);
+        }
     });
 }
 
@@ -2331,13 +2375,40 @@ async fn serve_meet(inner: Arc<Inner>, conn: Connection) {
         match next_hi(&conn).await {
             Ok(Some(((name, home, token, event, platform, form), mut send))) => {
                 let forget = event == EVENT_FORGET && token.is_none();
+                let wait_lan = !forget && token.is_none() && net_util::lan_addr(&conn).is_none() && {
+                    let st = inner.store.lock().unwrap();
+                    let peers = inner.peers.lock().unwrap();
+                    !st.is_remembered(&from)
+                        && !st.is_forgotten(&from)
+                        && !peers.get(&from).is_some_and(|p| !p.is_lan_only_temp())
+                };
+                if wait_lan {
+                    let _ = net_util::wait_lan_addr(&conn, Duration::from_millis(1500)).await;
+                }
                 let reply = on_hi(&inner, from, &conn, name, home, event, platform, form, forget);
+                let refused_forgotten =
+                    matches!(reply, Msg::MeetRefuse { reason } if reason == REFUSE_FORGOTTEN);
                 if send.write_all(&reply.encode()).await.is_err() {
                     break;
                 }
                 let _ = send.finish();
+                if refused_forgotten {
+                    inner.store.lock().unwrap().clear_forgotten(&from);
+                    let mut peers = inner.peers.lock().unwrap();
+                    if let Some(p) = peers.get_mut(&from)
+                        && !p.remembered
+                    {
+                        reset_peer_for_lan(p);
+                        if p.lan_addr().is_none() {
+                            p.conn = None;
+                            p.conn_since = None;
+                            p.wake.notify_one();
+                            peers.remove(&from);
+                        }
+                    }
+                }
                 emit_devices(&inner);
-                if forget {
+                if forget || refused_forgotten {
                     break;
                 }
             }
@@ -2432,6 +2503,21 @@ fn befriend(inner: &Arc<Inner>, id: EndpointId, tell: bool) {
     inner.guests_wake.notify_one();
 }
 
+fn reset_peer_for_lan(p: &mut PeerState) {
+    p.remembered = false;
+    p.tell_remember = false;
+    p.ask = Ask::None;
+    p.say_no = false;
+    p.code_addrs.clear();
+    p.saved_addrs.clear();
+    p.home_relays.clear();
+    p.invite_relays.clear();
+    p.token = None;
+    p.reached_at = None;
+    p.keeper = None;
+    p.met_lan = true;
+}
+
 fn forget_peer_local(inner: &Arc<Inner>, id: &EndpointId, notice: Option<String>) {
     {
         let mut st = inner.store.lock().unwrap();
@@ -2440,16 +2526,7 @@ fn forget_peer_local(inner: &Arc<Inner>, id: &EndpointId, notice: Option<String>
     {
         let mut peers = inner.peers.lock().unwrap();
         if let Some(p) = peers.get_mut(id) {
-            p.remembered = false;
-            p.tell_remember = false;
-            p.ask = Ask::None;
-            p.say_no = false;
-            p.code_addrs.clear();
-            p.saved_addrs.clear();
-            p.home_relays.clear();
-            p.invite_relays.clear();
-            p.token = None;
-            p.keeper = None;
+            reset_peer_for_lan(p);
             if p.lan_addr().is_none() {
                 if let Some(c) = p.conn.take() {
                     c.close(0u32.into(), b"forgotten");
@@ -2581,6 +2658,28 @@ fn on_hi(
         };
     }
 
+    if inner.store.lock().unwrap().is_forgotten(&from) {
+        return Msg::MeetRefuse {
+            reason: REFUSE_FORGOTTEN,
+        };
+    }
+
+    let lan_direct = net_util::lan_addr(conn);
+    let known_or_lan = {
+        let st = inner.store.lock().unwrap();
+        let peers = inner.peers.lock().unwrap();
+        st.is_remembered(&from)
+            || peers
+                .get(&from)
+                .is_some_and(|p| p.lan_addr().is_some() || !p.is_lan_only_temp())
+            || lan_direct.is_some()
+    };
+    if !known_or_lan {
+        return Msg::MeetRefuse {
+            reason: REFUSE_UNKNOWN,
+        };
+    }
+
     let parsed_home = net_util::parse_relay_urls(&home);
     let direct = net_util::direct_addr(conn);
     let (kind, rtt) = net_util::selected_path(conn);
@@ -2589,7 +2688,13 @@ fn on_hi(
     let mut wake_existing = None;
     {
         let mut peers = inner.peers.lock().unwrap();
-        let p = peers.entry(from).or_insert_with(PeerState::new);
+        let p = peers.entry(from).or_insert_with(|| PeerState {
+            met_lan: lan_direct.is_some(),
+            ..PeerState::new()
+        });
+        if let Some(a) = lan_direct {
+            p.lan = Some((a, Instant::now()));
+        }
         if !name.is_empty() {
             p.name = name.clone();
         }
@@ -2805,11 +2910,11 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     let stay_on_lan = {
                         let mut peers = inner.peers.lock().unwrap();
                         if let Some(p) = peers.get_mut(&id) {
-                            p.remembered = false;
-                            p.tell_remember = false;
-                            p.ask = Ask::None;
-                            p.say_no = false;
+                            reset_peer_for_lan(p);
                             p.conn = None;
+                            p.conn_since = None;
+                            p.status = PeerStatus::Checking;
+                            p.fails = 0;
                             p.lan_addr().is_some()
                         } else {
                             false
@@ -3016,10 +3121,30 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             }
             Ok(Msg::MeetRefuse { reason }) => {
                 tracing::info!("{} refused the hello: {}", id.fmt_short(), refusal_text(reason));
+                conn.close(0u32.into(), b"refused");
                 if event == EVENT_FORGET {
                     forget_peer_local(&inner, &id, None);
+                    let stay = {
+                        let mut peers = inner.peers.lock().unwrap();
+                        if let Some(p) = peers.get_mut(&id) {
+                            p.conn = None;
+                            p.conn_since = None;
+                            p.fails = 0;
+                            p.status = PeerStatus::Checking;
+                            true
+                        } else {
+                            false
+                        }
+                    };
                     emit_devices(&inner);
-                    return;
+                    if !stay {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    continue;
                 }
                 if reason == REFUSE_FORGOTTEN {
                     let was_listed = inner.store.lock().unwrap().is_remembered(&id);
@@ -3035,21 +3160,34 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 let wait = {
                     let mut peers = inner.peers.lock().unwrap();
                     match peers.get_mut(&id) {
+                        Some(p) if reason == REFUSE_FORGOTTEN && p.lan_addr().is_some() => {
+                            // Peer already cleared its forgotten mark after telling us; redial
+                            // briefly as a fresh untrusted LAN device.
+                            p.conn = None;
+                            p.conn_since = None;
+                            p.status = PeerStatus::Checking;
+                            p.fails = 0;
+                            Some(Duration::from_secs(2))
+                        }
                         Some(p) => {
                             p.token = None;
                             p.conn = None;
+                            p.conn_since = None;
                             p.ask = Ask::None;
                             p.status = PeerStatus::Refused(text);
                             p.fails = p.fails.saturating_add(1);
-                            net_util::redial_backoff(p.fails)
+                            Some(net_util::redial_backoff(p.fails).max(Duration::from_secs(8)))
                         }
-                        None => net_util::redial_backoff(1),
+                        None => None,
                     }
                 };
                 emit_devices(&inner);
+                let Some(wait) = wait else {
+                    return;
+                };
                 tokio::select! {
                     _ = wake.notified() => {}
-                    _ = tokio::time::sleep(wait.max(Duration::from_secs(8))) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
             other => {

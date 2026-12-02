@@ -3924,6 +3924,7 @@ dependencies = [
  "iroh-base",
  "iroh-relay",
  "jni 0.21.1",
+ "libc",
  "log",
  "rc-ident",
  "rc-proto",

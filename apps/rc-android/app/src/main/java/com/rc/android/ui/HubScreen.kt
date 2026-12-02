@@ -362,8 +362,21 @@ fun HubScreen(
                             forceSide = false,
                         )
                         val listBox = DpBox(0f, 0f, layout.list.w, layout.list.y + layout.list.h)
+                        val stackedTrayActive = remember(
+                            state.monitors,
+                            state.currentMonitorIndex,
+                            state.sessionPhase,
+                            state.hintCode,
+                            state.hasFirstFrame,
+                            state.streamMeta.width,
+                            state.streamMeta.height,
+                            layout.tv.w,
+                            layout.tv.h,
+                        ) {
+                            computeHubStage(state, layout.tv.w, layout.tv.h, HUB_TV_RADIUS.value).second
+                        }
                         // Isolate glassBackdropSource strictly to the window grid that scrolls
-                        // behind the Dock — never wrap animated HubLiveDesktop inside it.
+                        // behind the floating TV tray and Dock — never wrap animated HubLiveDesktop inside it.
                         MissionControlWindowsSection(
                             windows = orderedWindows,
                             appIcons = state.appIcons,
@@ -379,7 +392,7 @@ fun HubScreen(
                             modifier = Modifier
                                 .offset(listBox.x.dp, listBox.y.dp)
                                 .size(listBox.w.dp, listBox.h.dp)
-                                .glassBackdropSource(glassBackdrop, active = showFloatingDock),
+                                .glassBackdropSource(glassBackdrop, active = showFloatingDock || stackedTrayActive),
                         )
                         HubLiveDesktop(
                             state = state,
@@ -387,6 +400,7 @@ fun HubScreen(
                             tvHeightDp = layout.tv.h,
                             cornerRadius = HUB_TV_RADIUS,
                             halo = halo,
+                            backdrop = glassBackdrop,
                             onEnterFullscreen = onEnterFullscreen,
                             onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                             onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
@@ -967,6 +981,35 @@ private class PrismEdgeCache {
     }
 }
 
+private fun computeHubStage(
+    state: RcUiState,
+    tvWidthDp: Float,
+    tvHeightDp: Float,
+    cornerRadiusDp: Float,
+): Pair<HubStageFitResult, Boolean> {
+    val noDisplay = state.hintCode == HINT_NO_DISPLAY
+    val showPc = state.monitors.isNotEmpty() &&
+        state.sessionPhase != SessionPhase.Connecting &&
+        state.sessionPhase != SessionPhase.WaitingConsent
+    val activeMon = state.monitors.getOrNull(state.currentMonitorIndex)
+    val picSrcW = when {
+        state.hasFirstFrame && state.streamMeta.width > 0 && state.streamMeta.height > 0 ->
+            state.streamMeta.width.toFloat()
+        activeMon != null && activeMon.width > 0 && activeMon.height > 0 ->
+            activeMon.width.toFloat()
+        else -> tvWidthDp
+    }
+    val picSrcH = when {
+        state.hasFirstFrame && state.streamMeta.width > 0 && state.streamMeta.height > 0 ->
+            state.streamMeta.height.toFloat()
+        activeMon != null && activeMon.width > 0 && activeMon.height > 0 ->
+            activeMon.height.toFloat()
+        else -> tvHeightDp
+    }
+    val stage = HubStageFit.compute(tvWidthDp, tvHeightDp, picSrcW, picSrcH, cornerRadiusDp)
+    return stage to (showPc && stage.tray && !noDisplay)
+}
+
 @Composable
 private fun HubLiveDesktop(
     state: RcUiState,
@@ -981,6 +1024,7 @@ private fun HubLiveDesktop(
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     modifier: Modifier = Modifier,
+    backdrop: GlassBackdrop? = null,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -997,32 +1041,27 @@ private fun HubLiveDesktop(
 
     // Always prefer live decoded stream dimensions so tapping a window on a portrait/ultrawide
     // monitor immediately transitions into the Scheme 2 Liquid Glass tray even before monitor-tab sync.
-    val activeMon = state.monitors.getOrNull(state.currentMonitorIndex)
-    val picSrcW = when {
-        state.hasFirstFrame && state.streamMeta.width > 0 && state.streamMeta.height > 0 ->
-            state.streamMeta.width.toFloat()
-        activeMon != null && activeMon.width > 0 && activeMon.height > 0 ->
-            activeMon.width.toFloat()
-        else -> tvWidthDp
+    val (stage, isTray) = remember(
+        state.monitors,
+        state.currentMonitorIndex,
+        state.sessionPhase,
+        state.hintCode,
+        state.hasFirstFrame,
+        state.streamMeta.width,
+        state.streamMeta.height,
+        tvWidthDp,
+        tvHeightDp,
+        cornerRadius,
+    ) {
+        computeHubStage(state, tvWidthDp, tvHeightDp, cornerRadius.value)
     }
-    val picSrcH = when {
-        state.hasFirstFrame && state.streamMeta.width > 0 && state.streamMeta.height > 0 ->
-            state.streamMeta.height.toFloat()
-        activeMon != null && activeMon.width > 0 && activeMon.height > 0 ->
-            activeMon.height.toFloat()
-        else -> tvHeightDp
-    }
-    val stage = remember(tvWidthDp, tvHeightDp, picSrcW, picSrcH, cornerRadius) {
-        HubStageFit.compute(tvWidthDp, tvHeightDp, picSrcW, picSrcH, cornerRadius.value)
-    }
-    val isTray = showPc && stage.tray && !noDisplay
 
     // NEVER animate SurfaceView offset/size frame-by-frame: Android's SurfaceView lives on a
     // separate SurfaceFlinger layer whose async resize/move causes severe horizontal wobble.
     // Snap the SurfaceView bounds once when the new stream aspect locks in, paired with a
     // clean pure-Compose 170ms fade-reveal veil for a rock-steady transition.
-    val stageModeKey = remember(isTray, (picSrcW / picSrcH.coerceAtLeast(1f) * 20f).roundToInt()) {
-        Pair(isTray, (picSrcW / picSrcH.coerceAtLeast(1f) * 20f).roundToInt())
+    val stageModeKey = remember(isTray, (stage.w / stage.h.coerceAtLeast(1f) * 20f).roundToInt()) {
+        Pair(isTray, (stage.w / stage.h.coerceAtLeast(1f) * 20f).roundToInt())
     }
     val switchVeilAlpha = remember { Animatable(0f) }
     var lastStageKey by remember { mutableStateOf<Pair<Boolean, Int>?>(null) }
@@ -1053,10 +1092,21 @@ private fun HubLiveDesktop(
     val ambCenterState = animateColorAsState(targetAmbCenter, tween(360), label = "ambC")
     val ambMidState = animateColorAsState(targetAmbMid, tween(360), label = "ambM")
 
-    val trayFill = if (c.isDark) {
-        Brush.verticalGradient(listOf(Color(0x991C1E2A), Color(0xBD0C0D14)))
-    } else {
-        Brush.verticalGradient(listOf(Color(0x94E0E7F3), Color(0x70ECF0F8)))
+    val frostedTray = isTray && backdrop != null && supportsBackdropBlur
+    val opaqueFallbackTray = isTray && backdrop != null && !supportsBackdropBlur
+    val trayFill = when {
+        opaqueFallbackTray && c.isDark ->
+            Brush.verticalGradient(listOf(Color(0xDE1A1C28), Color(0xEB0C0D14)))
+        opaqueFallbackTray ->
+            Brush.verticalGradient(listOf(Color(0xE3E2E9F5), Color(0xD9EBF0F8)))
+        frostedTray && c.isDark ->
+            Brush.verticalGradient(listOf(Color(0xA61C1E2A), Color(0xC70C0D14)))
+        frostedTray ->
+            Brush.verticalGradient(listOf(Color(0xA6E2E9F5), Color(0x8AEBF0F8)))
+        c.isDark ->
+            Brush.verticalGradient(listOf(Color(0x991C1E2A), Color(0xBD0C0D14)))
+        else ->
+            Brush.verticalGradient(listOf(Color(0x94E0E7F3), Color(0x70ECF0F8)))
     }
     val trayRim = if (c.isDark) {
         Brush.linearGradient(
@@ -1080,7 +1130,7 @@ private fun HubLiveDesktop(
     Box(
         modifier = modifier
             .then(
-                if (!isTray) {
+                if (!isTray || frostedTray) {
                     Modifier.shadow(
                         elevation = if (c.isDark) 16.dp else 14.dp,
                         shape = outerShape,
@@ -1104,7 +1154,30 @@ private fun HubLiveDesktop(
                 .then(
                     if (isTray) {
                         Modifier
+                            .then(
+                                if (frostedTray) {
+                                    Modifier.glassBackdropBlur(
+                                        backdrop = backdrop!!,
+                                        pageColor = c.bg,
+                                        radius = 32.dp,
+                                        saturation = 1.65f,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .background(trayFill)
+                            .drawBehind {
+                                // Subtle Apple Liquid Glass top specular sheen matching `--stage-depth`
+                                val r = cornerRadius.toPx().coerceAtMost(size.minDimension / 2f)
+                                drawRoundRect(
+                                    brush = Brush.verticalGradient(
+                                        0.0f to Color.White.copy(alpha = if (c.isDark) 0.11f else 0.34f),
+                                        0.16f to Color.Transparent,
+                                    ),
+                                    cornerRadius = CornerRadius(r, r),
+                                )
+                            }
                             .border(0.95.dp, trayRim, outerShape)
                     } else {
                         Modifier

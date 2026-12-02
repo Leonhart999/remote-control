@@ -1053,6 +1053,29 @@ impl Shared {
                     self.notice(st, msg);
                 }
             }
+            meet::EVENT_FORGET => {
+                let mut had = st.store.get(&from).is_some();
+                if st.store.devices.iter().any(|d| d.id == from) {
+                    st.store.remove(&from);
+                    self.save(st);
+                }
+                if let Some(p) = st.peers.get_mut(&from) {
+                    had |= p.met.is_some();
+                    p.lan = None;
+                    p.met = None;
+                    p.ask = Ask::None;
+                    p.say_no = false;
+                    p.wake.notify_one();
+                }
+                if had {
+                    let msg = if crate::i18n::is_en() {
+                        format!("\"{name}\" removed this computer")
+                    } else {
+                        format!("「{name}」把这台电脑删除了")
+                    };
+                    self.notice(st, msg);
+                }
+            }
             _ => {}
         }
     }
@@ -2880,8 +2903,28 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 }
                 let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
+                let refused_forgotten = matches!(reply, Msg::MeetRefuse { reason } if reason == meet::REFUSE_FORGOTTEN);
                 if let Err(e) = meet::answer(send, &reply).await {
                     log!("answer to {}: {e:#}", from.fmt_short());
+                    break;
+                }
+                if refused_forgotten {
+                    let mut st = sh.st.lock().unwrap();
+                    if st.store.is_forgotten(&from) {
+                        log!("{} told via refusal that it was deleted here", from.fmt_short());
+                        st.store.remove(&from);
+                        sh.save(&mut st);
+                    }
+                    if let Some(p) = st.peers.get_mut(&from) {
+                        p.lan = None;
+                        p.met = None;
+                        p.conn = None;
+                        p.since = None;
+                        p.status = Status::Offline;
+                        p.wake.notify_one();
+                    }
+                    drop(st);
+                    sh.changed();
                     break;
                 }
                 if forget {
@@ -3313,6 +3356,7 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 }
                 let forgotten = st.store.is_forgotten(&f.id);
                 let p = st.peers.entry(f.id).or_insert_with(Peer::new);
+                let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
                 let was_seen = p.on_lan();
                 p.lan = Some((f.addr, Instant::now()));
                 if f.form != proto::FORM_UNKNOWN {
@@ -3324,8 +3368,8 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
-                // Just appeared: try it now rather than at the next round.
-                let kick = (!was_seen && !matches!(p.status, Status::Online { .. })) || !p.running;
+                // Just appeared or moved to a new port: try it now rather than at the next round.
+                let kick = ((!was_seen || addr_changed) && !matches!(p.status, Status::Online { .. })) || !p.running;
                 if kick {
                     sh.ensure(&mut st, f.id);
                 }
@@ -3933,7 +3977,7 @@ fn serve_endpoint(sh: &Arc<Shared>, ep: &Endpoint) {
             ep.clone(),
             Arc::new(move |asker| {
                 let st = s2.st.lock().unwrap();
-                let listed = asker.is_some_and(|a| st.store.get(&a).is_some());
+                let listed = asker.is_some_and(|a| st.store.get(&a).is_some() || st.store.is_forgotten(&a));
                 let allowed = listed || st.settings.lan_visible;
                 allowed.then(|| st.settings.shown_name())
             }),
@@ -5025,5 +5069,92 @@ mod handoff_tests {
         assert!(can_yield_idle_hosting(a, 0, b, true));
         // Same device uses the normal re-entry arm rather than yielding.
         assert!(!can_yield_idle_hosting(a, 0, a, true));
+    }
+
+    /// Regression test: once A tells B it was deleted via `REFUSE_FORGOTTEN`
+    /// (e.g. A deleted B offline and B later dials A), A clears its `forgotten`
+    /// tombstone so B is no longer permanently blacklisted on the LAN.
+    #[test]
+    fn refuse_forgotten_clears_tombstone_for_lan_rediscovery() {
+        let dir = temp_dir("refuse_forgotten_clears");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=1\n").unwrap();
+        }
+        let opts = |d: &std::path::Path| {
+            let mut o = host::HostArgs::defaults().node_options(false);
+            o.key = d.join("device.key");
+            o.lan = false;
+            o
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let na = rt.block_on(Node::start(opts(&a))).unwrap();
+        let nb = rt.block_on(Node::start(opts(&b))).unwrap();
+        let (ida, idb) = (na.sh.me, nb.sh.me);
+        let ask = |n: &Node, req: &str| {
+            let r = n.request(req);
+            r.strip_prefix("ok\t").unwrap_or_else(|| panic!("{req}: {r}")).to_string()
+        };
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !ok() {
+                assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+
+        // A remembers B, then deletes B while A cannot dial out (NO_DIAL).
+        live::NO_DIAL.lock().unwrap().insert(ida);
+        {
+            let mut st = na.sh.st.lock().unwrap();
+            st.store.add(idb).name = "B".into();
+            st.store.forget(&idb);
+            assert!(st.store.is_forgotten(&idb));
+        }
+
+        // B still thinks A is remembered and dials A directly on A's bound IPv4 socket.
+        let a_sock = na.sh.ep().bound_sockets().into_iter().find(|s| s.is_ipv4()).unwrap();
+        let a_local = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), a_sock.port());
+        {
+            let _g = rt.enter();
+            let mut st = nb.sh.st.lock().unwrap();
+            st.store.add(ida).addrs = vec![a_local];
+            nb.sh.ensure(&mut st, ida);
+        }
+
+        // B receives REFUSE_FORGOTTEN -> drops A; A clears its `forgotten` tombstone right after answering.
+        wait("B drops A after REFUSE_FORGOTTEN", &|| nb.sh.st.lock().unwrap().store.get(&ida).is_none());
+        wait("A clears forgotten tombstone", &|| !na.sh.st.lock().unwrap().store.is_forgotten(&idb));
+
+        // Now B is seen on A's LAN again (no connection code needed): A accepts B as a fresh untrusted LAN peer.
+        {
+            let _g = rt.enter();
+            let b_sock = nb.sh.ep().bound_sockets().into_iter().find(|s| s.is_ipv4()).unwrap();
+            let b_local = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), b_sock.port());
+            {
+                let mut st = na.sh.st.lock().unwrap();
+                let p = st.peers.entry(idb).or_insert_with(Peer::new);
+                p.lan = Some((b_local, Instant::now()));
+                p.met = Some(Met::Lan);
+            }
+            {
+                let mut st = nb.sh.st.lock().unwrap();
+                let p = st.peers.entry(ida).or_insert_with(Peer::new);
+                p.lan = Some((a_local, Instant::now()));
+                p.met = Some(Met::Lan);
+                nb.sh.ensure(&mut st, ida);
+            }
+        }
+        wait("B reconnects on LAN without code", &|| {
+            ask(&nb, "snapshot").lines().any(|l| l.starts_with(&format!("dev\t{ida}\t")) && l.contains("\tonline\t"))
+        });
+
+        live::NO_DIAL.lock().unwrap().remove(&ida);
+        rt.block_on(async {
+            na.goodbye(0).await;
+            nb.goodbye(0).await;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

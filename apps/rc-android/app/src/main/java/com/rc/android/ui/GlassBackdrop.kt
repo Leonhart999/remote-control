@@ -1,6 +1,10 @@
 package com.rc.android.ui
 
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Shader
 import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -12,9 +16,9 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.RenderEffect
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
@@ -64,16 +68,42 @@ fun Modifier.glassBackdropSource(
         drawLayer(backdrop.layer)
     }
 
-/** Draws the blurred backdrop under this element. Put it after the element's clip. */
+@RequiresApi(Build.VERSION_CODES.S)
+private fun createGlassRenderEffect(radiusPx: Float, saturation: Float): RenderEffect {
+    val blur = android.graphics.RenderEffect.createBlurEffect(
+        radiusPx,
+        radiusPx,
+        Shader.TileMode.CLAMP,
+    )
+    val native = if (saturation != 1f) {
+        val cm = ColorMatrix().apply { setSaturation(saturation) }
+        android.graphics.RenderEffect.createChainEffect(
+            android.graphics.RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(cm)),
+            blur,
+        )
+    } else {
+        blur
+    }
+    return native.asComposeRenderEffect()
+}
+
+/**
+ * Draws the blurred backdrop under this element. Put it after the element's clip.
+ * [saturation] > 1 chains a single GPU color-matrix saturation boost after the Gaussian blur,
+ * matching CSS `backdrop-filter: blur(...) saturate(...)` with zero extra offscreen pass.
+ */
 fun Modifier.glassBackdropBlur(
     backdrop: GlassBackdrop,
     pageColor: Color,
     radius: Dp = 18.dp,
+    saturation: Float = 1f,
 ): Modifier = composed {
-    if (!supportsBackdropBlur) return@composed this
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return@composed this
     val density = LocalDensity.current
     val radiusPx = with(density) { radius.toPx() }.coerceAtLeast(1f)
-    val blurEffect = remember(radiusPx) { BlurEffect(radiusPx, radiusPx, TileMode.Clamp) }
+    val blurEffect = remember(radiusPx, saturation) {
+        createGlassRenderEffect(radiusPx, saturation)
+    }
     val blurLayer = rememberGraphicsLayer()
     var origin by remember { mutableStateOf(Offset.Zero) }
     this
