@@ -1264,14 +1264,6 @@ private fun DeviceRow(
                         onRetry = onRetry,
                         onForget = onForget,
                     )
-                    if (device.isOnline || device.status == "checking") {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = c.label3.copy(alpha = 0.7f),
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
                 }
             }
         }
