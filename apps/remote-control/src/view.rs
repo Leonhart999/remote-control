@@ -210,9 +210,28 @@ const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
 
 /// The badge and the lines under it for a hint from the host.
 fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
-    use crate::proto::{HINT_LOCKED, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_UAC};
+    use crate::proto::{HINT_LOCKED, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC};
     let row = |k: &str, v: &str| (k.to_string(), v.to_string());
     Some(match what {
+        HINT_RDP => (
+            tr("对方正被 Windows 远程桌面 (RDP) 占用", "Remote PC is in a Windows Remote Desktop (RDP) session"),
+            vec![
+                row(
+                    tr("原因", "Reason"),
+                    tr(
+                        "Windows RDP 会将图形桌面从控制台移走，无法直接采集画面",
+                        "Windows RDP detaches the console graphics session, preventing screen capture",
+                    ),
+                ),
+                row(
+                    tr("恢复", "Resume"),
+                    tr(
+                        "断开 Windows 远程桌面 (RDP) 后，画面会自动恢复",
+                        "Disconnect the Windows RDP session and the display will return automatically",
+                    ),
+                ),
+            ],
+        ),
         HINT_NO_DISPLAY => (
             tr("对方没有可用的屏幕", "No display available on remote PC"),
             vec![

@@ -139,6 +139,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.HostCursor
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HINT_RDP
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
@@ -1154,6 +1155,24 @@ fun FullscreenScreen(
                         compact = false,
                         onInstallDriver = onInstallVirtualDisplayDriver,
                         onOpenCreate = onOpenCreateVirtualDisplay,
+                    )
+                }
+            } else if (state.hintCode == HINT_RDP) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xCC0B0C10)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = state.hintMessage.ifBlank { "对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复" },
+                        color = Color(0xFFFFC865),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        modifier = Modifier
+                            .widthIn(max = 420.dp)
+                            .padding(horizontal = 24.dp),
                     )
                 }
             }

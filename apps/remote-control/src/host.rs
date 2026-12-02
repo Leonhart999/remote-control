@@ -30,7 +30,7 @@ use crate::{
     net,
     pipeline::{self, PipeConfig, PipeShared},
     proto::{
-        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, Msg, Quality,
+        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, HINT_RDP, Msg, Quality,
         VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, read_msg,
     },
@@ -271,6 +271,10 @@ async fn stream(
             .await
             .unwrap_or_default()
     };
+    let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await.unwrap_or(false);
+    if rdp_active {
+        log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
+    }
     let last_id = vdisp_hello.last_display_id.as_str();
     if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
@@ -278,6 +282,7 @@ async fn stream(
         // Rule 1: controller's previously viewed display on this host is still present.
         crate::monitors::set_wanted_id(&sh.monitors, Some(last_id.to_string()), false);
     } else if initial_mons.is_empty()
+        && !rdp_active
         && !read_only
         && init_driver_state == DriverState::Installed
         && let (Some(vd), Some(spec)) = (
@@ -591,11 +596,18 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     while conn.close_reason().is_none() {
         tick.tick().await;
-        let hint = if sh.no_display.load(Ordering::Relaxed) {
-            HINT_NO_DISPLAY
-        } else {
-            tokio::task::spawn_blocking(crate::desktop::secure_screen_hint).await.unwrap_or(HINT_NONE)
-        };
+        let no_display = sh.no_display.load(Ordering::Relaxed);
+        let hint = tokio::task::spawn_blocking(move || {
+            if crate::desktop::active_rdp_session() {
+                HINT_RDP
+            } else if no_display {
+                HINT_NO_DISPLAY
+            } else {
+                crate::desktop::secure_screen_hint()
+            }
+        })
+        .await
+        .unwrap_or(HINT_NONE);
         if hint != last {
             log!("hint to the viewer: {hint} (was {last})");
             last = hint;

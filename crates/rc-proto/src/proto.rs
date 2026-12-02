@@ -513,6 +513,9 @@ pub const HINT_NO_DISPLAY: u8 = 1;
 pub const HINT_UAC: u8 = 2;
 /// No service: the host is locked (or at another secure screen).
 pub const HINT_LOCKED: u8 = 3;
+/// An active Windows Remote Desktop (RDP) session owns the desktop;
+/// disconnect RDP on the host to resume remote control.
+pub const HINT_RDP: u8 = 4;
 /// No service: Ctrl+Alt+Del cannot be sent.
 pub const HINT_NO_SAS: u8 = 10;
 

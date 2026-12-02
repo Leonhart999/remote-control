@@ -107,6 +107,7 @@ const val VDRIVER_INSTALLED = 2
 const val VDRIVER_FAILED = 3
 
 const val HINT_NO_DISPLAY = 1
+const val HINT_RDP = 4
 const val MAX_VIRTUAL_DISPLAYS = 4
 
 data class MonitorInfo(

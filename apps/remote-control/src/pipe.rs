@@ -13,17 +13,18 @@ use windows::{
         Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree},
         Security::{
             Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            CheckTokenMembership, CreateWellKnownSid, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
+            TOKEN_QUERY, WinBuiltinAdministratorsSid,
         },
         Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile},
         System::{
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientSessionId,
+                ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientSessionId, ImpersonateNamedPipeClient,
                 PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
                 PIPE_WAIT,
             },
             RemoteDesktop::ProcessIdToSessionId,
-            Threading::GetCurrentProcessId,
+            Threading::{GetCurrentProcessId, GetCurrentThread, OpenThreadToken},
         },
     },
     core::HSTRING,
@@ -66,6 +67,36 @@ fn read_message(h: HANDLE) -> Option<Vec<u8>> {
             Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => continue,
             Err(_) => return None,
         }
+    }
+}
+
+fn client_is_admin(pipe: HANDLE) -> bool {
+    unsafe {
+        if ImpersonateNamedPipeClient(pipe).is_err() {
+            return false;
+        }
+        let mut tok = HANDLE::default();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut tok).is_ok();
+        let _ = RevertToSelf();
+        if !opened {
+            return false;
+        }
+        let _tok_guard = Handle(tok);
+        let mut sid_buf = [0u8; 68];
+        let mut sid_len = sid_buf.len() as u32;
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            None,
+            Some(PSID(sid_buf.as_mut_ptr() as *mut _)),
+            &mut sid_len,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut member = windows::core::BOOL(0);
+        CheckTokenMembership(Some(tok), PSID(sid_buf.as_mut_ptr() as *mut _), &mut member).is_ok()
+            && member.as_bool()
     }
 }
 
@@ -120,7 +151,18 @@ pub fn serve(name: &str, access: Access, handler: impl Fn(&str) -> String + Send
         if access == Access::SessionUser {
             let mut s = u32::MAX;
             let ok = unsafe { GetNamedPipeClientSessionId(h.0, &mut s) }.is_ok();
-            if !ok || (s != my_session && s != 0) {
+            let allowed = ok
+                && (s == my_session
+                    || s == 0
+                    || crate::desktop::allow_rdp_pipe_session(
+                        s,
+                        my_session,
+                        crate::desktop::session_is_active_rdp(s),
+                        client_is_admin(h.0),
+                        crate::desktop::session_username(my_session).as_deref(),
+                        crate::desktop::session_username(s).as_deref(),
+                    ));
+            if !allowed {
                 continue;
             }
         }
@@ -157,17 +199,63 @@ pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
         }
     };
     f.write_all(msg.as_bytes())?;
-    // The server closes its end after the answer: the end of the answer
-    // reads as a broken (109) or disconnected (233) pipe.
+    // The server closes its end after the answer: once we have bytes, the end
+    // of the answer reads as EOF or a broken (109) / disconnected (233) pipe.
+    // Closing before any byte arrives means the server rejected or dropped us.
     let mut out = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         match f.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => break,
+            Err(e) if matches!(e.raw_os_error(), Some(109 | 233)) => {
+                if out.is_empty() {
+                    return Err(anyhow!("{name}: server closed pipe without reply ({e})"));
+                }
+                break;
+            }
             Err(e) => return Err(e.into()),
         }
     }
+    if out.is_empty() {
+        return Err(anyhow!("{name}: empty reply (connection closed)"));
+    }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_errors_when_server_disconnects_without_reply() {
+        let name = format!(r"\\.\pipe\rc-test-empty-drop-{}", std::process::id());
+        let srv_name = name.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let wname = HSTRING::from(srv_name.as_str());
+            let h = unsafe {
+                CreateNamedPipeW(
+                    &wname,
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    BUF,
+                    BUF,
+                    0,
+                    None,
+                )
+            };
+            assert!(!h.is_invalid());
+            let h = Handle(h);
+            let _ = tx.send(());
+            let _ = unsafe { ConnectNamedPipe(h.0, None) };
+            // Drop immediately without reading or replying, mimicking session rejection.
+            drop(h);
+        });
+        rx.recv().unwrap();
+        let err = call(&name, "peek", Duration::from_secs(1)).unwrap_err();
+        assert!(err.to_string().contains("closed") || err.to_string().contains("empty"), "{err:#}");
+        t.join().unwrap();
+    }
 }
