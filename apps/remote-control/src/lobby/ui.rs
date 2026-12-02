@@ -2699,27 +2699,38 @@ fn chrome_fill_convex(p: &egui::Painter, points: &[Pos2], color_at: impl Fn(Pos2
 fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
     use egui::epaint::{CornerRadiusF32, tessellator::path::rounded_rectangle};
     let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(at + vec2(x, y), vec2(w, h));
-    p.rect_filled(r(6.0, 1.0, 10.0, 8.0), 1.5, hex(0x7db8ff));
-    let body = r(0.0, 5.0, 12.0, 10.0);
     let mut pts = Vec::new();
-    rounded_rectangle(&mut pts, body, CornerRadiusF32::same(1.5));
-    let (a, b) = (hex(0x2563c9), hex(0x153b80));
+    let back = r(5.0, 1.0, 10.0, 8.5);
+    rounded_rectangle(&mut pts, back, CornerRadiusF32::same(1.6));
+    let (ba, bb) = (hex(0xb5d2f2), hex(0x7da6d8));
+    chrome_fill_convex(p, &pts, |q| {
+        let t = (((q.x - back.left()) / back.width() + (q.y - back.top()) / back.height()) / 2.0).clamp(0.0, 1.0);
+        ba.lerp_to_gamma(bb, t)
+    });
+    p.rect_filled(r(6.0, 3.5, 8.0, 4.8), 0.7, Color32::from_white_alpha(97));
+
+    let body = r(0.5, 5.0, 11.5, 10.0);
+    pts.clear();
+    rounded_rectangle(&mut pts, body, CornerRadiusF32::same(1.8));
+    let (a, b) = (hex(0x4c76ad), hex(0x2e5180));
     chrome_fill_convex(p, &pts, |q| {
         let t = (((q.x - body.left()) / body.width() + (q.y - body.top()) / body.height()) / 2.0).clamp(0.0, 1.0);
         a.lerp_to_gamma(b, t)
     });
-    p.rect_filled(r(1.0, 7.0, 10.0, 7.0), 0.5, hex(0x0b1a36));
-    p.rect_filled(r(2.0, 6.0, 2.0, 1.0), 0.0, hex(0x7db8ff));
-    // The pointer, pixel by pixel: its outline, then its white inside.
+    p.rect_filled(r(2.0, 6.1, 2.2, 1.0), 0.5, hex(0x9ec8f7));
+    p.rect_filled(r(1.7, 8.0, 9.1, 5.8), 0.8, hex(0x1f375b).gamma_multiply(0.78));
+
+    // The pixel pointer: outline, white fill, and cool shade pixel.
     for (x, y, w) in [
-        (10, 4, 1), (9, 5, 1), (11, 5, 1), (9, 6, 1), (12, 6, 1), (9, 7, 1), (13, 7, 1), (9, 8, 1), (14, 8, 1),
-        (9, 9, 1), (12, 9, 2), (9, 10, 1), (11, 10, 1), (10, 11, 1),
+        (10, 8, 1), (10, 9, 2), (10, 10, 1), (12, 10, 1), (10, 11, 1), (13, 11, 1), (10, 12, 1), (15, 12, 1),
+        (10, 13, 1), (12, 13, 1), (14, 13, 2), (10, 14, 2), (13, 14, 1), (15, 14, 1), (14, 15, 2),
     ] {
-        p.rect_filled(r(x as f32, y as f32, w as f32, 1.0), 0.0, hex(0x0b1a36));
+        p.rect_filled(r(x as f32, y as f32, w as f32, 1.0), 0.0, hex(0x1a2f4e));
     }
-    for (x, y, w) in [(10, 5, 1), (10, 6, 2), (10, 7, 3), (10, 8, 4), (10, 9, 2), (10, 10, 1)] {
+    for (x, y, w) in [(11, 10, 1), (11, 11, 2), (11, 12, 2), (11, 13, 1), (13, 13, 1), (14, 14, 1)] {
         p.rect_filled(r(x as f32, y as f32, w as f32, 1.0), 0.0, Color32::WHITE);
     }
+    p.rect_filled(r(13.0, 12.0, 2.0, 1.0), 0.0, hex(0xc6def8));
 }
 
 /// The title bar (`#win .titlebar`): the app's icon and name on the left,
