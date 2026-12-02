@@ -96,6 +96,7 @@ const TIMER_ANIMATE: usize = 1;
 const TIMER_WATCH: usize = 2;
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const WM_APP_FOLLOW: u32 = WM_APP + 2;
+const WM_APP_STATS: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 
@@ -592,6 +593,8 @@ struct State {
     /// for `collapsed_geom` `(origin.x, origin.y, client_w, dpi)`.
     collapsed_drawn: bool,
     collapsed_geom: (i32, i32, i32, i32),
+    /// Last `(tone, badge, hold)` painted by the 1 Hz stats tick.
+    last_stats_bar: Option<(Tone, String, bool)>,
 }
 
 thread_local! {
@@ -601,7 +604,7 @@ thread_local! {
 /// The latest numbers (any thread).
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
     *INFO.lock().unwrap() = Info { tone, badge, rows, hold };
-    post(WM_APP_UPDATE);
+    post(WM_APP_STATS);
 }
 
 /// The session ended: `why` in red, until the window closes (any thread).
@@ -612,7 +615,7 @@ pub fn closed(why: &str) {
         i.badge = why.to_string();
         i.hold = true;
     }
-    post(WM_APP_UPDATE);
+    post(WM_APP_STATS);
 }
 
 /// Draw again: capture, displays, title or full screen changed (any thread).
@@ -909,6 +912,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             tip_text: String::new(),
             collapsed_drawn: false,
             collapsed_geom: (0, 0, 0, 0),
+            last_stats_bar: None,
         }));
         TOOLBAR.store(hwnd.0 as isize, Ordering::Relaxed);
         SetTimer(Some(hwnd), TIMER_WATCH, 50, None);
@@ -927,18 +931,49 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
 }
 
-fn redraw(hwnd: HWND) {
-    sync_ui(hwnd);
+#[derive(Clone, Copy)]
+struct SyncDirty {
+    bar: bool,
+    pop: bool,
+    tip: bool,
+}
+
+impl SyncDirty {
+    const ALL: Self = Self { bar: true, pop: true, tip: true };
+    const BAR_AND_TIP: Self = Self { bar: true, pop: false, tip: true };
+    const TIP_ONLY: Self = Self { bar: false, pop: false, tip: true };
+    const MOVE_ONLY: Self = Self { bar: false, pop: false, tip: false };
 }
 
 /// Something shown changed: sync floating glass windows and, in windowed mode, repaint the title bar.
 fn changed() {
     let hwnd = toolbar();
-    sync_ui(hwnd);
+    sync_ui(hwnd, SyncDirty::ALL);
     if let Some((owner, full)) = with(|s| (s.owner, s.full))
         && !full
     {
         invalidate_caption(owner);
+    }
+}
+
+/// Periodic network stats tick (`update`/`closed`): only repaint the bar when its
+/// badge/tone/hold actually changed, and only repaint `pop_hwnd` when the stats
+/// panel itself is open so static settings panels never redraw or churn Z-order.
+fn stats_changed() {
+    let hwnd = toolbar();
+    let look = look();
+    let (owner, full, bar_changed, stats_open) = with(|s| {
+        let sig = (look.tone, look.badge.clone(), look.hold);
+        let bar_changed = s.last_stats_bar.as_ref() != Some(&sig);
+        s.last_stats_bar = Some(sig);
+        (s.owner, s.full, bar_changed, s.stats)
+    })
+    .unwrap_or((HWND::default(), false, true, false));
+    if bar_changed || stats_open {
+        sync_ui(hwnd, SyncDirty { bar: full && bar_changed, pop: stats_open, tip: false });
+        if !full && bar_changed && !owner.0.is_null() {
+            invalidate_caption(owner);
+        }
     }
 }
 
@@ -1378,19 +1413,21 @@ fn cap_of(ht: usize) -> Option<Hot> {
 }
 
 fn set_hover(owner: HWND, k: Option<Hot>) {
-    let changed = with(|s| {
+    let (changed, hide_tip) = with(|s| {
         if s.hover.map(|h| h.0) == k {
-            return false;
+            return (false, false);
         }
         s.hover = k.map(|k| (k, Instant::now()));
         s.pressed = s.pressed.filter(|p| Some(*p) == k);
         s.r_pressed = s.r_pressed.filter(|p| Some(*p) == k);
-        true
+        (true, s.tip_shown)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, false));
     if changed {
         invalidate_caption(owner);
-        redraw(toolbar());
+        if hide_tip {
+            sync_ui(toolbar(), SyncDirty::TIP_ONLY);
+        }
     }
 }
 
@@ -3344,11 +3381,58 @@ struct SyncPlan {
     tip_hwnd: HWND,
     tab_hwnd: HWND,
     theme_changed: bool,
+    tip_changed: bool,
     start_anim: bool,
     bar: Option<RECT>,
     pop: Option<RECT>,
     tip: Option<RECT>,
     tab: Option<(POINT, i32, i32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowOp {
+    /// Set final bounds while still hidden before showing.
+    pre_bounds: bool,
+    /// Show the hidden window and bring it to the top of owned popups once.
+    show_top: bool,
+    /// Move/resize an already-visible window without touching Z-order.
+    reposition: Option<SET_WINDOW_POS_FLAGS>,
+    /// Repaint the window synchronously.
+    paint: bool,
+}
+
+fn plan_window_op(was_visible: bool, cur: Option<RECT>, target: RECT, repaint: bool) -> WindowOp {
+    let (w, h) = ((target.right - target.left).max(1), (target.bottom - target.top).max(1));
+    let (moved, resized) = match cur {
+        Some(c) => (c.left != target.left || c.top != target.top, (c.right - c.left) != w || (c.bottom - c.top) != h),
+        None => (true, true),
+    };
+    if !was_visible {
+        return WindowOp {
+            pre_bounds: moved || resized,
+            show_top: true,
+            reposition: None,
+            paint: true,
+        };
+    }
+    let reposition = if moved || resized {
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if !moved {
+            flags |= SWP_NOMOVE;
+        }
+        if !resized {
+            flags |= SWP_NOSIZE;
+        }
+        Some(flags)
+    } else {
+        None
+    };
+    WindowOp {
+        pre_bounds: false,
+        show_top: false,
+        reposition,
+        paint: repaint || resized,
+    }
 }
 
 fn show(hwnd: HWND, on: bool) {
@@ -3362,19 +3446,37 @@ fn show(hwnd: HWND, on: bool) {
     }
 }
 
-fn place_and_paint(hwnd: HWND, r: RECT) {
+fn place_and_paint(hwnd: HWND, r: RECT, repaint: bool) {
     if hwnd.0.is_null() {
         return;
     }
     let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
     unsafe {
-        let mut flags = SWP_NOACTIVATE;
-        if !IsWindowVisible(hwnd).as_bool() {
-            flags |= SWP_SHOWWINDOW;
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        let mut cur = RECT::default();
+        let cur = GetWindowRect(hwnd, &mut cur).is_ok().then_some(cur);
+        let op = plan_window_op(was_visible, cur, r, repaint);
+        if op.pre_bounds {
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         }
-        let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, w, h, flags);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        let _ = UpdateWindow(hwnd);
+        if op.show_top {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+        if let Some(flags) = op.reposition {
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, flags);
+        }
+        if op.paint {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
     }
 }
 
@@ -3494,6 +3596,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             st.mon_hits.clear();
         }
 
+        let mut tip_changed = false;
         let tip = if show_bar
             && let Some((p, text)) = tip_due
             && let Some((_, br)) = st.parts.iter().find(|(q, _)| *q == p)
@@ -3502,6 +3605,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             let tl = bar_rect.left + (br.left + br.right) / 2 - tw / 2;
             let tt = bar_rect.bottom + px(8);
             let work = work_area(st.owner);
+            tip_changed = st.tip_text != text;
             st.tip_text = text;
             st.tip_shown = true;
             Some(clamp_rect(rect(tl, tt, tl + tw, tt + px(26)), &work, px(6)))
@@ -3532,6 +3636,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             tip_hwnd: st.tip_hwnd,
             tab_hwnd: st.tab_hwnd,
             theme_changed,
+            tip_changed,
             start_anim,
             bar,
             pop,
@@ -3609,11 +3714,13 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             st.mon_hits.clear();
         }
 
+        let mut tip_changed = false;
         let tip = if let Some((p, text)) = tip_due
             && let Some(r) = find(Hot::Part(p))
         {
             let tw = m.tip_w + px(18);
             let tl = (r.left + r.right) / 2 - tw / 2;
+            tip_changed = st.tip_text != text;
             st.tip_text = text;
             st.tip_shown = true;
             Some(clamp_rect(rect(tl, r.bottom + px(8), tl + tw, r.bottom + px(8) + px(26)), &work, px(6)))
@@ -3628,6 +3735,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             tip_hwnd: st.tip_hwnd,
             tab_hwnd: st.tab_hwnd,
             theme_changed,
+            tip_changed,
             start_anim: false,
             bar: None,
             pop,
@@ -3681,7 +3789,7 @@ fn draw_tab_window(tab_hwnd: HWND, pos: POINT, w: i32, h: i32, tab_a: f32) {
     show(tab_hwnd, true);
 }
 
-fn sync_ui(hwnd: HWND) {
+fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
     let Some(plan) = with(plan_sync).flatten() else {
         return;
     };
@@ -3695,16 +3803,19 @@ fn sync_ui(hwnd: HWND) {
             SetTimer(Some(hwnd), TIMER_ANIMATE, 15, None);
         }
     }
+    let bar_paint = dirty.bar || plan.theme_changed;
+    let pop_paint = dirty.pop || plan.theme_changed;
+    let tip_paint = dirty.tip || plan.theme_changed || plan.tip_changed;
     match plan.bar {
-        Some(r) => place_and_paint(hwnd, r),
+        Some(r) => place_and_paint(hwnd, r, bar_paint),
         None => show(hwnd, false),
     }
     match plan.pop {
-        Some(r) => place_and_paint(plan.pop_hwnd, r),
+        Some(r) => place_and_paint(plan.pop_hwnd, r, pop_paint),
         None => show(plan.pop_hwnd, false),
     }
     match plan.tip {
-        Some(r) => place_and_paint(plan.tip_hwnd, r),
+        Some(r) => place_and_paint(plan.tip_hwnd, r, tip_paint),
         None => show(plan.tip_hwnd, false),
     }
     match plan.tab {
@@ -3968,22 +4079,23 @@ fn watch(hwnd: HWND) {
     })
     .unwrap_or(false);
     if need_sync {
-        sync_ui(hwnd);
+        sync_ui(hwnd, SyncDirty::TIP_ONLY);
     }
 }
 
 fn animate(hwnd: HWND) {
-    let done = with(|st| {
+    let (done, live_changed) = with(|st| {
+        let was_live = st.t > 0.9;
         let now = Instant::now();
         let dt = (now - st.last_frame).as_secs_f32().min(0.05);
         st.last_frame = now;
         let target = if st.open { 1.0 } else { 0.0 };
         let step = dt / SLIDE;
         st.t = if st.t < target { (st.t + step).min(target) } else { (st.t - step).max(target) };
-        st.t == target
+        (st.t == target, (st.t > 0.9) != was_live)
     })
-    .unwrap_or(true);
-    sync_ui(hwnd);
+    .unwrap_or((true, false));
+    sync_ui(hwnd, SyncDirty { bar: live_changed, pop: false, tip: false });
     if done {
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_ANIMATE);
@@ -4186,9 +4298,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 changed();
                 LRESULT(0)
             }
+            WM_APP_STATS => {
+                stats_changed();
+                LRESULT(0)
+            }
             WM_APP_FOLLOW => {
                 with(|s| s.collapsed_drawn = false);
-                sync_ui(hwnd);
+                sync_ui(hwnd, SyncDirty::MOVE_ONLY);
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -4215,7 +4331,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 })
                 .unwrap_or(false);
                 if again {
-                    sync_ui(hwnd);
+                    sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
                 }
                 track(hwnd, false);
                 LRESULT(0)
@@ -4232,7 +4348,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 })
                 .unwrap_or(false);
                 if again {
-                    sync_ui(hwnd);
+                    sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
                 }
                 LRESULT(0)
             }
@@ -4240,7 +4356,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with(|s| {
                     s.pressed = part_at(s, lp).map(Hot::Part);
                 });
-                sync_ui(hwnd);
+                sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -4249,7 +4365,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p))
                 })
                 .flatten();
-                sync_ui(hwnd);
+                sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
                 if let Some(Hot::Part(p)) = hit {
                     act(p);
                 }
@@ -4535,6 +4651,7 @@ mod tests {
             tip_text: String::new(),
             collapsed_drawn: false,
             collapsed_geom: (0, 0, 0, 0),
+            last_stats_bar: None,
         }
     }
 
@@ -4719,5 +4836,58 @@ mod tests {
         assert_eq!(badge_text(&look), "3 ms");
         look.tone = Tone::Fair;
         assert_eq!(badge_text(&look), "局域网直连 · 3 ms");
+    }
+
+    #[test]
+    fn plan_window_op_avoids_redundant_zorder_and_repaint() {
+        let r = rect(100, 40, 400, 240);
+
+        // Visible window with unchanged bounds and no dirty content: total no-op.
+        assert_eq!(
+            plan_window_op(true, Some(r), r, false),
+            WindowOp { pre_bounds: false, show_top: false, reposition: None, paint: false }
+        );
+
+        // Visible window with unchanged bounds and dirty content: repaint only, no SetWindowPos.
+        assert_eq!(
+            plan_window_op(true, Some(r), r, true),
+            WindowOp { pre_bounds: false, show_top: false, reposition: None, paint: true }
+        );
+
+        // Visible window translated only: move with SWP_NOZORDER | SWP_NOSIZE, skip repaint.
+        let moved = rect(120, 40, 420, 240);
+        assert_eq!(
+            plan_window_op(true, Some(r), moved, false),
+            WindowOp {
+                pre_bounds: false,
+                show_top: false,
+                reposition: Some(SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE),
+                paint: false,
+            }
+        );
+
+        // Visible window resized: reposition with SWP_NOZORDER | SWP_NOMOVE, force repaint.
+        let resized = rect(100, 40, 420, 280);
+        assert_eq!(
+            plan_window_op(true, Some(r), resized, false),
+            WindowOp {
+                pre_bounds: false,
+                show_top: false,
+                reposition: Some(SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE),
+                paint: true,
+            }
+        );
+
+        // Hidden window becoming visible with new size: apply bounds while hidden first, then show + paint.
+        assert_eq!(
+            plan_window_op(false, Some(r), resized, false),
+            WindowOp { pre_bounds: true, show_top: true, reposition: None, paint: true }
+        );
+
+        // Hidden window becoming visible at same bounds: show once + paint without extra pre_bounds.
+        assert_eq!(
+            plan_window_op(false, Some(r), r, false),
+            WindowOp { pre_bounds: false, show_top: true, reposition: None, paint: true }
+        );
     }
 }
