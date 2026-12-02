@@ -576,10 +576,22 @@ struct RateQuirks {
     no_444: bool,
     /// WGC failed: DXGI duplication until then (see `open_capture`).
     wgc_after: Option<Instant>,
+    /// Suppress DXGI FP16 capture for this `(desktop_name, display_device_name)`
+    /// after `AcquireNextFrame` delivered SDR frames on an HDR output.
+    dxgi_no_fp16_for: Option<(Option<String>, String)>,
 }
 
 /// After WGC fails, how long to capture with DXGI before trying it again.
 const WGC_RETRY: Duration = Duration::from_secs(30);
+
+/// Whether DXGI duplication may request FP16 HDR surfaces on this `(desktop, display)`.
+fn allow_dxgi_fp16(
+    users_desktop: bool,
+    current_key: &(Option<String>, String),
+    suppressed: Option<&(Option<String>, String)>,
+) -> bool {
+    users_desktop && suppressed != Some(current_key)
+}
 
 /// WGC where it can be used, so the pointer stays out of the image; DXGI
 /// duplication on the Winlogon desktop and for a while after WGC failed.
@@ -589,21 +601,26 @@ fn open_capture(
     gpu: &Gpu,
     output: &IDXGIOutput1,
     desktop: Option<&str>,
-    wgc_after: &mut Option<Instant>,
+    quirks: &mut RateQuirks,
     prev: Option<crate::wgc::Agent>,
 ) -> Result<Capture> {
     let users_desktop = desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default"));
-    if users_desktop && wgc_after.is_none_or(|t| Instant::now() >= t) {
+    let display_name = crate::capture::device_name(output).unwrap_or_default();
+    let key = (desktop.map(str::to_owned), display_name);
+    if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) {
+        quirks.dxgi_no_fp16_for = None;
+    }
+    if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
         let r = if desktop.is_some() { Capture::agent(gpu, output, prev) } else { Capture::wgc(gpu, output) };
         match r {
             Ok(c) => return Ok(c),
             Err(e) => {
                 log!("WGC: {e:#}; DXGI duplication for at least {} s", WGC_RETRY.as_secs());
-                *wgc_after = Some(Instant::now() + WGC_RETRY);
+                quirks.wgc_after = Some(Instant::now() + WGC_RETRY);
             }
         }
     }
-    Capture::dxgi(gpu, output)
+    Capture::dxgi_with_hdr(gpu, output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()))
 }
 
 /// Whether this graphics card encodes HEVC 4:4:4 from AYUV and can make the
@@ -1044,6 +1061,7 @@ fn run_once(
     let desktop = crate::desktop::follow()?;
     let (output, rect) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
+    let display_name = crate::capture::device_name(&output).unwrap_or_default();
     sh.no_display.store(false, Ordering::Relaxed);
     *sh.display.lock().unwrap() = rect;
     let _ = info.send(crate::monitors::message(&sh.monitors));
@@ -1067,19 +1085,19 @@ fn run_once(
                 Err(e) => {
                     log!("single-window WGC 0x{target_hwnd:x} failed: {e:#}; falling back to full display");
                     sh.target_window.store(0, Ordering::Release);
-                    open_capture(gpu, &output, desktop.as_deref(), &mut quirks.wgc_after, parked.take())?
+                    open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
                 }
             }
         } else {
             log!("target window 0x{target_hwnd:x} is no longer capturable; falling back to full display");
             sh.target_window.store(0, Ordering::Release);
-            open_capture(gpu, &output, desktop.as_deref(), &mut quirks.wgc_after, parked.take())?
+            open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
         }
     } else {
-        open_capture(gpu, &output, desktop.as_deref(), &mut quirks.wgc_after, parked.take())?
+        open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
     };
     while !sh.stop.load(Ordering::Relaxed) {
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref())? {
+        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name)? {
             break;
         }
     }
@@ -1111,6 +1129,7 @@ fn stream(
     gpu: &Gpu,
     cap: &mut Capture,
     desktop: Option<&str>,
+    display_name: &str,
 ) -> Result<Next> {
     let (cw, ch) = cap.upright_size();
     let mut quality = {
@@ -1405,6 +1424,15 @@ fn stream(
             }
             Grab::Timeout => {}
             Grab::Lost => return Ok(Next::Capture),
+            Grab::FormatMismatch { actual_fp16 } => {
+                if !actual_fp16 {
+                    quirks.dxgi_no_fp16_for = Some((desktop.map(str::to_owned), display_name.to_owned()));
+                    log!("DXGI delivered SDR frames on an HDR output; falling back to SDR");
+                } else {
+                    quirks.dxgi_no_fp16_for = None;
+                }
+                return Ok(Next::Capture);
+            }
         }
         let (enc_res, frame_meta) = if draining {
             let meta = inflight.unwrap_or_else(|| InFlightFrame {
@@ -2074,5 +2102,37 @@ mod tests {
         s.mark_written();
         assert_eq!(s.ready_idx, Some(0));
         assert_eq!(s.slot_generation(0), 1);
+    }
+
+    #[test]
+    fn allow_dxgi_fp16_suppresses_winlogon_and_mismatched_key_only() {
+        let key = |desktop: Option<&str>, display: &str| (desktop.map(str::to_owned), display.to_owned());
+        let winlogon_d1 = key(Some("Winlogon"), r"\\.\DISPLAY1");
+        let default_d1 = key(Some("Default"), r"\\.\DISPLAY1");
+        let default_d2 = key(Some("Default"), r"\\.\DISPLAY2");
+
+        // Winlogon / non-user desktop never requests FP16 even before any mismatch.
+        assert!(!super::allow_dxgi_fp16(false, &winlogon_d1, None));
+        // Normal user desktop allows FP16 when not suppressed.
+        assert!(super::allow_dxgi_fp16(true, &default_d1, None));
+        // Suppressed (desktop, display) stays on SDR.
+        let mut suppressed = Some(default_d1.clone());
+        assert!(!super::allow_dxgi_fp16(true, &default_d1, suppressed.as_ref()));
+        // Switching displays or returning from another desktop clears suppression and re-enables HDR.
+        if suppressed.as_ref() != Some(&default_d2) {
+            suppressed = None;
+        }
+        assert!(suppressed.is_none());
+        assert!(super::allow_dxgi_fp16(true, &default_d2, suppressed.as_ref()));
+        let mut winlogon_suppressed = Some(winlogon_d1);
+        if winlogon_suppressed.as_ref() != Some(&default_d1) {
+            winlogon_suppressed = None;
+        }
+        assert!(super::allow_dxgi_fp16(true, &default_d1, winlogon_suppressed.as_ref()));
+        // Clearing suppression after HDR frames arrive re-enables FP16 on the same display.
+        let mut reenabled = Some(default_d1.clone());
+        assert!(!super::allow_dxgi_fp16(true, &default_d1, reenabled.as_ref()));
+        reenabled = None;
+        assert!(super::allow_dxgi_fp16(true, &default_d1, reenabled.as_ref()));
     }
 }

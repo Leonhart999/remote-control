@@ -321,9 +321,11 @@ fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
                 let output: IDXGIOutput1 = output.cast()?;
                 if crate::capture::device_name(&output)? == device {
                     let luid = adapter.GetDesc1()?.AdapterLuid;
-                    let same = gpu
-                        .as_ref()
-                        .is_some_and(|g| g.luid.LowPart == luid.LowPart && g.luid.HighPart == luid.HighPart);
+                    let same = gpu.as_ref().is_some_and(|g| {
+                        g.luid.LowPart == luid.LowPart
+                            && g.luid.HighPart == luid.HighPart
+                            && g.device.GetDeviceRemovedReason().is_ok()
+                    });
                     if !same {
                         *gpu = Some(Gpu::new(adapter)?);
                     }
@@ -542,7 +544,7 @@ fn serve_target(
         })? {
             Grab::New { present_qpc } => present_qpc,
             Grab::Timeout => continue,
-            Grab::Lost => {
+            Grab::Lost | Grab::FormatMismatch { .. } => {
                 let _ = Msg { kind: RESIZED, slot: 0, a: 0, b: 0 }.write(out);
                 return Ok(None);
             }

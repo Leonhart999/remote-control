@@ -38,6 +38,9 @@ pub enum Grab {
     Timeout,
     /// Desktop switch, mode change or similar: create a new `Capture`.
     Lost,
+    /// DXGI surface pixel format did not match the capture's expected HDR/SDR
+    /// mode (e.g. Winlogon delivering BGRA8 while HDR metadata still reports HDR).
+    FormatMismatch { actual_fp16: bool },
 }
 
 enum Source {
@@ -105,11 +108,22 @@ impl Capture {
     /// HDR is active on the display so HDR desktops are captured in linear scRGB
     /// and tone-mapped on the GPU without clipping or washed-out colors.
     pub fn dxgi(gpu: &Gpu, output: &IDXGIOutput1) -> Result<Capture> {
-        let hdr_info = device_name(output)
-            .map(|n| crate::hdr::query_display_hdr(&n, output))
-            .unwrap_or_else(|_| crate::hdr::DisplayHdrInfo::sdr());
+        Self::dxgi_with_hdr(gpu, output, true)
+    }
+
+    /// DXGI desktop duplication with optional FP16 HDR capture. When
+    /// `allow_fp16` is false, opens plain SDR `DuplicateOutput` with `fp16 = false`.
+    pub fn dxgi_with_hdr(gpu: &Gpu, output: &IDXGIOutput1, allow_fp16: bool) -> Result<Capture> {
+        let hdr_info = if allow_fp16 {
+            device_name(output)
+                .map(|n| crate::hdr::query_display_hdr(&n, output))
+                .unwrap_or_else(|_| crate::hdr::DisplayHdrInfo::sdr())
+        } else {
+            crate::hdr::DisplayHdrInfo::sdr()
+        };
         unsafe {
-            let dupl = if hdr_info.hdr_enabled
+            let dupl = if allow_fp16
+                && hdr_info.hdr_enabled
                 && let Ok(out5) = output.cast::<IDXGIOutput5>()
             {
                 let fmts = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
@@ -121,7 +135,7 @@ impl Capture {
             };
             let dd = dupl.GetDesc();
             let (w, h) = (dd.ModeDesc.Width, dd.ModeDesc.Height);
-            let fp16 = dd.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            let fp16 = allow_fp16 && dd.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
             Ok(Capture {
                 src: Source::Dxgi(dupl),
                 image: None,
@@ -358,7 +372,7 @@ fn grab_dxgi(
                 // Display toggled HDR/SDR or driver switched surface format:
                 // rebuild capture + shader views cleanly instead of silently
                 // failing CopyResource due to mismatched formats.
-                return Ok(Grab::Lost);
+                return Ok(Grab::FormatMismatch { actual_fp16 });
             }
             gpu.ctx.CopyResource(image, &tex);
         }
