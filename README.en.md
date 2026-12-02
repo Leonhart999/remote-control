@@ -44,16 +44,16 @@
 
 ## Comparison
 
-| | Remote Control | RustDesk | Sunshine + Moonlight | ToDesk / Sunlogin |
-| --- | --- | --- | --- | --- |
-| **AI Agent / CLI** | **Native `devices`/`shell`/`exec`/`cp` + Skill** | None | None | None |
-| **Video & Audio** | **Free 144 fps · 4:4:4 · 24-bit lossless** | Free 60 fps | **Free 120+ fps · HDR** | Free tier caps quality / FPS |
-| **Virtual & Multi-Display** | **Built-in SudoVDA + window pulling** | No built-in virtual display | Requires external driver | Paid tier only |
-| **Mobile UX** | **PC Hub + Dock + dual modes + offline QR** | Standard full-screen | Standard full-screen | Standard full-screen |
-| **Gamepad Support** | Not supported (office & AI focus) | Not supported | **Native multi-gamepad** | Paid / Gaming tier only |
-| **Account & Limits** | **No account · FOSS · no ads** | No account · FOSS | No account · FOSS | Account required · free limits |
-| **Connection & Relay** | **P2P first · single-container `rc-relay` (failover)** | P2P first · public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor-routed relays |
-| **Size & Platforms** | Win 23 MB single exe + Android 7.2 MB | **Cross-platform** | **Cross-platform** | **Cross-platform** |
+| | Remote Control | RustDesk | Sunshine + Moonlight | UU Remote | ToDesk / Sunlogin |
+| --- | --- | --- | --- | --- | --- |
+| **AI Agent / CLI** | **Native `devices`/`shell`/`exec`/`cp` + Skill** | None | None | None | None |
+| **Video & Audio** | **Free 144 fps · 4:4:4 · 24-bit lossless** | Free 60 fps | **Free 120+ fps · HDR** | **Free 4K 144 fps** | Free tier caps quality / FPS |
+| **Virtual & Multi-Display** | **Built-in SudoVDA + window pulling** | No built-in virtual display | Requires external driver | Built-in virtual & multi-display | Paid tier only |
+| **Mobile UX** | **PC Hub + Dock + dual modes + offline QR** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
+| **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
+| **Account & Limits** | **No account · FOSS · no ads** | No account · FOSS | No account · FOSS | Phone login · closed-source | Account required · free limits |
+| **Connection & Relay** | **P2P first · single-container `rc-relay` (failover)** | P2P first · public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
+| **Size & Platforms** | Win 23 MB single exe + Android 7.2 MB | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
 
 ---
 
