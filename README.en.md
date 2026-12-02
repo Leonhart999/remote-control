@@ -54,6 +54,7 @@
 | **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
 | **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
 | **Connection & Relay** | P2P first · **Self-hosted `rc-relay` only (no free relay)** | P2P first · free public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
+| **Transport & Weak Net** | **QUIC + dynamic FEC / congestion control + UDP relay** | TCP / KCP / WebRTC, no FEC (`hbbr` TCP-only) | Raw UDP + fixed FEC (no congestion control, LAN-focused) | Proprietary | Proprietary |
 | **Platforms** | Windows 10/11 + Android 10+ (controller only) | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
 
 ---
