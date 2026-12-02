@@ -14,8 +14,10 @@
   </p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download Latest (GitHub)</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a> ·
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Try Online Demo →</strong></a>
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
+  </p>
+  <p>
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>✨ Try Online Demo (Interactive Desktop &amp; Android Preview) →</strong></a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-en-dark.png" />

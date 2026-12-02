@@ -14,8 +14,10 @@
   </p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版（GitHub）</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像（CNB）</strong></a> ·
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>在线交互预览 →</strong></a>
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像（CNB）</strong></a>
+  </p>
+  <p>
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>✨ 在线试一试（电脑 &amp; 手机网页交互预览）→</strong></a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-dark.png" />
