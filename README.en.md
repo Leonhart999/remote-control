@@ -1,29 +1,45 @@
 <div align="center">
-  <img src="apps/remote-control/assets/icon.svg" width="76" alt="Remote Control" />
-  <h1>REMOTE CONTROL</h1>
+  <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
+  <h1>Remote Control</h1>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
+  <p>
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><img src="https://img.shields.io/github/v/release/Peteroooooooo/remote-control?style=flat-square&color=3b82f6&label=Release" alt="Latest Release" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
+  </p>
   <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent cross-device control tool</strong></p>
   <p>
     Built with Rust &amp; iroh. No accounts, direct hole-punching by default;<br />
-    Integrates with <strong>Claude Code / Codex</strong> to run commands and transfer files across PCs, with optional Docker relay for restricted networks.
+    Features native frosted-glass UI, QR code pairing, virtual displays, and <strong>Claude Code / Codex</strong> cross-device control, with optional Docker relay for restricted networks.
   </p>
   <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Try Online Demo →</strong></a> (Interactive web preview)
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download Latest (GitHub)</strong></a> ·
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a> ·
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Try Online Demo →</strong></a>
   </p>
-  <img src="docs/images/lobby-devices-en.png" width="760" alt="Remote Control" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/lobby-devices-en-light.png" />
+    <img src="docs/images/lobby-devices-en.png" width="800" alt="Remote Control Lobby" />
+  </picture>
 </div>
+
+> [!IMPORTANT]
+> **Updating & Version Compatibility**: Remote Control does **not** guarantee backward compatibility across major releases. When upgrading across major versions or protocol changes (such as `v1.0.0`), please **update all Windows PCs, Android devices, and any self-hosted `rc-relay` servers together**; mixing old and new versions may cause connection failures, unexpected behavior, or mid-session disconnects.
 
 ---
 
 ## Key Features
 
 - **Cross-Device Control for AI Agents**: One-click Skill install (`~/.claude/skills`, `~/.agents/skills`) lets Claude Code and Codex call `devices`, `exec`, and `cp` on your other Windows PCs, reusing the lobby's connections and device permissions.
-- **Remote Desktop**: GPU hardware encoding/decoding and DXGI rendering (up to 144 fps, 4:4:4 crisp text mode, FEC packet-loss recovery); supports multi-monitor switching, clipboard sync (text, images, files, folders), `Ctrl+Alt+Del`, and lock-screen control.
-- **Android Controller (~5.2 MB)**: Control your PCs from a phone or tablet via a live desktop & running-windows hub; offers laptop-style trackpad and direct-touch modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan joystick, a bottom-right scroll wheel, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/guides/android.en.md).
+- **Remote Desktop & Virtual Displays**: GPU hardware encoding/decoding and DXGI rendering (up to 144 fps, 4:4:4 crisp text mode, FEC packet-loss recovery); supports multi-monitor switching, **virtual displays (SudoVDA — create & manage headless virtual screens with custom resolution, refresh rate, and rotation)**, **pulling individual windows across displays**, clipboard sync (text, images, files, folders), `Ctrl+Alt+Del`, and lock-screen control.
+- **Native Frosted Glass & Light/Dark Themes**: Native Windows 11 Acrylic / Mica lobby and floating control bars (Dark / Light / System, gracefully falling back to solid surfaces if Windows Transparency effects are disabled); Android features a Liquid Glass PC Hub with a macOS-style app Dock, full English/Chinese UI, and Light/Dark themes.
+- **Instant QR Code Pairing**: Split **Copy Connection Code | QR** button on Windows displays a scannable QR code or copies a shareable card image; Android includes an offline `zxing-cpp` scanner (no Google Play Services required) and also reads QR codes from gallery / chat share images.
+- **Android Controller (~7.2 MB)**: Control your PCs from a phone or tablet via the live **PC Hub** (desktop preview, display switcher, running window cards, and bottom app Dock); full screen offers laptop-style trackpad and direct-touch modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan joystick, a bottom-right scroll wheel, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/guides/android.en.md).
 - **Remote Audio**: Supports Opus and lossless 24-bit PCM modes with independent volume control and one-click remote speaker mute.
 - **Remote Terminal & File Transfer**: Drop straight into remote PowerShell, run commands, or transfer files/folders via CLI without starting a desktop stream.
 - **Network Doctor & Multi-Relay Failover (Optional)**: Built-in **Network Diagnostics** (`Settings → Network Diagnostics` or `remote-control doctor`) checks IPv6, NAT, firewall, and relay health with one-click fixes; self-host one or more Docker relays using a low-latency UDP fast path (`7842/UDP`, automatic `7843/TCP` fallback when UDP is blocked), with automatic RTT/loss path selection or an optional primary relay with fast failover.
-- **Ultra-Lightweight & Quiet Updates**: ~20 MB single portable `.exe` on Windows; manual in-app update checks in **Settings** (GitHub & CNB mirrors) with zero background popups.
+- **Ultra-Lightweight & Quiet Updates**: ~23 MB single portable `.exe` on Windows; manual in-app update checks in **Settings** (GitHub & CNB mirrors) with zero background popups.
 
 ---
 
@@ -32,7 +48,7 @@
 |                         | Remote Control                                                                   | RustDesk                                                                     | ToDesk / Sunlogin                                   |
 | ----------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------- |
 | **AI Agent / CLI**      | Native `devices` / `shell` / `exec` / `cp` and Skill                             | No built-in remote shell / AI Skill                                          | No built-in remote shell / AI Skill                 |
-| **Account**             | None; local keys + connection codes                                              | None; ID + password                                                          | Account required for controller / unattended access |
+| **Account**             | None; local keys + connection codes / QR                                         | None; ID + password                                                          | Account required for controller / unattended access |
 | **Distribution**        | Single portable `.exe` (optional background service)                             | Installer / portable (optional background service)                           | Installer / portable                                |
 | **Connection & Relay**  | Direct P2P first; public nodes never relay video; self-host relay if P2P fails   | Direct P2P first; falls back to free public relays or self-hosted `hbbs+hbbr` | Vendor-routed relays; free tier has limits          |
 | **Platform**            | Windows 10/11 (host and controller); Android 10+ (controller)                    | Cross-platform (desktop + mobile)                                            | Cross-platform (desktop + mobile)                   |
@@ -63,23 +79,24 @@
 
 ## Quick Start
 
-### 1. Remote Desktop
+### 1. Remote Desktop & Virtual Displays
 
-Run `remote-control.exe` on both PCs:
+Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) (or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)) and run it on both PCs:
 
 - **LAN**: Click **Control** under **Temporary Devices** and wait for the other side to accept.
-- **Across Networks**: Have the other side click **Copy Connection Code** and paste it into the top input bar (or press `Ctrl+V`). Codes are single-use and valid for 1 hour.
+- **Across Networks**: Have the other side click **Copy Connection Code** (or click the split QR button to display a QR code / copy a share card) and paste it into the top input bar (or press `Ctrl+V`). Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** on a temporary device to add each other as **Trusted Devices**; set a device as **My Devices** in the `···` menu for prompt-free connections on double-click.
+- **Virtual Displays & Window Pulling**: On headless PCs, install and create virtual displays from **Settings → Virtual Displays** or the viewer toolbar's display menu; in multi-monitor setups, pull any window from another display onto the active screen with one click.
 
 ### 2. Control a PC from Your Phone / Tablet
 
-Install the latest `remote-control.apk` (~5.2 MB, Android 10+, arm64) from [Releases](https://github.com/Peteroooooooo/remote-control/releases) (or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)). PCs on the same LAN appear automatically; tap one to connect. Across networks, tap **+** and paste the PC's connection code.
+Install the latest `remote-control.apk` (~7.2 MB, Android 10+, arm64) from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) (or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)). PCs on the same LAN appear automatically; tap one to connect. Across networks, tap **+** to paste a connection code, or **scan a QR code / import a QR image from your gallery**.
 
-- After connecting, you land on the **PC Hub**: live desktop preview at the top and running window cards below — tap once to bring a window to the front, tap again to open full screen.
+- After connecting, you land on the **PC Hub**: switch monitors at the top, view the live desktop preview on the left, browse running window cards on the right, and launch or focus apps from the macOS-style Dock at the bottom — tap once to focus, tap again to open full screen.
 - Full screen offers laptop-style **Trackpad / Direct-Touch** modes, two-finger parallel scrolling (even when zoomed), a bottom-left pan **joystick**, a bottom-right **scroll wheel**, a **full PC keyboard**, and a foreground-service 3-minute background keep-alive (instant resume within 3 min, auto-disconnect after 3 min). See the [Android guide](docs/guides/android.en.md) for gestures.
 
 <p align="center">
-  <img src="docs/images/android-hub.jpg" width="760" alt="Android PC Hub" />
+  <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
 </p>
 
 ### 3. Background Service
@@ -182,6 +199,13 @@ pause
 
 - `%~dp0` is the folder the `.bat` is in, so it finds the exe wherever the zip is extracted.
 - The second line installs the background service (reachable on the lock and login screens and UAC prompts). It needs **Run as administrator**, from the account that normally uses the PC. Without the service, delete that line and just double-click.
+
+---
+
+## Updating
+
+- **Manual, quiet updates**: Neither Windows nor Android nags you in the background. Check **Settings → Check for Updates** (or run `remote-control update`) whenever you want to upgrade (tries both GitHub and CNB mirrors).
+- **Upgrade all ends together on major releases**: Major version updates are **not guaranteed to stay compatible with older versions**. Always update all Windows PCs, Android devices, and self-hosted `rc-relay` containers together to avoid handshake failures or mid-session disconnects.
 
 ---
 

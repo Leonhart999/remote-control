@@ -1,23 +1,241 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="glass-dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Remote Control · 交互演示</title>
-<link rel="icon" href="data:,">
+<meta name="description" content="单 exe、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具，支持 Android 控制端、二维码扫码互联与虚拟显示器。在线体验电脑与手机交互演示。">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Remote Control">
+<meta property="og:title" content="Remote Control · 单 exe、P2P 直连优先的远程桌面与 AI 跨设备控制">
+<meta property="og:description" content="基于 Rust 与 iroh，免账号、直连优先；支持 Windows / Android、二维码扫码互联、虚拟显示器与 Claude Code / Codex 跨设备控制。">
+<meta property="og:url" content="https://peteroooooooo.github.io/remote-control/">
+<meta property="og:image" content="https://peteroooooooo.github.io/remote-control/images/lobby-devices.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Remote Control · Interactive Demo">
+<meta name="twitter:description" content="Single-exe, P2P-first Windows remote desktop, terminal & AI Agent cross-device control tool with Android controller.">
+<meta name="twitter:image" content="https://peteroooooooo.github.io/remote-control/images/lobby-devices-en.png">
+<meta name="theme-color" content="#12141b" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f7fa" media="(prefers-color-scheme: light)">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cdefs%3E%3ClinearGradient id='b' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23B5D2F2'/%3E%3Cstop offset='1' stop-color='%237DA6D8'/%3E%3C/linearGradient%3E%3ClinearGradient id='f' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234C76AD'/%3E%3Cstop offset='1' stop-color='%232E5180'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='5' y='1' width='10' height='8.5' rx='1.6' fill='url(%23b)'/%3E%3Crect x='6' y='3.5' width='8' height='4.8' rx='0.7' fill='%23FFF' fill-opacity='0.38'/%3E%3Crect x='0.5' y='5' width='11.5' height='10' rx='1.8' fill='url(%23f)'/%3E%3Crect x='2' y='6.1' width='2.2' height='1' rx='0.5' fill='%239EC8F7'/%3E%3Crect x='1.7' y='8' width='9.1' height='5.8' rx='0.8' fill='%231F375B' fill-opacity='0.78'/%3E%3Cg shape-rendering='crispEdges'%3E%3Cpath fill='%231A2F4E' d='M10,8h1v1h-1zM10,9h2v1h-2zM10,10h1v1h-1zM12,10h1v1h-1zM10,11h1v1h-1zM13,11h1v1h-1zM10,12h1v1h-1zM15,12h1v1h-1zM10,13h1v1h-1zM12,13h1v1h-1zM14,13h2v1h-2zM10,14h2v1h-2zM13,14h1v1h-1zM15,14h1v1h-1zM14,15h2v1h-2z'/%3E%3Cpath fill='%23FFF' d='M11,10h1v1h-1zM11,11h2v1h-2zM11,12h2v1h-2zM11,13h1v1h-1zM13,13h1v1h-1zM14,14h1v1h-1z'/%3E%3Cpath fill='%23C6DEF8' d='M13,12h2v1h-2z'/%3E%3C/g%3E%3C/svg%3E">
 <style>
+  :root {
+    --top-h: 52px;
+    --bg: #07080c;
+    --bar-bg: rgba(18, 20, 27, .82);
+    --bar-sep: rgba(255, 255, 255, .09);
+    --text: rgba(255, 255, 255, .94);
+    --text-2: rgba(255, 255, 255, .64);
+    --fill: rgba(255, 255, 255, .07);
+    --fill-h: rgba(255, 255, 255, .13);
+    --stroke: rgba(255, 255, 255, .12);
+    --rim: rgba(255, 255, 255, .14);
+    --thumb-bg: rgba(255, 255, 255, .16);
+    --thumb-sh: 0 2px 8px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .20);
+    --pop-bg: rgba(26, 29, 38, .94);
+    --pop-sh: 0 18px 44px -10px rgba(0, 0, 0, .65), inset 0 0 0 1px rgba(255, 255, 255, .12);
+    --accent: #3d8eea;
+    --accent-bg: rgba(61, 142, 234, .18);
+    --accent-fg: #6eb3ff;
+    --brand-bg: linear-gradient(145deg, #3d8eea, #226fd0);
+    --spring: cubic-bezier(.22, 1.15, .36, 1);
+  }
+  html[data-theme="glass-light"] {
+    --bg: #e9ecf1;
+    --bar-bg: rgba(246, 247, 250, .86);
+    --bar-sep: rgba(15, 23, 42, .08);
+    --text: #15171c;
+    --text-2: rgba(21, 23, 28, .62);
+    --fill: rgba(15, 23, 42, .055);
+    --fill-h: rgba(15, 23, 42, .10);
+    --stroke: rgba(15, 23, 42, .10);
+    --rim: rgba(255, 255, 255, .85);
+    --thumb-bg: #ffffff;
+    --thumb-sh: 0 2px 8px rgba(15, 23, 42, .10), inset 0 0 0 .5px rgba(15, 23, 42, .06);
+    --pop-bg: rgba(255, 255, 255, .95);
+    --pop-sh: 0 18px 42px -12px rgba(15, 23, 42, .20), inset 0 0 0 1px rgba(15, 23, 42, .08);
+    --accent: #0a70e0;
+    --accent-bg: rgba(10, 112, 224, .12);
+    --accent-fg: #0a70e0;
+    --brand-bg: linear-gradient(145deg, #2788f5, #0a70e0);
+  }
+  * { box-sizing: border-box; }
   html, body {
     margin: 0;
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #07080c;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
-  html[data-theme="glass-light"], html[data-theme="glass-light"] body {
-    background: #e9ecf1;
+
+  .shell-top {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--top-h);
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 16px;
+    background: var(--bar-bg);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+    border-bottom: 1px solid var(--bar-sep);
+    user-select: none;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 660;
+    letter-spacing: -.15px;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .brand-ic {
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .brand-ic svg { width: 22px; height: 22px; display: block; }
+
+  .grow { flex: 1; min-width: 6px; }
+  .vsep { width: 1px; height: 16px; background: var(--bar-sep); flex: none; }
+
+  .seg {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    padding: 2.5px;
+    border-radius: 99px;
+    background: var(--fill);
+    box-shadow: inset 0 0 0 1px var(--stroke), inset 0 1px 0 var(--rim);
+    flex: none;
+  }
+  .seg .thumb {
+    position: absolute;
+    top: 2.5px;
+    bottom: 2.5px;
+    left: 0;
+    border-radius: 99px;
+    background: var(--thumb-bg);
+    box-shadow: var(--thumb-sh);
+    pointer-events: none;
+    transition: transform .34s var(--spring), width .34s var(--spring), opacity .18s;
+    opacity: 0;
+  }
+  .seg button {
+    position: relative;
+    z-index: 1;
+    height: 25px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: 99px;
+    background: transparent;
+    color: var(--text-2);
+    font: 560 12px/1 inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: color .18s;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button.on { color: var(--text); font-weight: 640; }
+  .seg button svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+
+  .tbtn {
+    height: 30px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: 99px;
+    background: var(--fill);
+    box-shadow: inset 0 0 0 1px var(--stroke), inset 0 1px 0 var(--rim);
+    color: var(--text);
+    font: 560 12px/1 inherit;
+    text-decoration: none;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background .15s, transform .14s var(--spring);
+    flex: none;
+  }
+  .tbtn:hover { background: var(--fill-h); }
+  .tbtn:active { transform: scale(.96); }
+  .tbtn.open { background: var(--accent-bg); color: var(--accent-fg); box-shadow: inset 0 0 0 1px var(--accent); }
+  .tbtn.dl { background: var(--accent-bg); color: var(--accent-fg); box-shadow: inset 0 0 0 1px rgba(61, 142, 234, .28); }
+  .tbtn.dl:hover { filter: brightness(1.06); }
+  .tbtn.ic { width: 30px; padding: 0; justify-content: center; }
+  .tbtn svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+  .tbtn svg.fill-ic { fill: currentColor; stroke: none; width: 15px; height: 15px; }
+  .tbtn .chev { width: 11px; height: 11px; opacity: .75; transition: transform .18s; }
+  .tbtn.open .chev { transform: rotate(180deg); }
+
+  #form-wrap { display: none; align-items: center; gap: 10px; }
+  #form-wrap.show { display: inline-flex; }
+
+  .menu-wrap { position: relative; }
+  .menu-pop {
+    position: absolute;
+    top: calc(100% + 7px);
+    right: 0;
+    min-width: 214px;
+    padding: 5px;
+    border-radius: 14px;
+    background: var(--pop-bg);
+    backdrop-filter: blur(26px) saturate(180%);
+    -webkit-backdrop-filter: blur(26px) saturate(180%);
+    box-shadow: var(--pop-sh);
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 40;
+    transform-origin: top right;
+    animation: popIn .18s var(--spring);
+  }
+  .menu-pop.open { display: flex; }
+  @keyframes popIn { from { opacity: 0; transform: translateY(-4px) scale(.96); } to { opacity: 1; transform: none; } }
+  .menu-it {
+    height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--text);
+    font: 520 12.5px/1 inherit;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: left;
+    white-space: nowrap;
+    transition: background .12s;
+  }
+  .menu-it:hover { background: var(--fill-h); }
+  .menu-it .tick { color: var(--accent-fg); font-weight: 700; font-size: 13px; }
+  .menu-sep { height: 1px; background: var(--bar-sep); margin: 4px 6px; }
+
+  .stage-wrap {
+    position: fixed;
+    top: var(--top-h);
+    left: 0;
+    right: 0;
+    bottom: 0;
   }
   .stage-frame {
-    position: fixed;
+    position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
@@ -33,13 +251,113 @@
     opacity: 1;
     z-index: 2;
   }
+
+  @media (max-width: 860px) {
+    .shell-top { padding: 0 10px; gap: 6px; overflow-x: auto; }
+    .brand-txt { display: none; }
+    .vsep { display: none; }
+  }
 </style>
 </head>
 <body>
-<iframe id="frame-pc" class="stage-frame" title="Remote Control Desktop Demo"></iframe>
-<iframe id="frame-phone" class="stage-frame" title="Remote Control Android Demo"></iframe>
+<header class="shell-top" id="shell-top">
+  <span class="brand">
+    <span class="brand-ic"><svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="bi-b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B5D2F2"/><stop offset="1" stop-color="#7DA6D8"/></linearGradient><linearGradient id="bi-f" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4C76AD"/><stop offset="1" stop-color="#2E5180"/></linearGradient></defs><rect x="8" y="2" width="15" height="12" rx="2.4" fill="url(#bi-b)"/><rect x="9.3" y="5.3" width="12.4" height="7.4" rx="1.1" fill="#FFF" fill-opacity="0.38"/><rect x="1" y="8" width="16.5" height="14" rx="2.6" fill="url(#bi-f)"/><rect x="2.9" y="9.5" width="2.6" height="1.3" rx="0.55" fill="#9EC8F7"/><rect x="2.5" y="11.8" width="13.5" height="8.7" rx="1.2" fill="#1F375B" fill-opacity="0.82"/><g shape-rendering="crispEdges"><path fill="#1A2F4E" d="M15,10h1v1h-1zM15,11h2v1h-2zM15,12h1v1h-1zM17,12h1v1h-1zM15,13h1v1h-1zM18,13h1v1h-1zM15,14h1v1h-1zM19,14h1v1h-1zM15,15h1v1h-1zM20,15h1v1h-1zM15,16h1v1h-1zM21,16h1v1h-1zM15,17h1v1h-1zM22,17h1v1h-1zM15,18h1v1h-1zM20,18h3v1h-3zM15,19h1v1h-1zM17,19h1v1h-1zM20,19h1v1h-1zM15,20h2v1h-2zM18,20h1v1h-1zM21,20h1v1h-1zM18,21h1v1h-1zM21,21h1v1h-1zM19,22h2v1h-2z"/><path fill="#FFF" d="M16,12h1v1h-1zM16,13h2v1h-2zM16,14h3v1h-3zM16,15h4v1h-4zM16,16h5v1h-5zM16,17h3v1h-3zM16,18h3v1h-3zM16,19h1v1h-1zM18,19h1v1h-1zM19,20h1v1h-1zM19,21h1v1h-1z"/><path fill="#C6DEF8" d="M19,17h3v1h-3zM19,18h1v1h-1zM19,19h1v1h-1zM20,20h1v1h-1zM20,21h1v1h-1z"/></g></svg></span>
+    <span class="brand-txt">Remote Control</span>
+  </span>
+  <div class="seg" id="demo-seg">
+    <span class="thumb"></span>
+    <button data-v="pc" onclick="show('pc')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-i="pc"></span></button>
+    <button data-v="phone" onclick="show('phone')"><svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18h2"/></svg><span data-i="phone"></span></button>
+  </div>
+  <span id="form-wrap">
+    <span class="vsep"></span>
+    <div class="seg" id="form-seg">
+      <span class="thumb"></span>
+      <button data-v="portrait" onclick="setForm('portrait')" data-i="fPortrait"></button>
+      <button data-v="landscape" onclick="setForm('landscape')" data-i="fLandscape"></button>
+      <button data-v="fold" onclick="setForm('fold')" data-i="fFold"></button>
+      <button data-v="tablet" onclick="setForm('tablet')" data-i="fTablet"></button>
+    </div>
+  </span>
+  <div class="grow"></div>
+  <div class="menu-wrap">
+    <button class="tbtn" id="btn-scenarios" onclick="toggleMenu(event)">
+      <svg viewBox="0 0 24 24"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
+      <span data-i="scenarios"></span>
+      <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <div class="menu-pop" id="menu-pop"></div>
+  </div>
+  <button class="tbtn" id="btn-reset" onclick="runAction('reset')">
+    <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+    <span data-i="reset"></span>
+  </button>
+  <span class="vsep"></span>
+  <div class="seg" id="theme-seg">
+    <span class="thumb"></span>
+    <button data-v="glass-dark" onclick="setTheme('glass-dark')" data-i="dark"></button>
+    <button data-v="glass-light" onclick="setTheme('glass-light')" data-i="light"></button>
+  </div>
+  <div class="seg" id="lang-seg">
+    <span class="thumb"></span>
+    <button data-v="zh" onclick="setLang('zh')">中文</button>
+    <button data-v="en" onclick="setLang('en')">EN</button>
+  </div>
+  <span class="vsep"></span>
+  <a class="tbtn dl" href="https://github.com/Peteroooooooo/remote-control/releases/latest" target="_blank" rel="noopener">
+    <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>
+    <span data-i="download"></span>
+  </a>
+  <a class="tbtn ic" href="https://github.com/Peteroooooooo/remote-control" target="_blank" rel="noopener" title="GitHub" aria-label="GitHub">
+    <svg class="fill-ic" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>
+  </a>
+</header>
+
+<main class="stage-wrap">
+  <iframe id="frame-pc" class="stage-frame" title="Remote Control Desktop Demo"></iframe>
+  <iframe id="frame-phone" class="stage-frame" title="Remote Control Android Demo"></iframe>
+</main>
+
 <script>
 (() => {
+  const TXT = {
+    zh: {
+      title: 'Remote Control · 交互演示',
+      pc: '电脑', phone: '手机',
+      dark: '深色', light: '浅色',
+      fPortrait: '竖屏', fLandscape: '横屏', fFold: '折叠屏', fTablet: '平板',
+      scenarios: '模拟场景', reset: '重置', download: '下载',
+      pcIncoming: '模拟他人连入本机',
+      pcAskIn: '模拟请求记住',
+      pcDrop: '模拟断线重连',
+      pcTransOff: '模拟关闭系统透明效果',
+      pcEmpty: '0 设备空状态',
+      pcCopySample: '复制测试连接码',
+      phAsk: '模拟请求记住',
+      phDrop: '模拟断线重连',
+      phEmpty: '0 设备空状态',
+      phBack: '◁ 模拟系统返回',
+    },
+    en: {
+      title: 'Remote Control · Interactive Demo',
+      pc: 'Desktop', phone: 'Android',
+      dark: 'Dark', light: 'Light',
+      fPortrait: 'Portrait', fLandscape: 'Landscape', fFold: 'Fold', fTablet: 'Tablet',
+      scenarios: 'Scenarios', reset: 'Reset', download: 'Download',
+      pcIncoming: 'Simulate Incoming Control',
+      pcAskIn: 'Simulate Remember Request',
+      pcDrop: 'Simulate Disconnect',
+      pcTransOff: 'Simulate Transparency Off',
+      pcEmpty: 'Empty State (0 Devices)',
+      pcCopySample: 'Copy Sample Code',
+      phAsk: 'Simulate Remember Request',
+      phDrop: 'Simulate Disconnect',
+      phEmpty: 'Empty State (0 Devices)',
+      phBack: '◁ System Back',
+    },
+  };
+
   const qs = new URLSearchParams(location.search);
   const THEMES = new Set(['glass-dark', 'glass-light']);
   let curDemo = qs.get('demo') === 'phone' ? 'phone' : 'pc';
@@ -51,12 +369,20 @@
     } catch {}
   }
   if (!curLang) curLang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+
   let curTheme = qs.get('theme');
   if (!THEMES.has(curTheme)) {
     try { curTheme = localStorage.getItem('rc-redesign-theme'); } catch {}
   }
-  if (!THEMES.has(curTheme)) curTheme = curDemo === 'phone' ? 'glass-light' : 'glass-dark';
-  document.documentElement.dataset.theme = curTheme;
+  if (!THEMES.has(curTheme)) curTheme = 'glass-dark';
+
+  const st = {
+    form: 'portrait',
+    pcEmpty: false,
+    pcTransOff: false,
+    phEmpty: false,
+    menuOpen: false,
+  };
 
   const frames = {
     pc: document.getElementById('frame-pc'),
@@ -64,10 +390,79 @@
   };
   const loaded = { pc: false, phone: false };
 
+  const t = k => (TXT[curLang] || TXT.zh)[k] || k;
+
+  function glide(id, val, instant) {
+    const seg = document.getElementById(id);
+    if (!seg) return;
+    const btns = seg.querySelectorAll('button');
+    let onBtn = null;
+    btns.forEach(b => {
+      const on = b.dataset.v === val;
+      b.classList.toggle('on', on);
+      if (on) onBtn = b;
+    });
+    const thumb = seg.querySelector('.thumb');
+    if (!thumb || !onBtn || !onBtn.offsetWidth) return;
+    if (instant) thumb.style.transition = 'none';
+    thumb.style.width = onBtn.offsetWidth + 'px';
+    thumb.style.transform = `translateX(${onBtn.offsetLeft}px)`;
+    thumb.style.opacity = '1';
+    if (instant) {
+      thumb.offsetHeight;
+      thumb.style.transition = '';
+    }
+  }
+
+  function renderTop(instant) {
+    document.documentElement.lang = curLang === 'en' ? 'en' : 'zh-CN';
+    document.title = t('title');
+    document.querySelectorAll('[data-i]').forEach(el => { el.textContent = t(el.dataset.i); });
+    document.getElementById('form-wrap').classList.toggle('show', curDemo === 'phone');
+    const baseForm = st.form.startsWith('fold') ? 'fold' : st.form.startsWith('tablet') ? 'tablet' : st.form;
+    requestAnimationFrame(() => {
+      glide('demo-seg', curDemo, instant);
+      glide('theme-seg', curTheme, instant);
+      glide('lang-seg', curLang, instant);
+      if (curDemo === 'phone') glide('form-seg', baseForm, instant);
+    });
+    renderMenu();
+  }
+
+  function renderMenu() {
+    const pop = document.getElementById('menu-pop');
+    const btn = document.getElementById('btn-scenarios');
+    pop.classList.toggle('open', st.menuOpen);
+    btn.classList.toggle('open', st.menuOpen);
+    if (!st.menuOpen) return;
+    const items = curDemo === 'pc'
+      ? [
+          { a: 'incoming', label: t('pcIncoming') },
+          { a: 'askin', label: t('pcAskIn') },
+          { a: 'drop', label: t('pcDrop') },
+          { sep: true },
+          { a: 'trans', label: t('pcTransOff'), checked: st.pcTransOff },
+          { a: 'empty', label: t('pcEmpty'), checked: st.pcEmpty },
+          { a: 'copy-sample', label: t('pcCopySample') },
+        ]
+      : [
+          { a: 'ask', label: t('phAsk') },
+          { a: 'drop', label: t('phDrop') },
+          { sep: true },
+          { a: 'empty', label: t('phEmpty'), checked: st.phEmpty },
+          { a: 'back', label: t('phBack') },
+        ];
+    pop.innerHTML = items.map(it => it.sep
+      ? '<div class="menu-sep"></div>'
+      : `<button class="menu-it" onclick="runAction('${it.a}')"><span>${it.label}</span>${it.checked ? '<span class="tick">✓</span>' : ''}</button>`
+    ).join('');
+  }
+
   function buildSrc(which) {
     const p = new URLSearchParams();
+    p.set('embed', '1');
     p.set('theme', curTheme);
-    if (curLang) p.set('lang', curLang);
+    p.set('lang', curLang);
     if (which === 'pc') {
       const page = qs.get('page');
       if (page) p.set('page', page);
@@ -81,7 +476,7 @@
     const fr = frames[which];
     fr.addEventListener('load', () => {
       try { fr.contentWindow.postMessage({ rc: 'theme', theme: curTheme }, '*'); } catch {}
-      try { if (curLang) fr.contentWindow.postMessage({ rc: 'lang', lang: curLang }, '*'); } catch {}
+      try { fr.contentWindow.postMessage({ rc: 'lang', lang: curLang }, '*'); } catch {}
       try { fr.contentWindow.dispatchEvent(new Event('resize')); } catch {}
     });
     fr.src = buildSrc(which);
@@ -92,12 +487,18 @@
     curTheme = theme;
     document.documentElement.dataset.theme = theme;
     try { localStorage.setItem('rc-redesign-theme', theme); } catch {}
+    try {
+      const u = new URL(location.href);
+      u.searchParams.set('theme', theme);
+      history.replaceState(null, '', u.toString());
+    } catch {}
     for (const k of ['pc', 'phone']) {
       const w = frames[k].contentWindow;
       if (loaded[k] && w && w !== fromWin) {
         try { w.postMessage({ rc: 'theme', theme }, '*'); } catch {}
       }
     }
+    glide('theme-seg', curTheme);
   }
 
   function syncLang(nextLang, fromWin) {
@@ -115,17 +516,19 @@
         try { w.postMessage({ rc: 'lang', lang: nextLang }, '*'); } catch {}
       }
     }
+    renderTop();
   }
 
-  function show(which) {
+  window.show = function show(which) {
     curDemo = which === 'phone' ? 'phone' : 'pc';
+    st.menuOpen = false;
     ensureLoaded(curDemo);
     frames.pc.classList.toggle('active', curDemo === 'pc');
     frames.phone.classList.toggle('active', curDemo === 'phone');
     const active = frames[curDemo];
     try {
       active.contentWindow?.postMessage({ rc: 'theme', theme: curTheme }, '*');
-      if (curLang) active.contentWindow?.postMessage({ rc: 'lang', lang: curLang }, '*');
+      active.contentWindow?.postMessage({ rc: 'lang', lang: curLang }, '*');
       active.contentWindow?.dispatchEvent(new Event('resize'));
     } catch {}
     try {
@@ -133,30 +536,76 @@
       if (curDemo === 'pc') u.searchParams.delete('demo'); else u.searchParams.set('demo', 'phone');
       history.replaceState(null, '', u.toString());
     } catch {}
-  }
+    renderTop();
+  };
+
+  window.setTheme = id => syncTheme(id, null);
+  window.setLang = l => syncLang(l, null);
+  window.setForm = f => {
+    st.form = f;
+    st.menuOpen = false;
+    renderMenu();
+    glide('form-seg', f);
+    try { frames.phone.contentWindow?.postMessage({ rc: 'form', form: f }, '*'); } catch {}
+  };
+  window.toggleMenu = ev => {
+    ev.stopPropagation();
+    st.menuOpen = !st.menuOpen;
+    renderMenu();
+  };
+  window.runAction = action => {
+    st.menuOpen = false;
+    renderMenu();
+    try { frames[curDemo].contentWindow?.postMessage({ rc: 'action', action }, '*'); } catch {}
+  };
+
+  document.addEventListener('click', () => {
+    if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && st.menuOpen) { st.menuOpen = false; renderMenu(); }
+  });
+  window.addEventListener('resize', () => renderTop(true));
 
   window.addEventListener('message', e => {
     const m = e.data;
     if (!m || !m.rc) return;
-    if (m.rc === 'hello') {
+    if (m.rc === 'close-menu') {
+      if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+    } else if (m.rc === 'hello') {
       if (m.theme && m.theme !== curTheme) {
         try { e.source?.postMessage({ rc: 'theme', theme: curTheme }, '*'); } catch {}
       }
       if (m.lang && m.lang !== curLang) {
         try { e.source?.postMessage({ rc: 'lang', lang: curLang }, '*'); } catch {}
       }
+      if (e.source === frames.phone.contentWindow && m.form) {
+        st.form = m.form;
+        if (curDemo === 'phone') renderTop(true);
+      }
     } else if (m.rc === 'theme' && m.theme) {
       syncTheme(m.theme, e.source);
     } else if (m.rc === 'lang' && m.lang) {
       syncLang(m.lang, e.source);
+    } else if (m.rc === 'state') {
+      if (e.source === frames.pc.contentWindow) {
+        if (typeof m.empty === 'boolean') st.pcEmpty = m.empty;
+        if (typeof m.transOff === 'boolean') st.pcTransOff = m.transOff;
+      } else if (e.source === frames.phone.contentWindow) {
+        if (typeof m.empty === 'boolean') st.phEmpty = m.empty;
+        if (m.form) st.form = m.form;
+      }
+      renderTop();
     } else if (m.rc === 'switch') {
       if (m.theme) syncTheme(m.theme, e.source);
       if (m.lang) syncLang(m.lang, e.source);
-      show(m.to);
+      window.show(m.to);
     }
   });
 
-  show(curDemo);
+  document.documentElement.dataset.theme = curTheme;
+  window.show(curDemo);
+  renderTop(true);
 })();
 </script>
 </body>

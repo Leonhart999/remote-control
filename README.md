@@ -1,29 +1,45 @@
 <div align="center">
-  <img src="apps/remote-control/assets/icon.svg" width="76" alt="Remote Control" />
-  <h1>REMOTE CONTROL</h1>
+  <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
+  <h1>Remote Control</h1>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
+  <p>
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><img src="https://img.shields.io/github/v/release/Peteroooooooo/remote-control?style=flat-square&color=3b82f6&label=Release" alt="Latest Release" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
+  </p>
   <p><strong>单 exe、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具</strong></p>
   <p>
     基于 Rust 与 iroh，免账号、默认打洞直连；<br />
-    支持 <strong>Claude Code / Codex</strong> 跨设备跑命令与传文件，受限网络可 Docker 自建中转。
+    支持原生毛玻璃界面、二维码扫码互联、虚拟显示器，以及 <strong>Claude Code / Codex</strong> 跨设备跑命令与传文件；受限网络可 Docker 自建中转。
   </p>
   <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>在线试一试 →</strong></a>（网页交互预览）
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版（GitHub）</strong></a> ·
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像（CNB）</strong></a> ·
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>在线交互预览 →</strong></a>
   </p>
-  <img src="docs/images/lobby-devices.png" width="760" alt="Remote Control" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/lobby-devices-light.png" />
+    <img src="docs/images/lobby-devices.png" width="800" alt="Remote Control 大厅界面" />
+  </picture>
 </div>
+
+> [!IMPORTANT]
+> **版本更新与兼容性说明**：Remote Control 电脑端、Android 端与自建中转**不保证跨大版本向后兼容**。遇到大版本迭代或协议升级时，请将**所有电脑端、手机/平板端以及自建中转（`rc-relay`）同时更新到最新版本**；新旧版本混用可能导致无法连接、功能异常或中途断连。
 
 ---
 
 ## 核心功能
 
 - **AI Agent 跨设备控制**：一键安装 Skill（`~/.claude/skills`、`~/.agents/skills`），供 Claude Code / Codex 调用 `devices`、`exec`、`cp` 操作其它 Windows 电脑，直接复用大厅连接与权限。
-- **远程桌面**：GPU 硬件编解码与 DXGI 渲染（最高 144 fps、4:4:4 文字清晰模式、FEC 抗丢包）；支持多显示器切换、剪贴板同步（文字/图片/文件/文件夹）、`Ctrl+Alt+Del` 及锁屏控制。
-- **Android 控制端（约 5.2 MB）**：手机 / 平板控制电脑，连上先看实时桌面预览与运行窗口导播台；支持笔记本式触控板与直触双模式、双指平行滚动（放大状态下同样可用）、左下角移动摇杆与右下角滚轮，以及前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开），见 [Android 使用指南](docs/guides/android.md)。
+- **远程桌面与虚拟显示器**：GPU 硬件编解码与 DXGI 渲染（最高 144 fps、4:4:4 文字清晰模式、FEC 抗丢包）；支持多显示器切换、**虚拟显示器（SudoVDA，无屏主机一键新建/管理虚拟屏，自定义分辨率、刷新率与旋转）**、**多屏单窗口拉取**、剪贴板同步（文字/图片/文件/文件夹）、`Ctrl+Alt+Del` 及锁屏控制。
+- **原生毛玻璃与深浅主题**：Windows 11 原生 Acrylic / Mica 材质大厅与悬浮控制条（支持深色 / 浅色 / 跟随系统，系统关闭「透明效果」时自动平滑回退为纯色）；Android 端配备 Liquid Glass 导播台与 macOS 风格应用 Dock，支持中英双语与深浅主题。
+- **二维码扫码极速互联**：电脑端「复制本机连接码 | 二维码」拆分按钮支持弹窗亮码与一键复制分享卡片；Android 端内置离线扫码（`zxing-cpp`，无需 Google 服务），也可直接从相册或微信分享图识别连接码与中转码。
+- **Android 控制端（约 7.2 MB）**：手机 / 平板控制电脑，连上先进入电脑导播台（实时桌面预览、多屏切换、运行窗口卡片与底部应用 Dock）；全屏支持触控板与直触双模式、双指平行滚动（放大状态下同样可用）、左下角移动摇杆与右下角滚轮，以及前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开），见 [Android 使用指南](docs/guides/android.md)。
 - **远程声音**：支持 Opus 与 24-bit PCM 无损两档，可独立调节音量或一键静音被控端扬声器。
 - **远程终端与文件传输**：无需开启桌面画面，直接通过 CLI 进入远程 PowerShell、执行命令或互传文件。
 - **网络自检与多中转容灾（可选）**：内置一键 **网络诊断**（`设置 → 网络诊断` 或 `remote-control doctor`）排查 IPv6 / NAT / 防火墙 / 中转状态；支持单 Docker 镜像部署多台自建中转，走 UDP 快速通道（`7842/UDP`，被屏蔽时自动回退 `7843/TCP`），默认按延迟与丢包自动择优，也可在设置里指定首选中转并在故障时秒级无感切换。
-- **极致轻量与无打扰更新**：Windows 单 `.exe` 约 20 MB，免安装即用；支持在「设置 → 检查更新」手动更新（GitHub + CNB 国内源），平时不弹提示。
+- **极致轻量与无打扰更新**：Windows 单 `.exe` 约 23 MB，免安装即用；支持在「设置 → 检查更新」手动更新（GitHub + CNB 国内源），平时不弹提示。
 
 ---
 
@@ -32,7 +48,7 @@
 |                    | Remote Control                                          | RustDesk                                             | ToDesk / 向日葵                        |
 | ------------------ | ------------------------------------------------------- | ---------------------------------------------------- | -------------------------------------- |
 | **AI Agent / CLI** | 原生内置 `devices` / `shell` / `exec` / `cp` 与 Skill   | 无内置远程终端 / AI Skill                            | 无内置远程终端 / AI Skill              |
-| **账号**           | 不需要，本地密钥 + 连接码                               | 不需要，ID + 密码                                    | 主控 / 无人值守需注册登录              |
+| **账号**           | 不需要，本地密钥 + 连接码 / 二维码                      | 不需要，ID + 密码                                    | 主控 / 无人值守需注册登录              |
 | **形态**           | 单 `.exe` 免装即用（可选装后台服务）                    | 安装包 / 便携版（可选装后台服务）                    | 安装包 / 绿色版                        |
 | **连接与中转**     | 优先直连，公共节点仅协助打洞不转画面；打不通时走自建中转 | 优先直连，打不通时走免费公共中转或自建 `hbbs`+`hbbr` | 厂商服务器调度与中转，免费版有限制     |
 | **平台**           | Windows 10/11 被控与主控；Android 10+ 主控              | 全平台（桌面 + 移动）                                | 全平台（桌面 + 移动）                  |
@@ -41,14 +57,14 @@
 
 ## 网络连通能力
 
-| 网络环境                                | 连接方式                   |
-| --------------------------------------- | -------------------------- |
-| 同一局域网 / Wi-Fi                      | 局域网直连（1~5 ms）       |
-| 两端均有 IPv6                           | IPv6 直连                  |
-| 任一端有公网 IP                         | 直连                       |
-| 普通家用宽带 ↔ 普通家用宽带             | NAT 打洞直连               |
-| EasyTier / Tailscale 等虚拟局域网       | 经虚拟网卡直连             |
-| 两端均为严格公司 / 校园网（对称 NAT）   | **需自建中转**             |
+| 网络环境                                | 连接方式                     |
+| --------------------------------------- | ---------------------------- |
+| 同一局域网 / Wi-Fi                      | 局域网直连（1~5 ms）         |
+| 两端均有 IPv6                           | IPv6 直连                    |
+| 任一端有公网 IP                         | 直连                         |
+| 普通家用宽带 ↔ 普通家用宽带             | NAT 打洞直连                 |
+| EasyTier / Tailscale 等虚拟局域网       | 经虚拟网卡直连               |
+| 两端均为严格公司 / 校园网（对称 NAT）   | **需自建中转**               |
 | 防火墙屏蔽所有 UDP                      | **需自建中转**（自动走 TCP） |
 
 - **公网辅助连接**：默认使用 iroh 官方免费节点交换地址协助打洞，**不转发画面与键鼠**（可在「设置 → 网络与发现 → 公网辅助连接」关闭）。
@@ -63,23 +79,24 @@
 
 ## 快速上手
 
-### 1. 远程桌面
+### 1. 远程桌面与虚拟屏
 
-两台电脑运行 `remote-control.exe`：
+从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest)（或国内镜像 [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)）下载 `remote-control.exe`，在两台电脑上直接运行：
 
 - **局域网**：在「临时设备」中点 **「控制」**，对方允许后建立连接。
-- **跨网络**：对方点 **「复制本机连接码」**，主控端粘贴到顶部输入框（或直接 `Ctrl+V`）。连接码 1 小时内单次有效。
+- **跨网络**：对方点 **「复制本机连接码」**（或点右侧二维码按钮弹出二维码 / 复制分享图片），主控端粘贴到顶部输入框（或直接 `Ctrl+V`）。连接码 1 小时内单次有效。
 - **常用设备**：点临时设备上的 **「记住」** 互加为「信任设备」；在 `···` 菜单中设为 **「我的设备」** 后双击即可免确认直连。
+- **虚拟显示器与多屏拉窗**：无显示器主机可在「设置 → 虚拟显示器」或远控工具栏显示器菜单中安装并新建虚拟屏；多屏模式下可直接在显示器菜单把其它屏幕上的窗口一键拉到当前屏幕。
 
 ### 2. 用手机 / 平板控制电脑
 
-从 [Releases](https://github.com/Peteroooooooo/remote-control/releases)（或国内镜像 [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)）下载最新 `remote-control.apk` 安装（约 5.2 MB，Android 10+，arm64）。同一局域网的电脑会自动出现，点一下即可连接；跨网络时点右上角 **+** 粘贴电脑的连接码。
+从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest)（或国内镜像 [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)）下载最新 `remote-control.apk` 安装（约 7.2 MB，Android 10+，arm64）。同一局域网的电脑会自动出现，点一下即可连接；跨网络时点右上角 **+** 粘贴连接码，或直接**扫码 / 从相册选二维码图片**添加。
 
-- 连上先进入**电脑导播台**：上方显示实时桌面缩略图，下方列出正在运行的窗口卡片——点一次把窗口切到前台，再点一次全屏进入。
+- 连上先进入**电脑导播台**：顶部可切换多块屏幕，左侧显示实时桌面预览，右侧列出运行窗口卡片，底部为 macOS 风格应用 Dock——点一次把窗口切到前台，再点一次全屏进入。
 - 全屏支持笔记本式**触控板 / 直触**双模式、双指平行滚动（放大状态下同样可用）、左下角**移动摇杆**、右下角**滚轮**与**完整电脑键盘**，并带有前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开）；具体手势见 [Android 使用指南](docs/guides/android.md)。
 
 <p align="center">
-  <img src="docs/images/android-hub.jpg" width="760" alt="Android 电脑导播台" />
+  <img src="docs/images/android-hub.png" width="760" alt="Android 电脑导播台" />
 </p>
 
 ### 3. 后台服务
@@ -182,6 +199,13 @@ pause
 
 - `%~dp0` 是 `.bat` 所在的文件夹，解压到哪里都能找到 exe。
 - 第二行安装后台服务（锁屏、登录界面、UAC 弹窗时也能连），需要右键「以管理员身份运行」，且要用这台电脑平时登录的账号。不需要后台服务就删掉这一行，直接双击即可。
+
+---
+
+## 更新说明
+
+- **手动更新、无后台打扰**：电脑端与 Android 端均不会在后台弹窗催更，需要升级时在 **「设置 → 检查更新」**（或命令行运行 `remote-control update`）即可一键拉取最新版（自动尝试 GitHub 与 CNB 国内源）。
+- **大版本请各端同时升级**：协议或功能发生大版本迭代时，**新版本与旧版本不一定兼容**，请将主控端、被控端、Android 端以及自建中转镜像（`ghcr.io/peteroooooooo/rc-relay:latest`）一并更新，避免连接失败或中途断连。
 
 ---
 

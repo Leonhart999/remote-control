@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Remote Control · 交互演示</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cdefs%3E%3ClinearGradient id='b' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23B5D2F2'/%3E%3Cstop offset='1' stop-color='%237DA6D8'/%3E%3C/linearGradient%3E%3ClinearGradient id='f' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234C76AD'/%3E%3Cstop offset='1' stop-color='%232E5180'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='5' y='1' width='10' height='8.5' rx='1.6' fill='url(%23b)'/%3E%3Crect x='6' y='3.5' width='8' height='4.8' rx='0.7' fill='%23FFF' fill-opacity='0.38'/%3E%3Crect x='0.5' y='5' width='11.5' height='10' rx='1.8' fill='url(%23f)'/%3E%3Crect x='2' y='6.1' width='2.2' height='1' rx='0.5' fill='%239EC8F7'/%3E%3Crect x='1.7' y='8' width='9.1' height='5.8' rx='0.8' fill='%231F375B' fill-opacity='0.78'/%3E%3Cg shape-rendering='crispEdges'%3E%3Cpath fill='%231A2F4E' d='M10,8h1v1h-1zM10,9h2v1h-2zM10,10h1v1h-1zM12,10h1v1h-1zM10,11h1v1h-1zM13,11h1v1h-1zM10,12h1v1h-1zM15,12h1v1h-1zM10,13h1v1h-1zM12,13h1v1h-1zM14,13h2v1h-2zM10,14h2v1h-2zM13,14h1v1h-1zM15,14h1v1h-1zM14,15h2v1h-2z'/%3E%3Cpath fill='%23FFF' d='M11,10h1v1h-1zM11,11h2v1h-2zM11,12h2v1h-2zM11,13h1v1h-1zM13,13h1v1h-1zM14,14h1v1h-1z'/%3E%3Cpath fill='%23C6DEF8' d='M13,12h2v1h-2z'/%3E%3C/g%3E%3C/svg%3E">
 <style>
 /* =====================================================================
    Remote Control · 界面重设计演示（桌面端）
@@ -676,11 +677,9 @@ html[data-theme="glass-dark"] .dialog.consent { box-shadow: inset 0 0 0 1px var(
   animation: win-open .5s var(--spring-soft); }
 @keyframes win-open { from { opacity: 0; transform: scale(.92) translateY(18px); } }
 .rd-win.hidden, .term-win.hidden { display: none; }
-/* 连上那一刻：窗口描一圈彩光再收掉（一次性） */
-.rd-win .rd-glow { position: absolute; inset: 0; border-radius: inherit; z-index: 95; pointer-events: none; padding: 2px; background: var(--rainbow);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
-  animation: rd-glow 1.9s var(--ease) forwards, ang 1.9s linear; }
-@keyframes rd-glow { 0% { opacity: 0; } 18% { opacity: 1; } 70% { opacity: .9; } 100% { opacity: 0; } }
+/* 连上那一刻：真机无彩光边框 */
+.rd-win .rd-glow { display: none; }
+.rd-win.max { width: calc(100% - 16px) !important; height: calc(100% - 56px) !important; left: 8px !important; top: 8px !important; }
 
 .rd-bar { height: 34px; flex: none; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding-left: 14px; font-size: 12px; user-select: none; cursor: default; position: relative; z-index: 7;
   background: var(--rd-bar-bg, var(--bg)); border-bottom: 1px solid var(--sep); }
@@ -1123,9 +1122,11 @@ html[data-theme="aurora"] .group.devs > .row.ctl::after { background: none; box-
 .group.devs .sub.amber { color: var(--amber-text); }
 .group.devs .acts { gap: 4px; }
 .group.devs .acts button { height: 28px; font-size: 12px; padding: 0 11px; }
-/* 「…」和「控制」提示平时不占位（否则名字被挤成 St...），悬停才展开 */
+/* 「…」和「控制」提示平时不占位（否则名字被挤成 St...），悬停才展开；
+   右侧已有常驻按钮（如临时设备的「记住」）时，「…」常驻占位、仅随悬停提亮，避免按钮被顶跑 */
 .group.devs .acts button.icon { width: 28px; max-width: 0; min-width: 0; padding: 0; margin-left: -4px; overflow: hidden; opacity: 0;
-  transition: opacity .15s, background .15s, max-width .25s var(--ease), margin .25s var(--ease); }
+  transition: opacity .15s, background .15s, color .15s, max-width .25s var(--ease), margin .25s var(--ease); }
+.group.devs .acts button.icon.pin { max-width: 28px; margin-left: 0; opacity: .55; }
 .group.devs .row:hover .acts button.icon, .group.devs .row:focus-within .acts button.icon { max-width: 28px; margin-left: 0; opacity: 1; }
 /* 悬停才出现的「控制」提示：不是按钮，点整张卡片 */
 .hint7 { height: 26px; max-width: 0; padding: 0; margin-left: -4px; overflow: hidden; border-radius: 99px; display: inline-flex; align-items: center; font-size: 12px; font-weight: 650; white-space: nowrap; pointer-events: none;
@@ -1181,20 +1182,66 @@ html[data-theme="glass-light"] {
 html[data-theme^="glass"] .me .av { background: var(--av-me) !important; color: var(--text) !important; box-shadow: inset 0 0 0 1px var(--stroke); }
 html[data-theme^="glass"] .empty svg.ic { background: var(--fill); color: var(--text-2); box-shadow: none; }
 
-/* ================= 中性配色：去掉蓝色选中（两套玻璃主题） ================= */
+/* ================= 真实软件配色：天蓝主按钮 + 暖橙同意按钮 + 透明/实色回退 ================= */
 html[data-theme="glass-dark"] {
-  --btn-primary: #f2f2f4; --on-accent: #16171b;
-  --accent-tint: rgba(255,255,255,.1); --accent-tint-2: rgba(255,255,255,.16); --accent-glow: rgba(255,255,255,.22);
+  --btn-primary: linear-gradient(180deg, #3d8eea, #2b7bd6); --on-accent: #fff;
+  --accent-tint: rgba(61, 142, 234, .18); --accent-tint-2: rgba(61, 142, 234, .28); --accent-glow: rgba(61, 142, 234, .36);
+  --accent-text: #72b4ff;
   --nav-on-icon: var(--text);
-  /* 弹层：假玻璃，不做模糊 */
   --pop: rgba(40, 42, 52, .96); --pop-filter: none;
+  --solid-win: #1b1c20;
 }
 html[data-theme="glass-light"] {
-  --btn-primary: linear-gradient(180deg, #2c2d33, #1b1c20); --on-accent: #fff;
-  --accent-tint: rgba(0,0,0,.06); --accent-tint-2: rgba(0,0,0,.1); --accent-glow: rgba(0,0,0,.18);
+  --btn-primary: linear-gradient(180deg, #1f84f2, #0a70e0); --on-accent: #fff;
+  --accent-tint: rgba(10, 112, 224, .11); --accent-tint-2: rgba(10, 112, 224, .18); --accent-glow: rgba(10, 112, 224, .28);
+  --accent-text: #0a70e0;
   --nav-on-icon: var(--text);
   --pop: rgba(252, 252, 254, .97); --pop-filter: none;
+  --solid-win: #f3f4f7;
 }
+/* 卡片悬停「控制」提示胶囊保持黑白中性（与真机 lobby/ui.rs 一致） */
+html[data-theme="glass-dark"] .hint7 { background: #f2f2f4; color: #16171b; }
+html[data-theme="glass-light"] .hint7 { background: linear-gradient(180deg, #2c2d33, #1b1c20); color: #fff; }
+/* 「请求互相记住」卡片：暖橙渐变「同意」按钮 + 轻微流动暖光 */
+.group.devs .row.asking .acts button.primary {
+  background: linear-gradient(180deg, #e8931a, #cf770a); color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 6px 14px -6px rgba(232, 147, 26, .65);
+}
+.group.devs .row.asking .acts button.primary:hover { filter: brightness(1.06); }
+@keyframes ask-sway { 0%, 100% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } }
+.group.devs > .row.asking { background-size: 160% 160%; animation: ask-sway 2.8s ease-in-out infinite; }
+/* Windows 系统「透明效果」关闭时：主窗口平滑回退为干净实色底（与 theme::glass()==false 一致） */
+html.trans-off #win { background: var(--solid-win) !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+/* 嵌入 index.html 时隐藏页面自带顶栏，舞台占满视口 */
+html.embed, html.embed body { height: 100%; overflow: hidden; padding: 0; gap: 0; }
+html.embed .guide-wrap { display: none !important; }
+html.embed .stage { width: 100vw; height: 100vh; border-radius: 0; box-shadow: none; }
+/* 独立打开时的精简顶栏样式（与 index.html 保持统一） */
+.guide-wrap { gap: 0; }
+.guide-head { height: 44px; padding: 0 12px; border-radius: 14px; background: var(--guide); backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: inset 0 0 0 1px var(--stroke), inset 0 1px 0 var(--btn-rim); }
+.guide-wrap .steps, .guide-wrap .guide-tip { display: none; }
+.brand-ic-s { width: 22px; height: 22px; display: inline-grid; place-items: center; flex: none; }
+.brand-ic-s svg { width: 20px; height: 20px; display: block; }
+.sc-wrap { position: relative; }
+.sc-pop { position: absolute; top: calc(100% + 6px); right: 0; min-width: 204px; padding: 5px; border-radius: 13px; z-index: 60;
+  background: var(--pop); box-shadow: var(--sh-md), inset 0 0 0 1px var(--stroke); display: none; flex-direction: column; gap: 2px; }
+.sc-pop.open { display: flex; }
+.sc-pop button { height: 30px; border-radius: 8px; padding: 0 10px; background: transparent; box-shadow: none; justify-content: space-between; font-size: 12.5px; width: 100%; }
+.sc-pop button:hover { background: var(--fill-hover); }
+.sc-pop .sc-sep { height: 1px; background: var(--sep); margin: 4px 6px; }
+/* 本机桌面顶部受控提示条（对应 ctlbar.rs，自适应深浅色与透明开关） */
+.local-ctlbar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 25;
+  height: 34px; padding: 0 6px 0 12px; border-radius: 99px; display: inline-flex; align-items: center; gap: 9px;
+  background: rgba(24, 26, 33, .72); backdrop-filter: blur(22px) saturate(180%); color: #f5f5f7; font-size: 12.5px;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.14), 0 10px 26px -8px rgba(0,0,0,.55); }
+html[data-theme="glass-light"] .local-ctlbar { background: rgba(255, 255, 255, .74); color: #1d1d1f;
+  box-shadow: inset 0 0 0 1px rgba(0,0,0,.09), 0 10px 24px -10px rgba(0,0,0,.18); }
+html.trans-off .local-ctlbar { backdrop-filter: none; background: #22242c; }
+html[data-theme="glass-light"].trans-off .local-ctlbar { background: #f6f7fa; }
+.local-ctlbar .rdot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 3px rgba(255,69,58,.24); }
+.local-ctlbar button { height: 24px; padding: 0 10px; font-size: 12px; background: var(--red-tint); color: var(--danger); box-shadow: none; }
+.local-ctlbar button:hover { filter: brightness(1.08); }
 
 /* 侧栏选中：去掉蓝色竖条，只留中性滑块 */
 html[data-theme="glass-dark"] .nav-ind::before, html[data-theme="glass-light"] .nav-ind::before { display: none; }
@@ -1232,10 +1279,10 @@ html[data-theme="glass-dark"] .menu .it .tick, html[data-theme="glass-light"] .m
 .rd-badge .spin { width: 11px; height: 11px; border-width: 2px; border-color: rgba(255, 179, 64, .3); border-top-color: var(--amber); }
 .pdot.red { background: var(--red); box-shadow: 0 0 6px var(--red); animation: none; }
 
-/* ================= 「请求控制本机」确认框：照真机做成单独的小窗口 =================
-   实色底 + 细边 + 一层淡阴影；不压暗大厅、不挡大厅操作；倒计时并进第二行；拒绝中性灰，允许是唯一的实色按钮 */
-html[data-theme^="glass"] { --dlg-solid: #24252c; --dlg-edge: rgba(255, 255, 255, .1); --allow-bg: #f2f2f4; --allow-tx: #16171b; }
-html[data-theme="glass-light"] { --dlg-solid: #fbfbfc; --dlg-edge: rgba(0, 0, 0, .12); --allow-bg: #1f1f1f; --allow-tx: #fff; }
+/* ================= 「请求控制本机」确认框：照真机 consent.rs =================
+   实色底 + 细边；拒绝为警戒红，允许为天蓝色（与 consent.rs:162-186 一致） */
+html[data-theme^="glass"] { --dlg-solid: #24252c; --dlg-edge: rgba(255, 255, 255, .1); --allow-bg: #3484e0; --allow-tx: #fff; --deny-bg: #47282c; --deny-edge: #78383f; --deny-tx: #ff6b63; }
+html[data-theme="glass-light"] { --dlg-solid: #fbfbfc; --dlg-edge: rgba(0, 0, 0, .12); --allow-bg: #167be8; --allow-tx: #fff; --deny-bg: #fdebec; --deny-edge: #f2b8bc; --deny-tx: #d92d20; }
 .veil.consent-veil { background: none; backdrop-filter: none; pointer-events: none; animation: none; }
 .veil.consent-veil .dialog.consent { pointer-events: auto; }
 .dialog.consent { width: 440px; padding: 20px 22px 18px; border-radius: 12px; background: var(--dlg-solid) !important; backdrop-filter: none;
@@ -1249,10 +1296,10 @@ html[data-theme="glass-light"] .dialog.consent { box-shadow: 0 0 0 1px var(--dlg
 .dialog.consent .cap { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--sep); }
 .dialog.consent .btns { margin-top: 18px; gap: 8px; }
 .dialog.consent .btns button { height: 30px; min-width: 76px; padding: 0 14px; border-radius: 7px; font-size: 13px; font-weight: 600; box-shadow: none !important; filter: none !important; text-shadow: none; }
-.dialog.consent .btns button.danger-solid { background: var(--fill-hover); color: var(--text); }
-.dialog.consent .btns button.danger-solid:hover { background: var(--fill-hover); filter: brightness(1.15) !important; }
+.dialog.consent .btns button.danger-solid { background: var(--deny-bg); color: var(--deny-tx); box-shadow: inset 0 0 0 1px var(--deny-edge) !important; }
+.dialog.consent .btns button.danger-solid:hover { filter: brightness(1.08) !important; }
 .dialog.consent .btns button.primary { background: var(--allow-bg); color: var(--allow-tx); }
-.dialog.consent .btns button.primary:hover { filter: brightness(.94) !important; }
+.dialog.consent .btns button.primary:hover { filter: brightness(1.06) !important; }
 .dialog.consent.peek { animation: consent-peek .5s ease-out; }
 @keyframes consent-peek { 30% { transform: scale(1.025); } }
 /* 大厅里的提示：一行安静的卡片，小黄点 + 「查看」，点了把确认框提到最前 */
@@ -1419,22 +1466,22 @@ html[data-theme="glass-dark"] .qr-pop {
 <body>
 <div class="guide-wrap">
   <div class="guide-head">
-    <span class="brand">Remote Control</span>
-    <span class="badge-pill" id="badge-demo">交互演示</span>
+    <span class="brand"><span class="brand-ic-s"><svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ds-b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B5D2F2"/><stop offset="1" stop-color="#7DA6D8"/></linearGradient><linearGradient id="ds-f" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4C76AD"/><stop offset="1" stop-color="#2E5180"/></linearGradient></defs><rect x="8" y="2" width="15" height="12" rx="2.4" fill="url(#ds-b)"/><rect x="9.3" y="5.3" width="12.4" height="7.4" rx="1.1" fill="#FFF" fill-opacity="0.38"/><rect x="1" y="8" width="16.5" height="14" rx="2.6" fill="url(#ds-f)"/><rect x="2.9" y="9.5" width="2.6" height="1.3" rx="0.55" fill="#9EC8F7"/><rect x="2.5" y="11.8" width="13.5" height="8.7" rx="1.2" fill="#1F375B" fill-opacity="0.82"/><g shape-rendering="crispEdges"><path fill="#1A2F4E" d="M15,10h1v1h-1zM15,11h2v1h-2zM15,12h1v1h-1zM17,12h1v1h-1zM15,13h1v1h-1zM18,13h1v1h-1zM15,14h1v1h-1zM19,14h1v1h-1zM15,15h1v1h-1zM20,15h1v1h-1zM15,16h1v1h-1zM21,16h1v1h-1zM15,17h1v1h-1zM22,17h1v1h-1zM15,18h1v1h-1zM20,18h3v1h-3zM15,19h1v1h-1zM17,19h1v1h-1zM20,19h1v1h-1zM15,20h2v1h-2zM18,20h1v1h-1zM21,20h1v1h-1zM18,21h1v1h-1zM21,21h1v1h-1zM19,22h2v1h-2z"/><path fill="#FFF" d="M16,12h1v1h-1zM16,13h2v1h-2zM16,14h3v1h-3zM16,15h4v1h-4zM16,16h5v1h-5zM16,17h3v1h-3zM16,18h3v1h-3zM16,19h1v1h-1zM18,19h1v1h-1zM19,20h1v1h-1zM19,21h1v1h-1z"/><path fill="#C6DEF8" d="M19,17h3v1h-3zM19,18h1v1h-1zM19,19h1v1h-1zM20,20h1v1h-1zM20,21h1v1h-1z"/></g></svg></span>Remote Control</span>
     <div class="theme-seg" id="demo-seg"><span class="on" data-d="pc">电脑</span><span data-d="phone" onclick="goDemo('phone')">手机</span></div>
-    <div class="theme-seg" id="theme-seg"></div>
     <div class="grow"></div>
-    <button onclick="simulateIncoming()" id="btn-incoming">模拟他人连入本机</button>
-    <button onclick="simAskIn()" id="btn-askin" style="height:28px;font-size:12px">模拟请求记住</button>
-    <button onclick="simDrop()" id="btn-drop" style="height:28px;font-size:12px">模拟断线</button>
-    <button onclick="toggleEmptyMode()" id="btn-empty">查看 0 设备空状态</button>
-    <button onclick="reset()" id="btn-reset">重置演示</button>
+    <div class="sc-wrap">
+      <button id="btn-sc" onclick="toggleScMenu(event)">模拟场景 ▾</button>
+      <div class="sc-pop" id="sc-pop"></div>
+    </div>
+    <button onclick="reset()" id="btn-reset">重置</button>
+    <div class="theme-seg" id="theme-seg"></div>
     <button class="lang-btn" id="btn-lang" onclick="toggleLang()" title="Switch language / 切换语言"><span data-l="zh">中文</span><span data-l="en">EN</span></button>
   </div>
   <div class="steps" id="steps"></div>
   <div class="guide-tip" id="guide-tip"></div>
 </div>
 <div class="stage" id="stage">
+  <div id="local-ctlbar-slot"></div>
   <div class="desk-icons" id="desk-icons"></div>
   <div class="win" id="win"></div>
   <div id="overlay"></div>
@@ -1972,7 +2019,7 @@ function npHtml() {
 const EX_FILES = () => ({
   home: [['desktop', 'folder'], ['downloads', 'folder'], ['documents', 'folder'], ['pictures', 'folder'], ['music', 'folder'], ['videos', 'folder']],
   desktop: [['README.md', 'txt', '2026/11/30 21:10', 2], ['Windows PowerShell', 'lnk', '2026/11/02 09:12', 2]],
-  downloads: [['remote-control.exe', 'exe', '2026/11/30 23:30', 14281], ['RemoteControl-0.5.6.zip', 'zip', '2026/11/30 23:28', 6120], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
+  downloads: [['remote-control.exe', 'exe', '2026/12/02 18:30', 23540], ['RemoteControl-1.0.0.zip', 'zip', '2026/12/02 18:28', 23120], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
   documents: [['Projects', 'folder', '2026/11/28 19:40'], ['会议纪要.txt', 'txt', '2026/11/26 10:15', 4], ['budget-2027.txt', 'txt', '2026/11/20 16:42', 3]],
   pictures: [['Screenshots', 'folder', '2026/11/30 20:01'], ['wallpaper.png', 'png', '2026/11/12 12:30', 2480], ['team.png', 'png', '2026/10/03 18:22', 1910]],
   music: [], videos: [], bin: [],
@@ -2119,8 +2166,19 @@ function osHtml(cur, primary) {
 /* ---------- 电脑 / 手机演示切换 ----------
    放在 index.html 里时：通知外层切换显示，主题两边同步。
    单独打开时：直接跳到另一个文件，带上当前主题。 */
-const EMBED = window.parent !== window;
+const EMBED = window.parent !== window || new URLSearchParams(location.search).get('embed') === '1';
+if (EMBED) document.documentElement.classList.add('embed');
 const curThemeId = () => document.documentElement.dataset.theme;
+function notifyHostState() {
+  if (!EMBED) return;
+  try {
+    parent.postMessage({
+      rc: 'state',
+      empty: savedDevsForEmpty !== null,
+      transOff: !!(typeof ui !== 'undefined' && ui?.transOff),
+    }, '*');
+  } catch {}
+}
 function goDemo(to) {
   const curLang = typeof lang !== 'undefined' ? lang : undefined;
   if (EMBED) parent.postMessage({ rc: 'switch', to, theme: curThemeId(), lang: curLang }, '*');
@@ -2131,7 +2189,63 @@ function goDemo(to) {
     location.href = (to === 'phone' ? 'android.html' : 'desktop.html') + '?' + p.toString();
   }
 }
+let scMenuOpen = false;
+function renderScMenu() {
+  const pop = document.getElementById('sc-pop');
+  const btn = document.getElementById('btn-sc');
+  if (!pop || !btn) return;
+  const zh = typeof lang === 'undefined' || lang === 'zh';
+  btn.textContent = zh ? '模拟场景 ▾' : 'Scenarios ▾';
+  pop.classList.toggle('open', scMenuOpen);
+  if (!scMenuOpen) return;
+  const emptyOn = savedDevsForEmpty !== null;
+  const transOff = !!(typeof ui !== 'undefined' && ui?.transOff);
+  pop.innerHTML = [
+    `<button onclick="scMenuOpen=false;renderScMenu();simulateIncoming()"><span>${zh ? '模拟他人连入本机' : 'Simulate Incoming Control'}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();simAskIn()"><span>${zh ? '模拟请求记住' : 'Simulate Remember Request'}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();simDrop()"><span>${zh ? '模拟断线重连' : 'Simulate Disconnect'}</span></button>`,
+    `<div class="sc-sep"></div>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();toggleWinTransparency()"><span>${zh ? '模拟关闭系统透明效果' : 'Simulate Transparency Off'}</span><span>${transOff ? '✓' : ''}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();toggleEmptyMode()"><span>${zh ? '0 设备空状态' : 'Empty State (0 Devices)'}</span><span>${emptyOn ? '✓' : ''}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();copySamplePeerCode()"><span>${zh ? '复制测试连接码' : 'Copy Sample Code'}</span></button>`,
+  ].join('');
+}
+function toggleScMenu(ev) {
+  ev.stopPropagation();
+  scMenuOpen = !scMenuOpen;
+  renderScMenu();
+}
+function toggleWinTransparency() {
+  ui.transOff = !ui.transOff;
+  if (ui.transOff) S.set.hideTransTip = false;
+  document.documentElement.classList.toggle('trans-off', !!ui.transOff);
+  render();
+  renderOverlay();
+  notifyHostState();
+  const zh = lang === 'zh';
+  toast(ui.transOff
+    ? (zh ? '已模拟关闭 Windows「透明效果」，主窗口回退为实色并显示引导' : 'Simulated Windows "Transparency effects" off: solid surface + guidance shown')
+    : (zh ? '已开启 Windows「透明效果」，所有窗口实时恢复毛玻璃' : 'Windows "Transparency effects" enabled — switched back to glass live'),
+    ui.transOff ? 'info' : 'ok');
+}
+function openWinTransSettings() {
+  ui.transOff = false;
+  document.documentElement.classList.remove('trans-off');
+  render();
+  renderOverlay();
+  notifyHostState();
+  toast(lang === 'zh'
+    ? '已跳转至 Windows「辅助功能 → 视觉效果」并开启透明效果（演示已实时恢复毛玻璃）'
+    : 'Opened Windows Accessibility → Visual effects & enabled Transparency effects (live glass restored)', 'ok');
+}
+function dismissWinTransTip() {
+  S.set.hideTransTip = true;
+  render();
+}
 if (EMBED) {
+  document.addEventListener('pointerdown', () => {
+    try { parent.postMessage({ rc: 'close-menu' }, '*'); } catch {}
+  });
   window.addEventListener('message', e => {
     const m = e.data;
     if (e.source !== parent || !m) return;
@@ -2144,6 +2258,15 @@ if (EMBED) {
     }
     if (m.rc === 'lang' && (m.lang === 'zh' || m.lang === 'en') && typeof lang !== 'undefined' && m.lang !== lang) {
       applyLang(m.lang, true);
+    }
+    if (m.rc === 'action') {
+      if (m.action === 'incoming') simulateIncoming();
+      else if (m.action === 'askin') simAskIn();
+      else if (m.action === 'drop') simDrop();
+      else if (m.action === 'trans') toggleWinTransparency();
+      else if (m.action === 'empty') toggleEmptyMode();
+      else if (m.action === 'copy-sample') copySamplePeerCode();
+      else if (m.action === 'reset') reset();
     }
   });
 }
@@ -2199,15 +2322,24 @@ const SVG = {
 };
 const ic = (k, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 16 16">${SVG[k] || ''}</svg>`;
 
+let appIconSeq = 0;
 function appIconSvg() {
+  const n = ++appIconSeq;
   return `<svg class="app-icon" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
-    <defs><linearGradient id="rc-ig" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563C9"/><stop offset="1" stop-color="#153B80"/></linearGradient></defs>
-    <rect x="6" y="1" width="10" height="8" rx="1.5" fill="#7DB8FF"/>
-    <rect x="0" y="5" width="12" height="10" rx="1.5" fill="url(#rc-ig)"/>
-    <rect x="1" y="7" width="10" height="7" rx="0.5" fill="#0B1A36"/>
-    <rect x="2" y="6" width="2" height="1" fill="#7DB8FF"/>
-    <path fill="#0B1A36" d="M10 4h1v1h-1zM9 5h1v1h-1zM11 5h1v1h-1zM9 6h1v1h-1zM12 6h1v1h-1zM9 7h1v1h-1zM13 7h1v1h-1zM9 8h1v1h-1zM14 8h1v1h-1zM9 9h1v1h-1zM12 9h2v1h-2zM9 10h1v1h-1zM11 10h1v1h-1zM10 11h1v1h-1z"/>
-    <path fill="#FFFFFF" d="M10 5h1v1h-1zM10 6h2v1h-2zM10 7h3v1h-3zM10 8h4v1h-4zM10 9h2v1h-2zM10 10h1v1h-1z"/>
+    <defs>
+      <linearGradient id="rc-ib-${n}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B5D2F2"/><stop offset="1" stop-color="#7DA6D8"/></linearGradient>
+      <linearGradient id="rc-if-${n}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4C76AD"/><stop offset="1" stop-color="#2E5180"/></linearGradient>
+    </defs>
+    <rect x="5" y="1" width="10" height="8.5" rx="1.6" fill="url(#rc-ib-${n})"/>
+    <rect x="6" y="3.5" width="8" height="4.8" rx="0.7" fill="#FFFFFF" fill-opacity="0.38"/>
+    <rect x="0.5" y="5" width="11.5" height="10" rx="1.8" fill="url(#rc-if-${n})"/>
+    <rect x="2" y="6.1" width="2.2" height="1" rx="0.5" fill="#9EC8F7"/>
+    <rect x="1.7" y="8" width="9.1" height="5.8" rx="0.8" fill="#1F375B" fill-opacity="0.78"/>
+    <g shape-rendering="crispEdges">
+      <path fill="#1A2F4E" d="M10,8h1v1h-1zM10,9h2v1h-2zM10,10h1v1h-1zM12,10h1v1h-1zM10,11h1v1h-1zM13,11h1v1h-1zM10,12h1v1h-1zM15,12h1v1h-1zM10,13h1v1h-1zM12,13h1v1h-1zM14,13h2v1h-2zM10,14h2v1h-2zM13,14h1v1h-1zM15,14h1v1h-1zM14,15h2v1h-2z"/>
+      <path fill="#FFFFFF" d="M11,10h1v1h-1zM11,11h2v1h-2zM11,12h2v1h-2zM11,13h1v1h-1zM13,13h1v1h-1zM14,14h1v1h-1z"/>
+      <path fill="#C6DEF8" d="M13,12h2v1h-2z"/>
+    </g>
   </svg>`;
 }
 
@@ -2872,9 +3004,10 @@ function applyLangChrome() {
   if (btnAsk) btnAsk.textContent = lang === 'zh' ? '模拟请求记住' : 'Simulate Remember Request';
   const btnDrop = document.getElementById('btn-drop');
   if (btnDrop) btnDrop.textContent = lang === 'zh' ? '模拟断线' : 'Simulate Drop';
-  document.querySelectorAll('#demo-seg [data-d]').forEach(x => x.textContent = x.dataset.d === 'pc' ? (lang === 'zh' ? '电脑' : 'PC') : (lang === 'zh' ? '手机' : 'Phone'));
+  document.querySelectorAll('#demo-seg [data-d]').forEach(x => x.textContent = x.dataset.d === 'pc' ? (lang === 'zh' ? '电脑' : 'Desktop') : (lang === 'zh' ? '手机' : 'Android'));
   const btnRst = document.getElementById('btn-reset');
-  if (btnRst) btnRst.textContent = t('btnReset');
+  if (btnRst) btnRst.textContent = lang === 'zh' ? '重置' : 'Reset';
+  renderScMenu();
   const langBtn = document.getElementById('btn-lang');
   if (langBtn) {
     langBtn.querySelectorAll('span[data-l]').forEach(sp => {
@@ -2962,7 +3095,7 @@ function reset() {
       { host: 'relay-a.example.com:7843', state: 'home', rtt: 42 },
       { host: 'relay-b.example.com:7843', state: 'on', rtt: 58 },
     ],
-    set: { public: true, lan: true, svc: 'none', boot: true, lock: true, awake: false, skills: 'outdated', langPref: initLangPref(), themePref: initThemePref() },
+    set: { public: true, lan: true, svc: 'none', boot: true, lock: true, awake: false, skills: 'outdated', langPref: initLangPref(), themePref: initThemePref(), hideTransTip: false },
     net: { fw: false, priv: false },
     codes: [],
     closed: false,
@@ -2974,7 +3107,7 @@ function reset() {
       { id: 'laptop', nameKey: 'laptop', customName: false, name: '', icon: 'laptop', kind: 'mine', online: true, ms: 9, conn: 'direct' },
       { id: 'phone', nameKey: 'phone', customName: false, name: '', icon: 'phone', kind: 'mine', online: true, ms: 12, conn: 'direct', phone: true },
       { id: 'desk', nameKey: 'desk', customName: false, name: '', icon: 'desktop', kind: 'trusted', online: true, ms: 3, conn: 'direct' },
-      { id: 'server', nameKey: 'server', customName: false, name: '', icon: 'server', kind: 'mine', online: true, ms: 4, conn: 'direct' },
+      { id: 'server', nameKey: 'server', customName: false, name: '', icon: 'desktop', kind: 'mine', online: true, ms: 4, conn: 'direct' },
       { id: 'office', nameKey: 'office', customName: false, name: '', icon: 'desktop', kind: 'trusted', online: false, unreach: true },
       { id: 'study', nameKey: 'study', customName: false, name: '', icon: 'laptop', kind: 'temp', viaKey: 'lan', online: true, ms: 1, conn: 'direct' },
     ],
@@ -2982,13 +3115,15 @@ function reset() {
   menu = null; modal = null; copied = 0; why = null; renaming = null; remote = null; term = null;
   Object.assign(shell, { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, deskSel: null });
   vdResetState();
-  ui = { adding: false, busy: null, saved: 0, probing: false, vdHelp: false, vdAdding: false, vdDraft: null, net: null, upd: 'idle' };
+  ui = { adding: false, busy: null, saved: 0, probing: false, vdHelp: false, vdAdding: false, vdDraft: null, net: null, upd: 'idle', transOff: false };
+  document.documentElement.classList.remove('trans-off');
   stepIdx = initPage === 'settings' ? 2 : 0;
   activePulse = null;
   doneSteps = new Set();
   document.querySelectorAll('#win .toast').forEach(t => t.remove());
   render();
   renderOverlay();
+  notifyHostState();
 }
 
 const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -3004,6 +3139,7 @@ function toggleEmptyMode() {
     savedDevsForEmpty = null;
   }
   render();
+  notifyHostState();
 }
 
 function copySamplePeerCode() {
@@ -3740,7 +3876,7 @@ function genRcCode() {
   return 'rc1' + body;
 }
 function ensureActiveQrCode() {
-  const existing = S.codes.find(c => !c.hidden && c.str);
+  const existing = [...S.codes].reverse().find(c => !c.hidden && c.str);
   if (existing) return existing;
   const now = new Date();
   const obj = { n: ++codeSeq, time: fmtTime(now), at: now.getTime(), str: genRcCode() };
@@ -3748,6 +3884,7 @@ function ensureActiveQrCode() {
   return obj;
 }
 function copyCode() {
+  if (Date.now() - copied < 2000) return;
   copied = Date.now();
   const now = new Date();
   const obj = { n: ++codeSeq, time: fmtTime(now), at: now.getTime(), str: genRcCode() };
@@ -3925,7 +4062,7 @@ function pasteCode(text) {
     toast(t('toastSelfCode'), 'warn');
     return;
   }
-  if (!/^rc1-[A-Za-z0-9_-]{8,}$/.test(v)) {
+  if (!/^rc1-?[A-Za-z0-9_-]{8,}$/.test(v)) {
     clearInput();
     toast(/^rc1/i.test(v) ? t('toastCodeBad') : t('toastNotCode'), 'warn');
     return;
@@ -4139,18 +4276,29 @@ function addRelay() {
 }
 
 /* ---------- Menu (auto-flip using actual rendered height) ---------- */
-function openMenu(ev, id) {
+function openMenu(ev, id, atCursor) {
+  ev.preventDefault?.();
   ev.stopPropagation();
-  if (menu && menu.id === id) { menu = null; renderMenu(); return; }
-  const r = ev.currentTarget.getBoundingClientRect();
+  if (!atCursor && menu && menu.id === id) { menu = null; renderMenu(); return; }
   const w = document.getElementById('win').getBoundingClientRect();
-  menu = {
-    id,
-    rightRef: r.right - w.left,
-    topRef: r.top - w.top,
-    botRef: r.bottom - w.top,
-    winH: w.height,
-  };
+  if (atCursor) {
+    menu = {
+      id,
+      rightRef: Math.min(w.width - 12, ev.clientX - w.left + 210),
+      topRef: ev.clientY - w.top,
+      botRef: ev.clientY - w.top,
+      winH: w.height,
+    };
+  } else {
+    const r = ev.currentTarget.getBoundingClientRect();
+    menu = {
+      id,
+      rightRef: r.right - w.left,
+      topRef: r.top - w.top,
+      botRef: r.bottom - w.top,
+      winH: w.height,
+    };
+  }
   renderMenu();
 }
 function renderMenu() {
@@ -4161,8 +4309,7 @@ function renderMenu() {
   if (!d) { menu = null; layer.innerHTML = ''; return; }
   const it = (icon, label, fn, cls = '', extra = '') =>
     `<div class="it ${cls}" onclick="event.stopPropagation();menu=null;renderMenu();${fn}">${icon ? ic(icon) : '<span style="width:15px"></span>'}<span>${label}</span>${extra}</div>`;
-  let h = S.controlling === d.id ? it('close', t('disconnect'), 'disconnect()', 'danger') + '<div class="sep"></div>' : '';
-  h += d.phone ? '' : it('term', t('menuTerminal'), d.online ? `openTerm('${d.id}')` : '', d.online ? '' : 'dis');
+  let h = d.phone ? '' : it('term', t('menuTerminal'), d.online ? `openTerm('${d.id}')` : '', d.online ? '' : 'dis');
   if (d.kind !== 'temp') {
     h += it('rename', t('menuRename'), `startRename('${d.id}')`);
     h += `<div class="sep"></div><div class="mhead">${t('menuWhenCtrl')}</div>`;
@@ -4171,7 +4318,7 @@ function renderMenu() {
         d.kind === k ? `<span class="tick">${ic('check')}</span>` : '');
     }
   }
-  h += `<div class="sep"></div>` + it('del', t('menuRemove'), `askDelete('${d.id}')`, 'danger');
+  h += (h ? `<div class="sep"></div>` : '') + it('del', t('menuRemove'), `askDelete('${d.id}')`, 'danger');
   layer.innerHTML = `<div class="menu" style="left:${Math.max(12, menu.rightRef - 210)}px;top:${menu.botRef + 4}px" onclick="event.stopPropagation()">${h}</div>`;
   const mEl = layer.firstElementChild;
   if (mEl) {
@@ -4184,9 +4331,14 @@ function renderMenu() {
     }
   }
 }
-document.addEventListener('click', () => { if (menu) { menu = null; renderMenu(); } if (qrPop) { qrPop = null; render(); } });
+document.addEventListener('click', () => {
+  if (scMenuOpen) { scMenuOpen = false; renderScMenu(); }
+  if (menu) { menu = null; renderMenu(); }
+  if (qrPop) { qrPop = null; render(); }
+});
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
+  if (scMenuOpen) { scMenuOpen = false; renderScMenu(); return; }
   if (term) { term = null; renderOverlay(); return; }
   if (remote?.pop) { remote.pop = null; renderOverlay(); rdBarArm(); return; }
   if (remote?.vmenu) { remote.vmenu = null; if (!remote.noDisplay) remote.draft = null; renderOverlay(); rdBarArm(); return; }
@@ -4198,6 +4350,11 @@ document.addEventListener('keydown', e => {
     modal = null;
     render();
     if (cb) cb();
+    return;
+  }
+  if (S.page === 'settings' && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+    S.page = 'devices';
+    render();
   }
 });
 
@@ -4224,13 +4381,11 @@ function rowHtml(d) {
   if (d.retrying) sub = `<span class="spin"></span>${t('connecting')}`;
   if (ctl && (remote?.drop === 'lost' || remote?.drop === 'fail')) { sub = `${remote.drop === 'lost' ? '<span class="spin"></span>' : ''}${dropText()}`; subCls = 'amber'; }
 
-  if (ctl) {
-    acts += `<span class="hint7">${lang === 'zh' ? '切回' : 'Switch to'}</span>`;
-  } else if (d.waiting) {
+  if (d.waiting) {
     acts += `<button class="ghost" onclick="event.stopPropagation();cancelWait('${d.id}')">${t('cancel')}</button>`;
-  } else if (d.unreach) {
+  } else if (!ctl && d.unreach) {
     acts += `<span class="hint7">${t('details')}</span>`;
-  } else if (!d.phone && d.online && !d.retrying) {
+  } else if (!ctl && !d.phone && d.online && !d.retrying) {
     acts += `<span class="hint7">${t('control')}</span>`;
   }
 
@@ -4240,10 +4395,13 @@ function rowHtml(d) {
     : `<span>${esc(dName)}</span>`;
 
   const dot = ctl ? 'ctl' : d.online ? 'on' : d.unreach ? 'amber' : '';
-  let h = `<div class="row ${activePulse === 'row-' + d.id ? 'pulse' : ''} ${ctl ? 'ctl' : ''} ${d.waiting ? 'waiting' : ''} ${d.ask === 'in' ? 'asking' : ''}" data-id="${d.id}" data-tap="${ctl ? 'back' : d.waiting || d.retrying || d.req === 'out' || d.ask === 'in' ? '' : d.unreach ? 'why' : d.online && !d.phone ? 'ctl' : ''}" onclick="cardTap('${d.id}')">
+  const hideMore = d.ask === 'in' || d.req === 'out' || d.waiting;
+  const pinMore = !hideMore && d.kind === 'temp';
+  const moreBtn = hideMore ? '' : `<button class="icon${pinMore ? ' pin' : ''}" title="${esc(t('more'))}" onclick="openMenu(event,'${d.id}')">${ic('more')}</button>`;
+  let h = `<div class="row ${activePulse === 'row-' + d.id ? 'pulse' : ''} ${ctl ? 'ctl' : ''} ${d.waiting ? 'waiting' : ''} ${d.ask === 'in' ? 'asking' : ''}" data-id="${d.id}" data-tap="${ctl || d.waiting || d.retrying || d.req === 'out' || d.ask === 'in' ? '' : d.unreach ? 'why' : d.online && !d.phone ? 'ctl' : ''}" onclick="cardTap('${d.id}')" oncontextmenu="openMenu(event,'${d.id}',true)">
     <div class="av ${d.kind}">${ic(d.icon)}<span class="dot ${dot}"></span></div>
     <div class="txt"><div class="nm">${name}</div><div class="sub ${subCls}">${sub}</div></div>
-    <div class="acts" ondblclick="event.stopPropagation()">${acts}<button class="icon" title="${esc(t('more'))}" onclick="openMenu(event,'${d.id}')">${ic('more')}</button></div>
+    <div class="acts" ondblclick="event.stopPropagation()">${acts}${moreBtn}</div>
   </div>`;
 
   if (why === d.id && d.unreach) {
@@ -4267,12 +4425,17 @@ function devicesHtml() {
   }
   let banner = '';
   if (S.hostedById) {
-    banner = `<div class="banner red">${ic('desktop')}<div class="grow">${t('bannerHosted', devNameById(S.hostedById, 'desk'))}</div>
+    banner += `<div class="banner red">${ic('desktop')}<div class="grow">${t('bannerHosted', devNameById(S.hostedById, 'desk'))}</div>
       <button class="danger" onclick="stopHosting()">${t('disconnect')}</button></div>`;
   } else if (S.incoming) {
-    banner = `<div class="banner quiet"><span class="pdot amber"></span><div class="grow">${t('bannerIncoming', devNameById(S.incoming.whoId, 'desk'))}</div><button class="ghost" onclick="consentPeek()">${lang === 'zh' ? '查看' : 'Show'}</button></div>`;
+    banner += `<div class="banner quiet"><span class="pdot amber"></span><div class="grow">${t('bannerIncoming', devNameById(S.incoming.whoId, 'desk'))}</div><button class="ghost" onclick="consentPeek()">${lang === 'zh' ? '查看' : 'Show'}</button></div>`;
   } else if (ui.busy) {
-    banner = `<div class="banner blue"><span class="spin big"></span><div class="grow">${t(ui.busy === 'install' ? 'busyInstall' : 'busyUninstall')}</div></div>`;
+    banner += `<div class="banner blue"><span class="spin big"></span><div class="grow">${t(ui.busy === 'install' ? 'busyInstall' : 'busyUninstall')}</div></div>`;
+  }
+  if (ui.transOff && !S.set.hideTransTip && !S.hostedById) {
+    banner += `<div class="banner blue">${ic('theme')}<div class="grow">${lang === 'zh' ? '开启 Windows「透明效果」可体验毛玻璃界面' : 'Turn on Windows "Transparency effects" for the translucent glass look'}</div>
+      <button class="ghost" onclick="dismissWinTransTip()">${lang === 'zh' ? '不再提示' : 'Dismiss'}</button>
+      <button class="primary" onclick="openWinTransSettings()">${lang === 'zh' ? '去开启' : 'Open Settings'}</button></div>`;
   }
   const isCopied = Date.now() - copied < 2000;
   const codes = S.codes.filter(c => !c.hidden);
@@ -4327,6 +4490,7 @@ function settingsHtml() {
       `<button class="${st.langPref === p ? 'on' : ''}" onclick="setLangPref('${p}')">${t(k)}</button>`).join('')}</div>`)}
     ${item('theme', t('theme'), t('themeDesc'), `<div class="seg">${[['light', 'themeLight'], ['dark', 'themeDark'], ['auto', 'themeAuto']].map(([p, k]) =>
       `<button class="${st.themePref === p ? 'on' : ''}" onclick="setThemePref('${p}')">${t(k)}</button>`).join('')}</div>`)}
+    ${ui.transOff ? item('info', lang === 'zh' ? '透明效果未开启' : 'Transparency Effects Off', lang === 'zh' ? 'Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃' : 'Windows "Transparency effects" is off, showing a solid surface; turning it on switches to glass live', `<button onclick="openWinTransSettings()">${lang === 'zh' ? '打开系统设置' : 'Open Settings'}</button>`) : ''}
   </div></div>`;
   h += `<div class="sec" id="sec-net"><div class="sh"><b>${t('secNet')}</b></div><div class="group">
     ${item('globe', t('publicRelay'), t('publicRelayDesc'), sw('public'))}
@@ -4396,7 +4560,7 @@ function settingsHtml() {
   const updRight = upd === 'checking' ? `<button disabled>${t('checkingShort')}</button>`
     : `<button onclick="checkUpdate()">${t(upd === 'latest' ? 'recheck' : 'checkUpd')}</button>`;
   h += `<div class="sec"><div class="sh"><b>${t('secAbout')}</b></div><div class="group">
-    ${item('info', 'Remote Control v0.5.6', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
+    ${item('info', 'Remote Control v1.0.0', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
   </div></div>`;
   return h;
 }
@@ -4506,6 +4670,12 @@ function render() {
 
   renderMenu();
   renderQrPop();
+  const ctlSlot = document.getElementById('local-ctlbar-slot');
+  if (ctlSlot) {
+    ctlSlot.innerHTML = S.hostedById
+      ? `<div class="local-ctlbar"><span class="rdot"></span><span>${t('bannerHosted', devNameById(S.hostedById, 'desk'))}</span><button onclick="stopHosting()">${t('disconnect')}</button></div>`
+      : '';
+  }
 
   const mv = modalView(modal);
   const modalLayer = w.querySelector('.modal-layer');
@@ -4995,8 +5165,7 @@ function rdPopHtml() {
     const kv = (a, b) => `<div class="kv"><span>${a}</span><span>${b}</span></div>`;
     const r0 = S.relays.find(r => r.state === 'home' && !r.hidden) || S.relays.find(r => !r.hidden);
     const ms = remote.ms, enc = 7, dec = 5;
-    body = `<div class="mh">${t('tipStats')}</div>`
-      + kv(t('stFrame'), `${sp.w}×${sp.h} · ${sp.fps} ${t('fpsUnit')}`)
+    body = kv(t('stFrame'), `${sp.w}×${sp.h} · ${sp.fps} ${t('fpsUnit')}`)
       + kv(t('stPath'), remote.pathKey === 'direct' ? `${t('pathDirect')} · P2P` : t('viaRelay', r0 ? shortHost(r0.host) : '—'))
       + kv(t('stLat'), `${enc + ms + dec} ms`)
       + kv(t('stBreak'), `${enc} + ${ms} + ${dec} ms`)
@@ -5004,8 +5173,7 @@ function rdPopHtml() {
       + kv(t('stDrop'), '0');
   } else if (k === 'quality') {
     const q = remote.q, A = t('qAuto');
-    body = `<div class="mh">${t('tipQuality')}</div>`
-      + row(t('qRes'), chips(q, 'rdQ', 'res', [['auto', A], ['native', t('qNative')], ['1440p', '1440p'], ['1080p', '1080p'], ['720p', '720p']]))
+    body = row(t('qRes'), chips(q, 'rdQ', 'res', [['auto', A], ['native', t('qNative')], ['1440p', '1440p'], ['1080p', '1080p'], ['720p', '720p']]))
       + row(t('qFps'), chips(q, 'rdQ', 'fps', [['auto', A], ['30', '30'], ['60', '60'], ['120', '120'], ['144', '144']]))
       + row(t('qRate'), chips(q, 'rdQ', 'rate', [['auto', A], ['5M', '5M'], ['10M', '10M'], ['20M', '20M'], ['40M', '40M'], ['80M', '80M']]))
       + row(t('qText'), chips({ sharp: String(!!q.sharp) }, 'rdQ', 'sharp', [['false', t('qStd')], ['true', t('qSharp')]]))
@@ -5018,8 +5186,7 @@ function rdPopHtml() {
     const a = remote.au;
     const slider = (k, lb, v) => `<div class="vd-row ${v ? '' : 'zero'} ${k === 'hvol' && !v ? 'muted' : ''}"><span class="vd-lb">${lb}</span><input type="range" name="rd-${k}" min="0" max="100" value="${v}"
           oninput="rdVol('${k}',+this.value,this)" onchange="renderOverlay()"><span class="vol">${v}%</span></div>`;
-    body = `<div class="mh">${t('tipAudioMenu')}</div>`
-      + row(t('aRemote'), chips({ on: String(!!a.on) }, 'rdA', 'on', [['true', t('aOn')], ['false', t('aMutedChip')]]))
+    body = row(t('aRemote'), chips({ on: String(!!a.on) }, 'rdA', 'on', [['true', t('aOn')], ['false', t('aMutedChip')]]))
       + slider('vol', t('aVol'), a.on ? a.vol : 0)
       + slider('hvol', t('aSpk'), a.hvol)
       + row(t('aQ'), chips(a, 'rdA', 'q', [['std', t('aStd')], ['lossless', t('aLossless')]]))
@@ -5054,7 +5221,7 @@ function renderOverlay() {
     const tb = (id, icon, tip, js, cls = '', extra = '') =>
       `<button class="tb ${cls}" ${id ? `id="${id}"` : ''} title="${esc(tip)}" onclick="${js}" ${extra}>${icon}</button>`;
     parts.push(`<div class="overlay-modal rd-modal ${full ? 'full' : ''}" onclick="if(event.target===this)disconnect()">
-      <div class="rd-win ${full ? 'full' : ''} ${shell.viewerMin ? 'hidden' : ''}">
+      <div class="rd-win ${full ? 'full' : ''} ${remote.max && !full ? 'max' : ''} ${shell.viewerMin ? 'hidden' : ''}">
         <div class="rd-bar ${full && remote.barHide ? 'hide' : ''}" data-drag="viewer" onmouseenter="rdBarShow()" onmouseleave="rdBarArm()">
           <b class="rd-name">${esc(rName)}</b>
           <div class="rd-tools">
@@ -5068,10 +5235,13 @@ function renderOverlay() {
             <span class="rd-sep"></span>
             <button class="rd-disc" onclick="disconnect()">${t('disconnect')}</button>
           </div>
-          <div class="caps"><span onclick="deskMin('viewer')">${ic('min')}</span><span onclick="rdFull()">${ic('max')}</span><span class="x" onclick="disconnect()">${ic('close')}</span></div>
+          <div class="caps"><span onclick="deskMin('viewer')">${ic('min')}</span><span onclick="remote.max=!remote.max;renderOverlay()">${ic('max')}</span><span class="x" onclick="disconnect()">${ic('close')}</span></div>
         </div>
         ${full ? '<div class="rd-hot" onmouseenter="rdBarShow();rdBarArm()"></div>' : ''}
-        ${vdScreenHtml(rName, rToast)}
+        <div class="rd-body-wrap" style="position:relative;flex:1;display:flex;min-height:0">
+          ${vdScreenHtml(rName, rToast)}
+          ${(remote.pop || remote.vmenu) ? `<div style="position:absolute;inset:0;z-index:6" onclick="event.stopPropagation();remote.pop=null;remote.vmenu=null;if(!remote.noDisplay)remote.draft=null;renderOverlay();rdBarArm()"></div>` : ''}
+        </div>
         ${vdMenuHtml()}${rdPopHtml()}
       </div>
     </div>`);

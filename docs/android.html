@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Remote Control · 安卓端交互演示</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cdefs%3E%3ClinearGradient id='b' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23B5D2F2'/%3E%3Cstop offset='1' stop-color='%237DA6D8'/%3E%3C/linearGradient%3E%3ClinearGradient id='f' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234C76AD'/%3E%3Cstop offset='1' stop-color='%232E5180'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='5' y='1' width='10' height='8.5' rx='1.6' fill='url(%23b)'/%3E%3Crect x='6' y='3.5' width='8' height='4.8' rx='0.7' fill='%23FFF' fill-opacity='0.38'/%3E%3Crect x='0.5' y='5' width='11.5' height='10' rx='1.8' fill='url(%23f)'/%3E%3Crect x='2' y='6.1' width='2.2' height='1' rx='0.5' fill='%239EC8F7'/%3E%3Crect x='1.7' y='8' width='9.1' height='5.8' rx='0.8' fill='%231F375B' fill-opacity='0.78'/%3E%3Cg shape-rendering='crispEdges'%3E%3Cpath fill='%231A2F4E' d='M10,8h1v1h-1zM10,9h2v1h-2zM10,10h1v1h-1zM12,10h1v1h-1zM10,11h1v1h-1zM13,11h1v1h-1zM10,12h1v1h-1zM15,12h1v1h-1zM10,13h1v1h-1zM12,13h1v1h-1zM14,13h2v1h-2zM10,14h2v1h-2zM13,14h1v1h-1zM15,14h1v1h-1zM14,15h2v1h-2z'/%3E%3Cpath fill='%23FFF' d='M11,10h1v1h-1zM11,11h2v1h-2zM11,12h2v1h-2zM11,13h1v1h-1zM13,13h1v1h-1zM14,14h1v1h-1z'/%3E%3Cpath fill='%23C6DEF8' d='M13,12h2v1h-2z'/%3E%3C/g%3E%3C/svg%3E">
 <style>
 @property --ang { syntax: '<angle>'; initial-value: 0deg; inherits: false; }
 :root {
@@ -95,23 +96,36 @@ html[data-theme="glass-dark"] {
   --r-group: 22px; --r-sheet: 30px;
 }
 
-/* ================= 演示外壳控制条（不属于 App） ================= */
-.top { width: min(1340px, 100%); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.top .brand { font-weight: 700; font-size: 14.5px; display: flex; align-items: center; gap: 8px; }
-.top .brand-ic { width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center; background: var(--primary); color: var(--on-primary); }
-.top .brand-ic svg { width: 14px; height: 14px; }
-.top .badge { font-size: 11px; padding: 3px 9px; border-radius: 99px; background: var(--accent-tint); color: var(--accent-tx); font-weight: 650; }
+/* ================= 演示外壳控制条（与 index.html / desktop.html 统一） ================= */
+html.embed, html.embed body { height: 100%; overflow: hidden; padding: 12px 16px; gap: 0; }
+html.embed .top, html.embed .tip { display: none !important; }
+html.embed .stage { align-items: center; }
+.top { width: min(1340px, 100%); height: 44px; padding: 0 12px; border-radius: 14px; display: flex; flex-wrap: nowrap; align-items: center; gap: 8px;
+  background: var(--glass); backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: inset 0 0 0 1px var(--page-stroke), inset 0 1px 0 rgba(255,255,255,.16); }
+.top .brand { font-weight: 660; font-size: 13.5px; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.top .brand-ic { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(145deg, #3d8eea, #226fd0); color: #fff; display: grid; place-items: center; }
+.top .brand-ic svg { width: 13px; height: 13px; display: block; }
 .top .grow { flex: 1; }
 .pseg { display: inline-flex; position: relative; padding: 3px; gap: 2px; border-radius: 99px; background: var(--page-fill); box-shadow: inset 0 0 0 1px var(--page-stroke); }
-.pseg span { position: relative; z-index: 1; height: 26px; padding: 0 11px; border-radius: 99px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; opacity: .66; white-space: nowrap; transition: opacity .2s; }
+.pseg span { position: relative; z-index: 1; height: 25px; padding: 0 11px; border-radius: 99px; display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; opacity: .66; white-space: nowrap; transition: opacity .2s; }
 .pseg span:hover, .pseg span.on { opacity: 1; }
-.pseg span.on { font-weight: 650; }
-.pseg i.d { width: 10px; height: 10px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(127,127,127,.5); }
-.pbtn { height: 30px; padding: 0 12px; border: 0; border-radius: 99px; font: inherit; font-size: 12px; font-weight: 600; color: inherit; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
-  background: var(--page-fill); box-shadow: inset 0 0 0 1px var(--page-stroke); transition: transform .35s var(--spring), opacity .2s; }
-.pbtn:active { transform: scale(.93); transition-duration: .08s; }
-.tip { width: min(1340px, 100%); font-size: 12.5px; opacity: .78; display: block; padding: 0 4px; line-height: 1.55; }
-.tip b { opacity: 1; font-weight: 650; }
+.pseg span.on { font-weight: 640; }
+.pseg i.d { width: 9px; height: 9px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(127,127,127,.5); }
+.pbtn { height: 30px; padding: 0 11px; border: 0; border-radius: 99px; font: inherit; font-size: 12px; font-weight: 580; color: inherit; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
+  background: var(--page-fill); box-shadow: inset 0 0 0 1px var(--page-stroke); transition: transform .35s var(--spring), background .15s; white-space: nowrap; }
+.pbtn:hover { background: var(--seg-thumb); }
+.pbtn:active { transform: scale(.94); transition-duration: .08s; }
+.sc-wrap { position: relative; }
+.sc-pop { position: absolute; top: calc(100% + 6px); right: 0; min-width: 196px; padding: 5px; border-radius: 13px; z-index: 80;
+  background: var(--sheet); backdrop-filter: blur(24px) saturate(180%); box-shadow: 0 16px 38px -10px rgba(0,0,0,.45), inset 0 0 0 1px var(--page-stroke);
+  display: none; flex-direction: column; gap: 2px; }
+.sc-pop.open { display: flex; }
+.sc-pop button { height: 30px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--label); font: 520 12.5px/1 inherit;
+  cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px; white-space: nowrap; }
+.sc-pop button:hover { background: var(--page-fill); }
+.sc-pop .sc-sep { height: 1px; background: var(--sep); margin: 4px 6px; }
+.tip { display: none; }
 .thumb { position: absolute; z-index: 0; top: 3px; left: 0; height: calc(100% - 6px); border-radius: 99px; background: var(--seg-thumb); pointer-events: none;
   box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 2px 8px rgba(0,0,0,.14); }
 
@@ -299,7 +313,12 @@ html[data-theme="glass-dark"] .sw.on, .glass.dk .sw.on { background: linear-grad
 .row:active { background: var(--grouped-hi); transform: none !important; }
 .device:not(.portrait) .group:not(.flat) > .row:active { transform: scale(.985) !important; }
 .row.offline-row { opacity: .66; }
-.row.asking { background: linear-gradient(115deg, var(--ask-a), var(--ask-b) 55%, var(--ask-c)); }
+@keyframes ask-pulse { 0%, 100% { filter: brightness(1); } 50% { filter: brightness(1.06); } }
+.row.asking { background: linear-gradient(115deg, var(--ask-a), var(--ask-b) 55%, var(--ask-c)); animation: ask-pulse 2.4s ease-in-out infinite; }
+.row.asking::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: var(--warn); }
+.rn-wrap { display: inline-flex; align-items: center; gap: 5px; width: 100%; }
+.rn-x { width: 20px; height: 20px; border-radius: 50%; border: 0; background: var(--field); color: var(--label2); display: inline-grid; place-items: center; cursor: pointer; flex: none; font-size: 11px; }
+.rn-x:hover { color: var(--label); }
 
 /* 精致苹果设备图标 + 互信微徽章 */
 .row .ico {
@@ -551,9 +570,10 @@ html[data-theme="glass-light"] .tv { box-shadow: 0 14px 34px -16px rgba(20, 32, 
 .dock .t:hover .ap { transform: translateY(-4px) scale(1.06); }
 .dock .t:active .ap { transform: scale(.89); transition-duration: .07s; }
 .dock .t .ap svg { width: 100%; height: 100%; }
-.dock .t i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .28; transition: opacity .25s, transform .25s; }
-.dock .t.sel i { opacity: .95; transform: scale(1.25); }
+.dock .t i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .28; transition: opacity .25s; }
+.dock .t.sel i { opacity: .95; }
 .dock .t.all .ap { background: linear-gradient(160deg, #434752, #252730); color: #fff; }
+html[data-theme="glass-light"] .dock .t.all .ap { background: linear-gradient(160deg, #ffffff, #e9edf5); color: #1c1d22; box-shadow: inset 0 0 0 .8px rgba(15,23,42,.10), 0 4px 12px -4px rgba(15,23,42,.20); }
 .dock .t.all .ap svg { width: 20px; height: 20px; }
 .dock .dv { width: 1px; align-self: stretch; margin: 6px 2px 10px; background: currentColor; opacity: .16; }
 .dock.compact { padding: 7px 8px 5px; border-radius: 21px; gap: 6px; }
@@ -571,7 +591,7 @@ html[data-theme="glass-light"] .tv { box-shadow: 0 14px 34px -16px rgba(20, 32, 
 .cursor { position: absolute; z-index: 50; width: 22px; height: 22px; pointer-events: none; transform-origin: 0 0; filter: drop-shadow(0 1px 2px rgba(0,0,0,.55)); display: block; }
 #curwrap { pointer-events: none; }
 .ripple { position: absolute; z-index: 51; width: 42px; height: 42px; margin: -21px 0 0 -21px; border-radius: 50%; pointer-events: none; background: radial-gradient(circle, rgba(255,255,255,.55), rgba(255,255,255,.14) 60%, transparent 70%); animation: rip .42s var(--ease-out) forwards; }
-.ripple.r { background: radial-gradient(circle, rgba(255,255,255,.65), rgba(255,255,255,.15) 60%, transparent 70%); }
+.ripple.r { background: transparent; box-shadow: inset 0 0 0 2.5px #ffd60a, 0 0 10px rgba(255, 214, 10, .45); }
 @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
 
 .cap {
@@ -1161,17 +1181,16 @@ html[data-theme="glass-dark"] .scan-hero {
 </head>
 <body>
 <div class="top">
-  <span class="brand"><span class="brand-ic"><svg class="i" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8.5 21h7M12 17v4M9.5 10.5l2 2 3.5-4"/></svg></span><span id="top-brand-txt">Remote Control · 安卓端</span></span>
-  <span class="badge" id="top-badge">交互演示</span>
+  <span class="brand"><span class="brand-ic"><svg class="i" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8.5 21h7M12 17v4M9.5 10.5l2 2 3.5-4"/></svg></span><span id="top-brand-txt">Remote Control</span></span>
   <div class="pseg" id="demo-seg" data-glide="demo"></div>
-  <div class="pseg" id="theme-seg" data-glide="theme"></div>
   <div class="pseg" id="form-seg" data-glide="form"></div>
   <span class="grow"></span>
-  <button class="pbtn" id="btn-wx" onclick="demoWechatShare()">模拟微信分享图</button>
-  <button class="pbtn" id="btn-ask" onclick="demoAsk()">模拟请求记住</button>
-  <button class="pbtn" id="btn-drop" onclick="demoDrop()">模拟断线</button>
-  <button class="pbtn" id="btn-back" onclick="sysBack()">◁ 系统返回</button>
+  <div class="sc-wrap">
+    <button class="pbtn" id="btn-sc" onclick="toggleScMenu(event)">模拟场景 ▾</button>
+    <div class="sc-pop" id="sc-pop"></div>
+  </div>
   <button class="pbtn" id="btn-reset" onclick="demoReset()">重置</button>
+  <div class="pseg" id="theme-seg" data-glide="theme"></div>
   <div class="pseg" id="lang-seg" data-glide="lang"></div>
 </div>
 <div class="tip" id="tip"></div>
@@ -1873,17 +1892,17 @@ const I18N_A = {
     refuse: '拒绝', agree: '同意', cancel: '取消', retry: '重试', remember: '记住',
     trustTitle: '已记住',
     // Add & Scanner
-    addTitle: '添加电脑或中转', scanHeroTitle: '扫一扫连接', scanHeroSub: '对准电脑屏幕二维码，或选微信发来的图',
+    addTitle: '添加电脑或中转', scanHeroTitle: '扫一扫连接', scanHeroSub: '对准电脑屏幕二维码，或从相册选择图片',
     addOr: '或粘贴文字连接码 / 中转码', addPh: '粘贴 rc1… 连接码或 rcr1… 中转码',
     pasteClip: '从剪贴板粘贴', addBtn: '添加',
-    pickTitle: '选择含二维码的图片', pickTagPc: '电脑', pickPcTitle: '微信发来的码', pickPcSub: '工作室台式机',
+    pickTitle: '选择含二维码的图片', pickTagPc: '电脑', pickPcTitle: '连接二维码图', pickPcSub: '工作室台式机',
     pickTagRelay: '中转', pickRelayTitle: '自建中转码', pickTagOther: '无关', pickOtherTitle: '普通二维码', pickOtherSub: '测试错误提示',
     pickNote: '使用 Android 原生 Photo Picker · 无需申请相册或存储权限',
     scanTitle: '扫一扫', scanClose: '关闭', scanTorch: '手电筒',
     scanAlign: '对准电脑上的连接二维码（也支持中转码）',
     scanDeskTitle: 'Remote Control · 书房台式机', scanDeskLbl: 'rc1Self…zB3tR · 1 小时有效',
     scanSimBtn: '▶ 模拟对准电脑扫到码', scanAlbum: '相册选图', scanPaste: '手动粘贴码',
-    scanOkDef: '识别成功 · 正在连接…', scanBadDef: '这不是 Remote Control 连接码',
+    scanOkDef: '识别成功 · 正在添加…', scanBadDef: '这不是 Remote Control 连接码',
     scanBadCam: '这不是 Remote Control 连接码，请重新对准', scanBadImg: '图片中不是有效的 Remote Control 二维码',
     // Settings
     secThisDevice: '本机', devName: '设备名称', savedTick: '✓ 已保存',
@@ -1909,7 +1928,7 @@ const I18N_A = {
     // Hub & Fullscreen
     back: '返回', rotate: '切换横竖屏',
     stConn: '连接中…', stConsent: '等待电脑允许…', stPaused: '等待直连恢复…', stDown: '已断开', stWaitDirect: '等待直连',
-    monMain: '主屏 1', monSub: '屏幕 2', monUltra: '带鱼屏', monVirt: n => `虚拟屏 ${n}`,
+    monMain: '主屏 1', monSub: '屏幕 2', monUltra: '屏幕 3', monVirt: n => `虚拟屏 ${n}`,
     closeVd: '关闭虚拟屏', newVd: '新建虚拟屏',
     drvInstalling: '正在远程安装虚拟屏驱动…', drvInstallingSub: '安装需要管理员权限，请稍候',
     drvFailed: '虚拟屏驱动安装失败：需要管理员权限', drvRetry: '重试安装',
@@ -1932,15 +1951,15 @@ const I18N_A = {
     vdDrvBusy: '正在对方电脑上安装虚拟屏驱动…', vdDrvBusySub: '安装需要管理员权限，请稍候',
     vdDrvFail: '安装失败：需要管理员权限', vdDrvMissing: '对方尚未安装虚拟屏驱动，是否远程安装？',
     vdNoDispTitle: '对方没有显示器', vdNoDispSub: '新建一块虚拟屏即可开始控制',
-    vdTitle: '新建虚拟屏', vdModeAuto: '自动', vdModeCustom: '自定义',
+    vdTitle: '新建虚拟屏', vdModeAuto: '自动适配手机', vdModeCustom: '自定义',
     vdAutoDesc: '按本机横屏规格自动匹配<b>2400 × 1080 · 120 Hz</b>',
     vdResLab: '分辨率', vdHzLab: '刷新率 (Hz)', vdCreate: '创建',
-    vdErrRange: '范围：长边 640–5120，短边 480–2160，刷新率 60–240 Hz（支持竖屏与 32:9 超宽屏）',
+    vdErrRange: '范围：长边 1280–3840，短边 720–2160，刷新率 60–240 Hz',
     vdLimit: '虚拟屏已达上限（最多 4 块）', vdDrvReady: '虚拟屏驱动已装好',
     vdCreated: (n, w, h, hz) => `已新建虚拟屏 ${n}（${w}×${h} · ${hz} Hz）`,
     vdClosed: m => `已关闭${m}`,
-    tagAuto: '自动', tagPort: '竖屏', tagUltra: '超宽', tagWide: '带鱼', tagTemp: '临时',
-    mRename: '重命名', mRecheck: '重新检测', mForget: '忘记这台电脑', mRemove: '从列表移除',
+    tagAuto: '自动', tagPort: '临时', tagUltra: '临时', tagWide: '临时', tagTemp: '临时',
+    mRename: '重命名', mRemember: '记住这台电脑', mCancelReq: '取消记住请求', mRecheck: '重新检测连接', mForget: '忘记此电脑', mRemove: '从列表移除',
     tRenamed: n => `已改名为「${n}」，只在这台手机上显示`,
     tScanDone: '局域网扫描完成', tOfflineTap: '这台电脑离线；开机并打开 Remote Control 后会自动出现',
     tRechecking: '正在重新检测连接…', tCanConnect: n => `「${n}」已可以连接`,
@@ -1990,7 +2009,7 @@ const I18N_A = {
     scanAlign: 'Align desktop connection or relay QR code in frame',
     scanDeskTitle: 'Remote Control · Study Desktop', scanDeskLbl: 'rc1Self…zB3tR · Valid 1 hr',
     scanSimBtn: '▶ Simulate Scanning Desktop QR', scanAlbum: 'Photos', scanPaste: 'Paste Code',
-    scanOkDef: 'Recognized · connecting…', scanBadDef: 'Not a Remote Control QR code',
+    scanOkDef: 'Recognized · adding…', scanBadDef: 'Not a Remote Control QR code',
     scanBadCam: 'Not a Remote Control QR code — realign', scanBadImg: 'No valid Remote Control QR code found in image',
     secThisDevice: 'This Device', devName: 'Device Name', savedTick: '✓ Saved',
     devNameFoot: 'Name shown on computers; leave blank to use phone model',
@@ -2014,7 +2033,7 @@ const I18N_A = {
     updDemoToast: 'Demo: this opens the system package installer',
     back: 'Back', rotate: 'Rotate',
     stConn: 'Connecting…', stConsent: 'Waiting for desktop approval…', stPaused: 'Reconnecting direct…', stDown: 'Disconnected', stWaitDirect: 'Trying direct',
-    monMain: 'Main 1', monSub: 'Display 2', monUltra: 'Ultrawide', monVirt: n => `Virtual ${n}`,
+    monMain: 'Primary 1', monSub: 'Display 2', monUltra: 'Display 3', monVirt: n => `Virtual ${n}`,
     closeVd: 'Close virtual display', newVd: 'New virtual display',
     drvInstalling: 'Installing virtual display driver…', drvInstallingSub: 'Administrator rights required; please wait',
     drvFailed: 'Driver installation failed: admin required', drvRetry: 'Retry Install',
@@ -2039,12 +2058,12 @@ const I18N_A = {
     vdTitle: 'New Virtual Display', vdModeAuto: 'Match Phone', vdModeCustom: 'Custom',
     vdAutoDesc: 'Matches phone landscape spec: <b>2400 × 1080 · 120 Hz</b>',
     vdResLab: 'Resolution', vdHzLab: 'Refresh Rate (Hz)', vdCreate: 'Create',
-    vdErrRange: 'Range: long 640–5120, short 480–2160, 60–240 Hz (portrait & 32:9 supported)',
+    vdErrRange: 'Range: long 1280–3840, short 720–2160, 60–240 Hz',
     vdLimit: 'Max 4 virtual displays reached', vdDrvReady: 'Virtual display driver installed',
     vdCreated: (n, w, h, hz) => `Created Virtual ${n} (${w}×${h} · ${hz} Hz)`,
     vdClosed: m => `Closed ${m}`,
-    tagAuto: 'Auto', tagPort: 'Portrait', tagUltra: 'Superwide', tagWide: 'Wide', tagTemp: 'Temp',
-    mRename: 'Rename', mRecheck: 'Retry Connection', mForget: 'Forget Computer', mRemove: 'Remove',
+    tagAuto: 'Auto', tagPort: 'Temp', tagUltra: 'Temp', tagWide: 'Temp', tagTemp: 'Temp',
+    mRename: 'Rename', mRemember: 'Remember this PC', mCancelReq: 'Cancel request', mRecheck: 'Recheck connection', mForget: 'Forget this PC', mRemove: 'Remove from list',
     tRenamed: n => `Renamed to "${n}" on this phone only`,
     tScanDone: 'LAN scan complete', tOfflineTap: 'Computer is offline; it appears automatically when online',
     tRechecking: 'Rechecking connection…', tCanConnect: n => `"${n}" is ready to connect`,
@@ -2143,13 +2162,12 @@ function rowHtml(d) {
   } else {
     if (v.on && !d.remembered) right += `<button class="pill xs tint lp" onclick="event.stopPropagation();requestRemember('${d.id}')">${t('remember')}</button>`;
     right += `<div class="ib sm lp ic" onclick="event.stopPropagation();openDevMenu(event,'${d.id}')">${ic('more')}</div>`;
-    if (v.on || d.state === 'checking') right += ic('chev', 'chev');
   }
   const showTrust = d.remembered && d.state !== 'offline' && d.state !== 'asking';
   return `<div class="row lp ${v.row || ''} ${d.enter ? 'enter' : ''}" data-k="row-${d.id}-${d.enter || 0}" onclick="if(A.renaming!=='${d.id}')rowTap('${d.id}')" oncontextmenu="event.preventDefault();openDevMenu(event,'${d.id}')">
     <div class="ico ${v.ico}">${devIc(d.form)}${showTrust ? trustBadge() : ''}</div>
     <div class="tx">
-      <div class="nm">${A.renaming === d.id ? `<input class="rn" id="rn-in" value="${esc(nm)}" onclick="event.stopPropagation()" onkeydown="if(event.key==='Enter')this.blur();if(event.key==='Escape'){A.renaming=null;render()}" onblur="endRename('${d.id}',this.value)" spellcheck="false" autocomplete="off">` : esc(nm)}</div>
+      <div class="nm">${A.renaming === d.id ? `<span class="rn-wrap" onclick="event.stopPropagation()"><input class="rn" id="rn-in" value="${esc(nm)}" onkeydown="if(event.key==='Enter')this.blur();if(event.key==='Escape'){A.renaming=null;render()}" onblur="endRename('${d.id}',this.value)" spellcheck="false" autocomplete="off"><button class="rn-x" onmousedown="event.preventDefault()" onclick="A.renaming=null;render()">✕</button></span>` : esc(nm)}</div>
       <div class="sub ${v.w ? 'w' : ''} ${v.err ? 'err' : ''}">${v.dot ? `<span class="dot ${v.dot}"></span>` : ''}${esc(v.sub)}</div>
     </div>
     <div class="r">${right}</div>
@@ -2169,9 +2187,9 @@ function devicesHtml(anim) {
     </div>
     <div class="scroll" id="dev-scroll" data-sk="dev"><div class="list">
       <div class="ptr ${A.scanning ? 'on' : ''}" id="ptr">${A.scanning ? spin() + t('scanningLan') : t('pullRefresh')}</div>
-      <div class="sh"><span>${t('available')}</span><small>${t('countUnit', on.length)}</small></div>
-      <div class="group">${on.length ? on.map(rowHtml).join('') : `<div class="empty-card"><span class="dot a br"></span>${t('emptyScanning')}</div>`}</div>
-      ${off.length ? `<div class="sh"><span>${t('offline')}</span><small>${t('countUnit', off.length)}</small></div><div class="group muted">${off.map(rowHtml).join('')}</div>` : ''}
+      ${A.devices.length === 0
+        ? `<div class="sh"><span>${t('available')}</span><small>${t('countUnit', 0)}</small></div><div class="group"><div class="empty-card"><span class="dot a br"></span>${t('emptyScanning')}</div></div>`
+        : `${on.length ? `<div class="sh"><span>${t('available')}</span><small>${t('countUnit', on.length)}</small></div><div class="group">${on.map(rowHtml).join('')}</div>` : ''}${off.length ? `<div class="sh"><span>${t('offline')}</span><small>${t('countUnit', off.length)}</small></div><div class="group muted">${off.map(rowHtml).join('')}</div>` : ''}`}
       <div class="foot">${t('homeFoot')}</div>
     </div></div>
   </div>`;
@@ -2590,8 +2608,8 @@ function kbarHtml() {
   </div>`;
 }
 
-/* ============ 新建虚拟屏（功能 100% 保持原版） ============ */
-const VD_RES = ['1920×1080', '2560×1440', '2560×1600', '3440×1440', '5120×1440', '1600×1200', '1080×1920', '1440×2560', '1440×3440'], VD_HZ = [60, 90, 120, 144, 165, 240];
+/* ============ 新建虚拟屏（对齐真机 5 个预设与范围） ============ */
+const VD_RES = ['1920×1080', '2560×1440', '2560×1600', '3440×1440', '3840×2160'], VD_HZ = [60, 90, 120, 144, 165, 240];
 function vdHtml() {
   const v = A.vd, c = C, nod = !c.mons.length, drv = c.dev.driver;
   let drvBlock = '';
@@ -2606,8 +2624,8 @@ function vdHtml() {
     ${drvBlock}
     ${drv === 'ok' ? `<div class="seg" data-glide="vd-mode"><i class="thumb"></i><span class="${v.mode === 'auto' ? 'on' : ''}" onclick="A.vd.mode='auto';A.vd.err='';render()">${t('vdModeAuto')}</span><span class="${v.mode === 'custom' ? 'on' : ''}" onclick="A.vd.mode='custom';render()">${t('vdModeCustom')}</span></div>
     ${v.mode === 'auto' ? `<div class="auto">${t('vdAutoDesc')}</div>` : custom}
-    <div class="err">${esc(v.err || '')}</div>` : ''}
-    <div class="two"><button class="pill big lp" onclick="closeVd()">${t('cancel')}</button><button class="pill big acc lp" ${drv === 'ok' ? '' : 'disabled style="opacity:.45"'} onclick="createVd()">${t('vdCreate')}</button></div>
+    <div class="err">${esc(v.err || '')}</div>
+    <div class="two"><button class="pill big lp" onclick="closeVd()">${t('cancel')}</button><button class="pill big acc lp" onclick="createVd()">${t('vdCreate')}</button></div>` : ''}
   </div></div>`;
 }
 
@@ -2633,10 +2651,17 @@ function devMenuHtml() {
   const d = A.devices.find(x => x.id === m.id);
   if (!d) return '';
   const it = (icon, label, fn, cls = '') => `<div class="dm-it lp ${cls}" onclick="event.stopPropagation();${fn}">${ic(icon)}<span>${label}</span></div>`;
+  const canRecheck = d.state === 'offline' || d.state === 'unreach' || d.state === 'refused';
+  const canRem = d.state === 'online' && !d.remembered;
+  const canCancel = d.state === 'sent';
+  const canRemove = d.remembered || canRecheck;
+  let rows = 1;
   let h = it('pencil', t('mRename'), `closeDevMenu();startRename('${d.id}')`);
-  if (d.state === 'offline' || d.state === 'unreach' || d.state === 'refused') h += it('refresh', t('mRecheck'), `closeDevMenu();recheck('${d.id}')`);
-  h += '<div class="dm-sep"></div>' + it('trash', d.remembered ? t('mForget') : t('mRemove'), `closeDevMenu();forget('${d.id}')`, 'red');
-  const W = 196, H = 44 * (d.state === 'offline' || d.state === 'unreach' || d.state === 'refused' ? 3 : 2) + 21;
+  if (canRem) { h += it('plus', t('mRemember'), `closeDevMenu();requestRemember('${d.id}')`); rows++; }
+  if (canCancel) { h += it('x', t('mCancelReq'), `closeDevMenu();cancelReq('${d.id}')`); rows++; }
+  if (canRecheck) { h += it('refresh', t('mRecheck'), `closeDevMenu();recheck('${d.id}')`); rows++; }
+  if (canRemove) { h += '<div class="dm-sep"></div>' + it('trash', d.remembered ? t('mForget') : t('mRemove'), `closeDevMenu();forget('${d.id}')`, 'red'); rows++; }
+  const W = 196, H = 44 * rows + (canRemove ? 21 : 12);
   let x = m.fromBtn ? m.ax - W : m.ax, y = m.ay;
   x = Math.max(10, Math.min(x, m.w - W - 10));
   const up = y + H > m.h - 20;
@@ -2656,18 +2681,18 @@ function endRename(id, v) {
   else render();
 }
 
-/* ============ 状态与渲染引擎（逻辑 100% 对齐原版） ============ */
+/* ============ 状态与渲染引擎（与桌面端统一主题顺序及真机配置） ============ */
 const THEMES = [
-  { id: 'glass-light', k: 'themeLightL', dot: '#f2f3f6' },
   { id: 'glass-dark', k: 'themeDarkL', dot: '#1b1c22' },
+  { id: 'glass-light', k: 'themeLightL', dot: '#f2f3f6' },
 ];
 const FORMS = [['portrait', 'formPortrait'], ['landscape', 'formLandscape'], ['fold', 'formFold'], ['tablet', 'formTablet']];
 const T = {};
-let A, C, tmr = [];
+let A, C, tmr = [], savedDevsForEmpty = null;
 const later = (ms, fn) => { const id = setTimeout(fn, ms); tmr.push(id); return id; };
 const M1 = () => ({ titleKey: 'monMain', title: '主屏 1', w: 2560, h: 1440, hz: 165, short: '1440p' });
 const M2 = () => ({ titleKey: 'monSub', title: '屏幕 2', w: 1440, h: 2560, hz: 60, short: '1440p' });
-const M3 = () => ({ titleKey: 'monUltra', title: '带鱼屏', w: 3440, h: 1440, hz: 144, short: '21:9' });
+const M3 = () => ({ titleKey: 'monUltra', title: '屏幕 3', w: 3440, h: 1440, hz: 144, short: '1440p' });
 const WINS0 = () => [
   { id: 'w1', app: 'code', kind: 'code', title: 'session.rs — remote-control', mon: 0 },
   { id: 'w2', app: 'chrome', kind: 'gh', title: 'demo/remote-control · GitHub', mon: 0 },
@@ -2682,20 +2707,21 @@ const WINS0 = () => [
 const DEVICES0 = () => [
   { id: 'study', nameKey: 'dStudy', name: '书房台式机', form: 'desktop', state: 'online', path: 'direct', ms: 6, remembered: true, driver: 'ok', mons: 3 },
   { id: 'tp', nameKey: 'dTp', name: 'ThinkPad 笔记本', form: 'laptop', state: 'online', path: 'relay', ms: 38, remembered: false, driver: 'ok', mons: 1 },
-  { id: 'mini', nameKey: 'dMini', name: '客厅小主机', form: 'mini', state: 'online', path: 'public', ms: 14, remembered: true, driver: 'none', mons: 0 },
-  { id: 'ws', nameKey: 'dWs', name: '工作站 WS-02', form: 'tower', state: 'unreach', path: 'relay', ms: 52, remembered: true, driver: 'ok', mons: 1 },
+  { id: 'mini', nameKey: 'dMini', name: '客厅小主机', form: 'desktop', state: 'online', path: 'public', ms: 14, remembered: true, driver: 'none', mons: 0 },
+  { id: 'ws', nameKey: 'dWs', name: '工作站 WS-02', form: 'desktop', state: 'unreach', path: 'relay', ms: 52, remembered: true, driver: 'ok', mons: 1 },
   { id: 'home', nameKey: 'dHome', name: '爸妈的电脑', form: 'desktop', state: 'offline', remembered: true },
   { id: 'old', nameKey: 'dOld', name: '旧笔记本', form: 'laptop', state: 'offline', remembered: false },
 ];
 function initState() {
   tmr.forEach(clearTimeout); tmr = [];
+  savedDevsForEmpty = null;
   A = {
     form: A ? A.form : 'portrait', qrEntry: A ? A.qrEntry : 'sheet', layer: 'devices', anim: 'in-fwd', sheet: null, scanner: null, settings: false, toast: null, prompt: null, vd: null, pop: null,
     scanning: false, devStuck: false, sweepKey: 0,
     relays: ['relay-sg.example.com', 'relay-hk.example.com'], devices: DEVICES0(), hubBackAt: 0, selfName: '',
     set: { name: '', saved: 0, relay: '', net: { st: 'idle', pct: 0, open: false }, upd: { st: 'idle', pct: 0 } },
     full: { mode: 'pad', zoom: 1, px: 0, py: 0, menu: false, kb: false, pckb: false, ime: false, idle: false, hud: false, cx: 640, cy: 360 },
-    q: { res: 'auto', fps: 'auto', br: 'auto', aq: 'std', ch: 'stereo', relayOnly: false, back: 80, spkr: 60, backOff: false, spkrOff: false, backNz: 80, spkrNz: 60 },
+    q: { res: 'auto', fps: 'auto', br: 'auto', aq: 'std', ch: 'stereo', relayOnly: false, back: 100, spkr: 100, backOff: false, spkrOff: false, backNz: 100, spkrNz: 100 },
     mods: { Shift: 0, Ctrl: 0, Alt: 0, Win: 0 }, caps: false, draft: '', ctx: null, scroll: { code: 0 },
   };
   C = null;
@@ -2934,8 +2960,9 @@ function cardTap(id) {
 function pinApp(k) { if (!k || C.pin === k) C.pin = null; else { C.pin = k; A.pop = { app: k, t: Date.now() }; A.resetCards = true; } render(); }
 function pickMon(i) { C.cur = i; const t = topWin(); C.sel = t ? t.id : null; A.ctx = null; A.sweepKey = Date.now(); render(); }
 function closeMon(i) { const m = C.mons[i]; C.mons.splice(i, 1); if (C.cur >= C.mons.length || C.cur === i) C.cur = 0; toast(t('vdClosed', monTitle(m))); }
-function rotate() { A.form = { portrait: 'landscape', landscape: 'portrait', fold: 'fold-l', 'fold-l': 'fold', tablet: 'tablet-p', 'tablet-p': 'tablet' }[A.form]; fitDevice(); render(); renderTopSegs(); }
+function rotate() { A.form = { portrait: 'landscape', landscape: 'portrait', fold: 'fold-l', 'fold-l': 'fold', tablet: 'tablet-p', 'tablet-p': 'tablet' }[A.form]; fitDevice(); render(); renderTopSegs(); notifyHostState(); }
 function demoAsk() {
+  if (savedDevsForEmpty !== null) { A.devices = savedDevsForEmpty; savedDevsForEmpty = null; notifyHostState(); }
   if (A.layer === 'devices') {
     let d = A.devices.find(x => !x.remembered && x.state === 'online');
     if (!d) { d = A.devices.find(x => !x.remembered) || A.devices[0]; d.path = 'relay'; d.ms = 61; d.remembered = false; }
@@ -2983,10 +3010,10 @@ function createVd() {
   const v = A.vd, auto = v.mode === 'auto';
   const w = auto ? 2400 : +v.w, h = auto ? 1080 : +v.h, hz = auto ? 120 : +v.hz;
   const lo = Math.min(w, h), hi = Math.max(w, h);
-  if (!(hi >= 640 && hi <= 5120 && lo >= 480 && lo <= 2160 && hz >= 60 && hz <= 240)) { v.err = t('vdErrRange'); return render(); }
+  if (!(hi >= 1280 && hi <= 3840 && lo >= 720 && lo <= 2160 && hz >= 60 && hz <= 240)) { v.err = t('vdErrRange'); return render(); }
   const n = Math.max(0, ...C.mons.filter(m => m.virt).map(m => m.n)) + 1;
-  const r = w / h, tagKey = auto ? 'tagAuto' : r < 0.9 ? 'tagPort' : r > 2.6 ? 'tagUltra' : r > 2.0 ? 'tagWide' : 'tagTemp';
-  const short = r > 2.8 ? '32:9' : r > 2.1 ? '21:9' : lo === 2160 ? '4K' : lo + 'p';
+  const tagKey = auto ? 'tagAuto' : 'tagTemp';
+  const short = lo === 2160 ? '4K' : lo + 'p';
   C.mons.push({ title: `虚拟屏 ${n}`, n, tagKey, w, h, hz, short, virt: true });
   C.cur = C.mons.length - 1; C.sel = null; A.vd = null; A.sweepKey = Date.now();
   toast(t('vdCreated', n, w, h, hz));
@@ -3176,13 +3203,64 @@ function wheelStep(d) {
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); sysBack(); } });
 document.addEventListener('mouseover', e => { if (e.target.closest('#cap')) armIdle(); });
 
-/* ============ 外壳控制：主题 / 机型 / 提示 ============ */
+/* ============ 外壳控制：主题 / 机型 / 场景菜单 / 统一桥接 ============ */
+const EMBED = window.parent !== window || new URLSearchParams(location.search).get('embed') === '1';
+if (EMBED) document.documentElement.classList.add('embed');
 (function initTheme() {
   const q = new URLSearchParams(location.search).get('theme');
   let th = THEMES.some(x => x.id === q) ? q : null;
   try { th = th || localStorage.getItem('rc-redesign-theme'); } catch {}
-  document.documentElement.dataset.theme = THEMES.some(x => x.id === th) ? th : 'glass-light';
+  document.documentElement.dataset.theme = THEMES.some(x => x.id === th) ? th : 'glass-dark';
 })();
+let scMenuOpen = false;
+function notifyHostState() {
+  if (!EMBED) return;
+  try {
+    parent.postMessage({ rc: 'state', form: A?.form || 'portrait', empty: savedDevsForEmpty !== null }, '*');
+  } catch {}
+}
+function toggleEmptyMode() {
+  if (savedDevsForEmpty === null) {
+    savedDevsForEmpty = A.devices;
+    A.devices = [];
+    A.layer = 'devices';
+    A.settings = false;
+    A.sheet = null;
+    A.scanner = null;
+    C = null;
+  } else {
+    A.devices = savedDevsForEmpty;
+    savedDevsForEmpty = null;
+  }
+  render();
+  renderScMenu();
+  notifyHostState();
+}
+function renderScMenu() {
+  const pop = document.getElementById('sc-pop');
+  const btn = document.getElementById('btn-sc');
+  if (!pop || !btn) return;
+  const zh = lang === 'zh';
+  btn.textContent = zh ? '模拟场景 ▾' : 'Scenarios ▾';
+  pop.classList.toggle('open', scMenuOpen);
+  if (!scMenuOpen) return;
+  const emptyOn = savedDevsForEmpty !== null;
+  pop.innerHTML = [
+    `<button onclick="scMenuOpen=false;renderScMenu();demoAsk()"><span>${zh ? '模拟请求记住' : 'Simulate Remember Request'}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();demoDrop()"><span>${zh ? '模拟断线重连' : 'Simulate Disconnect'}</span></button>`,
+    `<div class="sc-sep"></div>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();toggleEmptyMode()"><span>${zh ? '0 设备空状态' : 'Empty State (0 Devices)'}</span><span>${emptyOn ? '✓' : ''}</span></button>`,
+    `<button onclick="scMenuOpen=false;renderScMenu();sysBack()"><span>${zh ? '◁ 模拟系统返回' : '◁ System Back'}</span></button>`,
+  ].join('');
+}
+function toggleScMenu(ev) {
+  ev.stopPropagation();
+  scMenuOpen = !scMenuOpen;
+  renderScMenu();
+}
+document.addEventListener('click', () => {
+  if (scMenuOpen) { scMenuOpen = false; renderScMenu(); }
+});
 function setTheme(id, fromTop) {
   if (fromTop) {
     themePref = id === 'glass-light' ? 'light' : 'dark';
@@ -3193,33 +3271,33 @@ function setTheme(id, fromTop) {
   try { const u = new URL(location.href); u.searchParams.set('theme', id); history.replaceState(null, '', u); } catch {}
   renderTopSegs(); render();
 }
-function setForm(f) { if (A.form.startsWith(f)) return; A.form = f; fitDevice(); render(); renderTopSegs(); }
+function setForm(f) { if (A.form.startsWith(f)) return; A.form = f; fitDevice(); render(); renderTopSegs(); notifyHostState(); }
 function renderTopSegs() {
   const th = document.documentElement.dataset.theme;
-  document.getElementById('top-brand-txt').textContent = t('brand');
-  document.getElementById('top-badge').textContent = t('badge');
-  document.getElementById('btn-wx').textContent = t('btnWx');
-  document.getElementById('btn-ask').textContent = t('btnAsk');
-  document.getElementById('btn-drop').textContent = t('btnDrop');
-  document.getElementById('btn-back').textContent = t('btnBack');
-  document.getElementById('btn-reset').textContent = t('btnReset');
-  document.getElementById('demo-seg').innerHTML = `<i class="thumb"></i><span onclick="goDemo('pc')">${t('demoPc')}</span><span class="on">${t('demoPhone')}</span>`;
-  document.getElementById('theme-seg').innerHTML = '<i class="thumb"></i>' + THEMES.map(x => `<span class="${x.id === th ? 'on' : ''}" onclick="setTheme('${x.id}',true)"><i class="d" style="background:${x.dot}"></i>${t(x.k)}</span>`).join('');
-  document.getElementById('form-seg').innerHTML = '<i class="thumb"></i>' + FORMS.map(([k, lk]) => `<span class="${A.form.startsWith(k) ? 'on' : ''}" onclick="setForm('${k}')">${t(lk)}</span>`).join('');
-  document.getElementById('lang-seg').innerHTML = `<i class="thumb"></i><span class="${lang === 'zh' ? 'on' : ''}" onclick="setTopLang('zh')">中文</span><span class="${lang === 'en' ? 'on' : ''}" onclick="setTopLang('en')">EN</span>`;
+  const bt = document.getElementById('top-brand-txt');
+  if (bt) bt.textContent = 'Remote Control';
+  const br = document.getElementById('btn-reset');
+  if (br) br.textContent = t('btnReset');
+  renderScMenu();
+  const ds = document.getElementById('demo-seg');
+  if (ds) ds.innerHTML = `<i class="thumb"></i><span onclick="goDemo('pc')">${lang === 'zh' ? '电脑' : 'Desktop'}</span><span class="on">${lang === 'zh' ? '手机' : 'Android'}</span>`;
+  const ts = document.getElementById('theme-seg');
+  if (ts) ts.innerHTML = '<i class="thumb"></i>' + THEMES.map(x => `<span class="${x.id === th ? 'on' : ''}" onclick="setTheme('${x.id}',true)"><i class="d" style="background:${x.dot}"></i>${t(x.k)}</span>`).join('');
+  const fs = document.getElementById('form-seg');
+  if (fs) fs.innerHTML = '<i class="thumb"></i>' + FORMS.map(([k, lk]) => `<span class="${A.form.startsWith(k) ? 'on' : ''}" onclick="setForm('${k}')">${t(lk)}</span>`).join('');
+  const ls = document.getElementById('lang-seg');
+  if (ls) ls.innerHTML = `<i class="thumb"></i><span class="${lang === 'zh' ? 'on' : ''}" onclick="setTopLang('zh')">中文</span><span class="${lang === 'en' ? 'on' : ''}" onclick="setTopLang('en')">EN</span>`;
   glideAll();
 }
 const DEV_SIZE = { portrait: [414, 872], landscape: [872, 414], fold: [688, 788], 'fold-l': [788, 688], tablet: [1100, 728], 'tablet-p': [728, 1100] };
 function fitDevice() {
   const box = document.getElementById('devbox'), d = document.getElementById('device');
-  const [w, h] = DEV_SIZE[A.form], top = box.getBoundingClientRect().top;
-  const s = Math.min(1, (innerWidth - 32) / w, Math.max(320, innerHeight - top - 34) / h);
+  const [w, h] = DEV_SIZE[A.form];
+  const padY = EMBED ? 24 : box.getBoundingClientRect().top + 34;
+  const s = Math.min(1, (innerWidth - 32) / w, Math.max(320, innerHeight - padY) / h);
   d.style.transform = `scale(${s})`; box.style.width = w * s + 'px'; box.style.height = h * s + 'px';
 }
-function renderTip() {
-  const tip = { devices: t('tipDevices'), hub: t('tipHub'), full: t('tipFull') }[A.layer];
-  const el = document.getElementById('tip'); if (el && el.dataset.l !== A.layer) { el.innerHTML = '💡 ' + tip; el.dataset.l = A.layer; fitDevice(); }
-}
+function renderTip() {}
 setInterval(() => {
   if (!A) return;
   const sb = document.querySelector('.sbar > span'); if (sb) sb.textContent = clock();
@@ -3233,9 +3311,8 @@ if (window.matchMedia) {
   });
 }
 /* ---------- 电脑 / 手机演示切换 ----------
-   放在 index.html 里时：通知外层切换显示，主题与语言两边同步。
+   放在 index.html 里时：通知外层切换显示，主题、语言与模拟动作两边同步。
    单独打开时：直接跳到另一个文件，带上当前主题与语言。 */
-const EMBED = window.parent !== window;
 const curThemeId = () => document.documentElement.dataset.theme;
 function goDemo(to) {
   if (EMBED) parent.postMessage({ rc: 'switch', to, theme: curThemeId(), lang }, '*');
@@ -3249,6 +3326,9 @@ function goDemo(to) {
 if (EMBED) {
   const ownSetTheme = setTheme;
   setTheme = function (id, fromTop) { ownSetTheme(id, fromTop); parent.postMessage({ rc: 'theme', theme: id }, '*'); };
+  document.addEventListener('pointerdown', () => {
+    try { parent.postMessage({ rc: 'close-menu' }, '*'); } catch {}
+  });
   window.addEventListener('message', e => {
     const m = e.data;
     if (e.source !== parent || !m) return;
@@ -3257,8 +3337,16 @@ if (EMBED) {
       langPref = m.lang;
       applyLangUi(m.lang, true);
     }
+    if (m.rc === 'form' && m.form) setForm(m.form);
+    if (m.rc === 'action') {
+      if (m.action === 'ask') demoAsk();
+      else if (m.action === 'drop') demoDrop();
+      else if (m.action === 'empty') toggleEmptyMode();
+      else if (m.action === 'back') sysBack();
+      else if (m.action === 'reset') { demoReset(); notifyHostState(); }
+    }
   });
-  parent.postMessage({ rc: 'hello', theme: curThemeId(), lang }, '*');
+  parent.postMessage({ rc: 'hello', theme: curThemeId(), lang, form: 'portrait' }, '*');
 }
 initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; document.title = t('docTitle'); renderTopSegs(); fitDevice(); render();
 </script>
