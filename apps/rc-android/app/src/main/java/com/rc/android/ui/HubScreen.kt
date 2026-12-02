@@ -103,7 +103,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -155,7 +154,6 @@ import kotlinx.coroutines.launch
 private data class DockAppGroup(
     val appKey: String,
     val appName: String,
-    val count: Int,
 )
 
 @Composable
@@ -192,18 +190,11 @@ fun HubScreen(
     val appGroups = remember(windows) {
         val order = LinkedHashMap<String, DockAppGroup>()
         for (w in windows) {
-            val prev = order[w.appKey]
-            order[w.appKey] = if (prev == null) {
-                DockAppGroup(w.appKey, w.appName, 1)
-            } else {
-                prev.copy(count = prev.count + 1)
+            if (w.appKey !in order) {
+                order[w.appKey] = DockAppGroup(w.appKey, w.appName)
             }
         }
         order.values.toList()
-    }
-
-    val appWindowCounts = remember(appGroups) {
-        appGroups.associate { it.appKey to it.count }
     }
 
     val orderedWindows = remember(windows, dockPinnedApp) {
@@ -230,10 +221,10 @@ fun HubScreen(
         }
     }
     val glassBackdrop = rememberGlassBackdrop()
-    val halo = rememberHalo()
+    val showHalo = state.sessionPhase == SessionPhase.Connected && state.monitors.isNotEmpty()
+    val halo = rememberHalo(active = showHalo)
     var tvBounds by remember { mutableStateOf(Rect.Zero) }
     var haloOrigin by remember { mutableStateOf(Offset.Zero) }
-    val showHalo = state.sessionPhase == SessionPhase.Connected && state.monitors.isNotEmpty()
 
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientWallpaperBackground()
@@ -290,7 +281,6 @@ fun HubScreen(
                         windows = orderedWindows,
                         appIcons = state.appIcons,
                         windowThumbs = state.windowThumbs,
-                        appWindowCounts = appWindowCounts,
                         selectedWindowHwnd = state.activeWindow?.hwnd,
                         pinnedAppKey = dockPinnedApp,
                         pulseToken = dockPulseToken,
@@ -378,7 +368,6 @@ fun HubScreen(
                             windows = orderedWindows,
                             appIcons = state.appIcons,
                             windowThumbs = state.windowThumbs,
-                            appWindowCounts = appWindowCounts,
                             selectedWindowHwnd = state.activeWindow?.hwnd,
                             pinnedAppKey = dockPinnedApp,
                             pulseToken = dockPulseToken,
@@ -714,11 +703,17 @@ private fun MonitorSpacesPill(
                     .offset(x = leftDp)
                     .width(widthDp)
                     .height(30.dp)
-                    .shadow(
-                        elevation = 3.dp,
-                        shape = pillShape,
-                        ambientColor = Color(0x28000000),
-                        spotColor = Color(0x28000000),
+                    .then(
+                        if (!c.isDark) {
+                            Modifier.shadow(
+                                elevation = 3.dp,
+                                shape = pillShape,
+                                ambientColor = Color(0x28000000),
+                                spotColor = Color(0x28000000),
+                            )
+                        } else {
+                            Modifier
+                        },
                     )
                     .clip(pillShape)
                     .background(c.segThumb)
@@ -1031,12 +1026,15 @@ private fun HubLiveDesktop(
     }
     val switchVeilAlpha = remember { Animatable(0f) }
     var lastStageKey by remember { mutableStateOf<Pair<Boolean, Int>?>(null) }
-    LaunchedEffect(stageModeKey) {
-        if (lastStageKey != null && lastStageKey != stageModeKey && showPc) {
+    LaunchedEffect(stageModeKey, showPc) {
+        val prev = lastStageKey
+        lastStageKey = stageModeKey
+        if (prev != null && prev != stageModeKey && showPc) {
             switchVeilAlpha.snapTo(0.85f)
             switchVeilAlpha.animateTo(0f, tween(170, easing = FastOutSlowInEasing))
+        } else if (switchVeilAlpha.value > 0f) {
+            switchVeilAlpha.snapTo(0f)
         }
-        lastStageKey = stageModeKey
     }
 
     // Event-driven chroma-gated ambient color sampled on GPU thread ONLY while in tray mode
@@ -1052,8 +1050,8 @@ private fun HubLiveDesktop(
             Color.Transparent to Color.Transparent
         }
     }
-    val ambCenter by animateColorAsState(targetAmbCenter, tween(360), label = "ambC")
-    val ambMid by animateColorAsState(targetAmbMid, tween(360), label = "ambM")
+    val ambCenterState = animateColorAsState(targetAmbCenter, tween(360), label = "ambC")
+    val ambMidState = animateColorAsState(targetAmbMid, tween(360), label = "ambM")
 
     val trayFill = if (c.isDark) {
         Brush.verticalGradient(listOf(Color(0x991C1E2A), Color(0xBD0C0D14)))
@@ -1132,8 +1130,11 @@ private fun HubLiveDesktop(
             }
 
             // Chroma-gated ambient wash (`.tv-amb` in android.html)
-            if (isTray && ambCenter.alpha > 0.005f) {
+            if (isTray) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
+                    val ambCenter = ambCenterState.value
+                    if (ambCenter.alpha <= 0.005f) return@Canvas
+                    val ambMid = ambMidState.value
                     drawRect(
                         brush = Brush.radialGradient(
                             0.0f to ambCenter,
@@ -1180,7 +1181,6 @@ private fun HubLiveDesktop(
                     onSurfaceDestroyed = onSurfaceDestroyed,
                     cornerRadius = picRadius,
                     outsideColor = picOutsideColor,
-                    ambient = false,
                     sampleColor = isTray && isLive && state.hasFirstFrame,
                     onDominantColor = { r, g, b ->
                         val prev = sampledRgb
@@ -1194,13 +1194,16 @@ private fun HubLiveDesktop(
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (switchVeilAlpha.value > 0.01f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(picOutsideColor.copy(alpha = switchVeilAlpha.value)),
-                    )
-                }
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawBehind {
+                            val a = switchVeilAlpha.value
+                            if (a > 0.01f) {
+                                drawRect(picOutsideColor.copy(alpha = a))
+                            }
+                        },
+                )
                 if (isTray) {
                     Box(
                         modifier = Modifier
@@ -1396,7 +1399,6 @@ private fun MissionControlWindowsSection(
     windows: List<RunningWindowItem>,
     appIcons: Map<String, ImageBitmap>,
     windowThumbs: Map<Long, ImageBitmap>,
-    appWindowCounts: Map<String, Int>,
     selectedWindowHwnd: Long?,
     pinnedAppKey: String?,
     pulseToken: Int,
@@ -1477,7 +1479,6 @@ private fun MissionControlWindowsSection(
                         window = win,
                         realIcon = appIcons[win.appKey],
                         thumb = windowThumbs[win.hwnd],
-                        appWindowCount = appWindowCounts[win.appKey] ?: 1,
                         selected = isSelected,
                         pinned = isPinned,
                         pulseToken = if (isPinned) pulseToken else 0,
@@ -1531,7 +1532,6 @@ private fun WindowThumbCard(
     window: RunningWindowItem,
     realIcon: ImageBitmap?,
     thumb: ImageBitmap?,
-    appWindowCount: Int,
     selected: Boolean,
     pinned: Boolean,
     pulseToken: Int,
@@ -1562,6 +1562,11 @@ private fun WindowThumbCard(
                 targetValue = 1f,
                 animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
             )
+        } else if (popScale.value != 1f) {
+            popScale.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+            )
         }
     }
 
@@ -1584,7 +1589,11 @@ private fun WindowThumbCard(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .scale(popScale.value)
+            .graphicsLayer {
+                val scale = popScale.value
+                scaleX = scale
+                scaleY = scale
+            }
             .liquidPress(pressedScale = 0.96f, onClick = onClick)
             .drawBehind {
                 if (selected) {
@@ -1831,6 +1840,39 @@ private fun WindowThumbCard(
 
 private val DOCK_HEADROOM = 16.dp
 
+internal data class DockMetrics(
+    val tileDp: Float,
+    val gapDp: Float,
+    val needsScroll: Boolean,
+)
+
+internal fun computeDockMetrics(
+    availW: Float,
+    totalIcons: Int,
+    compact: Boolean,
+): DockMetrics {
+    val baseTile = if (compact) 42f else 48f
+    val minTile = if (compact) 34f else 38f
+    val baseGap = if (compact) 6f else 8f
+    val minGap = 4f
+    val padH = if (compact) 8f else 10f
+    // Rendered width is 2*padH + divider (1dp + gap + (gap-2)) + inner row padding (4dp)
+    // = 2*padH + 3 + totalIcons*(tile + gap), plus 2dp rounding cushion.
+    val fixed = padH * 2f + 5f
+    val fullNeed = fixed + totalIcons * (baseTile + baseGap)
+    val minNeed = fixed + totalIcons * (minTile + minGap)
+    return when {
+        availW <= 0f || fullNeed <= availW -> DockMetrics(baseTile, baseGap, needsScroll = false)
+        minNeed <= availW -> {
+            val frac = ((availW - minNeed) / (fullNeed - minNeed).coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val t = (minTile + frac * (baseTile - minTile)).coerceIn(minTile, baseTile)
+            val g = (minGap + frac * (baseGap - minGap)).coerceIn(minGap, baseGap)
+            DockMetrics(t, g, needsScroll = false)
+        }
+        else -> DockMetrics(minTile, minGap, needsScroll = true)
+    }
+}
+
 /**
  * True Apple macOS / Liquid Glass floating Dock:
  * - FloatingGlass sits strictly as the bottom background tray while icons enjoy 16dp of unclipped
@@ -1853,10 +1895,6 @@ private fun MacOsFloatingDock(
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
-    val baseTile = if (compact) 42f else 48f
-    val minTile = if (compact) 34f else 38f
-    val baseGap = if (compact) 6f else 8f
-    val minGap = 4f
     val dockRadius = if (compact) 22.dp else 26.dp
     val padH = if (compact) 8.dp else 10.dp
     val padTop = if (compact) 6.dp else 7.dp
@@ -1875,26 +1913,12 @@ private fun MacOsFloatingDock(
         val totalIcons = 1 + appGroups.size
         // True macOS Dock auto-fit: smoothly scales icon size & gap so 8–10 icons all fit
         // completely intact without ever slicing the rightmost app icon (e.g. OneNote) in half.
-        val (tileSizeDp, gapDp, needsScroll) = remember(availW, totalIcons, compact) {
-            val fixedPad = padH.value * 2f + 1f // left/right Dock padding + 1dp divider
-            val fullGap = baseGap
-            val fullNeed = fixedPad + totalIcons * baseTile + (totalIcons - 1) * fullGap + fullGap + 4f
-            if (availW <= 0f || fullNeed <= availW) {
-                Triple(baseTile.dp, baseGap.dp, false)
-            } else {
-                val tightGap = minGap
-                val overhead = fixedPad + (totalIcons - 1) * tightGap + tightGap + 4f
-                val fitTile = ((availW - overhead) / totalIcons.coerceAtLeast(1))
-                if (fitTile >= minTile) {
-                    val t = fitTile.coerceIn(minTile, baseTile)
-                    val g = ((t - minTile) / (baseTile - minTile).coerceAtLeast(1f) * (baseGap - minGap) + minGap)
-                        .coerceIn(minGap, baseGap)
-                    Triple(t.dp, g.dp, false)
-                } else {
-                    Triple(minTile.dp, minGap.dp, true)
-                }
-            }
+        val metrics = remember(availW, totalIcons, compact) {
+            computeDockMetrics(availW = availW, totalIcons = totalIcons, compact = compact)
         }
+        val tileSizeDp = metrics.tileDp.dp
+        val gapDp = metrics.gapDp.dp
+        val needsScroll = metrics.needsScroll
         // Launchpad "All" squircle occupies 85% of the icon slot, matching Apple HIG squircles (WeChat, etc.)
         val launchpadSize = tileSizeDp * 0.85f
         val launchpadRadius = (launchpadSize.value * 0.245f).dp
@@ -2176,7 +2200,7 @@ private fun DockItemTile(
         }
     }
 
-    val dotAlpha by animateFloatAsState(
+    val dotAlphaState = animateFloatAsState(
         targetValue = if (selected) 0.95f else 0.28f,
         animationSpec = tween(220),
         label = "dockDotA",
@@ -2292,11 +2316,12 @@ private fun DockItemTile(
         }
 
         // Rock-steady 4dp baseline indicator dot (never scales or shifts vertically)
-        Box(
+        Spacer(
             modifier = Modifier
                 .size(4.dp)
-                .clip(CircleShape)
-                .background(c.label.copy(alpha = dotAlpha)),
+                .drawBehind {
+                    drawCircle(color = c.label.copy(alpha = dotAlphaState.value))
+                },
         )
     }
 }

@@ -411,7 +411,7 @@ fn sync_windows(hwnd: HWND, st: &mut State) {
 fn paint_bar(hwnd: HWND, st: &mut State) {
     let px = gdi::scale(hwnd);
     let pal = bar_pal();
-    let (tint, tint_a) = if st.glass { (pal.tint, pal.tint_a) } else { (pal.solid, 1.0) };
+    let (tint, tint_a) = if st.glass && theme::transparency_enabled() { (pal.tint, pal.tint_a) } else { (pal.solid, 1.0) };
     let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
     let ph = px(HEIGHT);
     let cy = ph / 2;
@@ -608,7 +608,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                if theme::refresh_light() {
+                let light_changed = theme::refresh_light();
+                let trans_changed = theme::refresh_transparency();
+                if light_changed || trans_changed {
                     theme::refresh_floating_backdrop(hwnd);
                     repaint(hwnd);
                 }

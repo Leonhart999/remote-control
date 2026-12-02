@@ -102,4 +102,98 @@ class HubLayoutTest {
         assertTrue("21:9 inside 16:9 enters Liquid Glass tray", ultrawide.tray)
         assertEquals(ultrawide.w / ultrawide.h, 3440f / 1440f, 0.01f)
     }
+
+    @Test fun dockMetricsNeverOverflowWidthAndScrollWhenBelowMin() {
+        for (compact in listOf(true, false)) {
+            val baseTile = if (compact) 42f else 48f
+            val minTile = if (compact) 34f else 38f
+            val baseGap = if (compact) 6f else 8f
+            val minGap = 4f
+            val padH = if (compact) 8f else 10f
+            val fixed = padH * 2f + 5f
+
+            for (appCount in 2..12) {
+                val totalIcons = 1 + appCount
+                val fullNeed = fixed + totalIcons * (baseTile + baseGap)
+                val minNeed = fixed + totalIcons * (minTile + minGap)
+
+                var prevTile = 0f
+                var prevGap = 0f
+                for (wInt in 300..600) {
+                    val availW = wInt.toFloat()
+                    val m = computeDockMetrics(availW = availW, totalIcons = totalIcons, compact = compact)
+                    assertTrue(
+                        "tileDp out of range: compact=$compact apps=$appCount w=$availW tile=${m.tileDp}",
+                        m.tileDp in minTile..baseTile,
+                    )
+                    assertTrue(
+                        "gapDp out of range: compact=$compact apps=$appCount w=$availW gap=${m.gapDp}",
+                        m.gapDp in minGap..baseGap,
+                    )
+                    assertTrue(
+                        "tileDp should be monotonic with width: compact=$compact apps=$appCount w=$availW",
+                        m.tileDp + 1e-4f >= prevTile,
+                    )
+                    assertTrue(
+                        "gapDp should be monotonic with width: compact=$compact apps=$appCount w=$availW",
+                        m.gapDp + 1e-4f >= prevGap,
+                    )
+                    prevTile = m.tileDp
+                    prevGap = m.gapDp
+
+                    if (minNeed > availW) {
+                        assertTrue("expected needsScroll=true: compact=$compact apps=$appCount w=$availW", m.needsScroll)
+                        assertEquals(minTile, m.tileDp, 0.001f)
+                        assertEquals(minGap, m.gapDp, 0.001f)
+                    } else {
+                        assertFalse("expected needsScroll=false: compact=$compact apps=$appCount w=$availW", m.needsScroll)
+                        val renderedW = 2f * padH + 3f + totalIcons * (m.tileDp + m.gapDp)
+                        assertTrue(
+                            "rendered width $renderedW exceeds availW $availW (compact=$compact apps=$appCount)",
+                            renderedW <= availW,
+                        )
+                        if (fullNeed <= availW) {
+                            assertEquals(baseTile, m.tileDp, 0.001f)
+                            assertEquals(baseGap, m.gapDp, 0.001f)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun dockMetricsBoundaryAndNonPositiveWidth() {
+        for (compact in listOf(true, false)) {
+            val baseTile = if (compact) 42f else 48f
+            val minTile = if (compact) 34f else 38f
+            val baseGap = if (compact) 6f else 8f
+            val minGap = 4f
+            val padH = if (compact) 8f else 10f
+            val fixed = padH * 2f + 5f
+
+            val zero = computeDockMetrics(0f, totalIcons = 8, compact = compact)
+            assertFalse(zero.needsScroll)
+            assertEquals(baseTile, zero.tileDp, 0.001f)
+            assertEquals(baseGap, zero.gapDp, 0.001f)
+
+            val totalIcons = 8
+            val minNeed = fixed + totalIcons * (minTile + minGap)
+            val fullNeed = fixed + totalIcons * (baseTile + baseGap)
+
+            val atMin = computeDockMetrics(minNeed, totalIcons, compact)
+            assertFalse(atMin.needsScroll)
+            assertEquals(minTile, atMin.tileDp, 0.001f)
+            assertEquals(minGap, atMin.gapDp, 0.001f)
+
+            val belowMin = computeDockMetrics(minNeed - 0.1f, totalIcons, compact)
+            assertTrue(belowMin.needsScroll)
+            assertEquals(minTile, belowMin.tileDp, 0.001f)
+            assertEquals(minGap, belowMin.gapDp, 0.001f)
+
+            val atFull = computeDockMetrics(fullNeed, totalIcons, compact)
+            assertFalse(atFull.needsScroll)
+            assertEquals(baseTile, atFull.tileDp, 0.001f)
+            assertEquals(baseGap, atFull.gapDp, 0.001f)
+        }
+    }
 }

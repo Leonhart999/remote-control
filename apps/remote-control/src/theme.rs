@@ -86,12 +86,46 @@ pub fn set_icon(hwnd: HWND) {
     }
 }
 
-/// Whether the lobby's window shows the system's acrylic backdrop; the lobby
-/// then paints its layers translucent over it.
-static GLASS: AtomicBool = AtomicBool::new(false);
+/// Whether the lobby's window has the system's acrylic backdrop attached.
+static BACKDROP: AtomicBool = AtomicBool::new(false);
+/// Whether Windows' system-wide "Transparency effects" toggle is on
+/// (`Personalize\EnableTransparency`). Read once and again on `WM_SETTINGCHANGE`.
+static SYS_TRANSPARENCY: AtomicBool = AtomicBool::new(true);
+static SYS_TRANSPARENCY_READ: Once = Once::new();
 
+/// Whether the lobby window has `DWMSBT_TRANSIENTWINDOW` attached (regardless
+/// of whether Windows' transparency effects toggle is currently enabled).
+pub fn has_backdrop() -> bool {
+    BACKDROP.load(Ordering::Relaxed)
+}
+
+/// Whether Windows' "Transparency effects" setting is enabled.
+pub fn transparency_enabled() -> bool {
+    SYS_TRANSPARENCY_READ.call_once(|| SYS_TRANSPARENCY.store(read_system_transparency(), Ordering::Relaxed));
+    SYS_TRANSPARENCY.load(Ordering::Relaxed)
+}
+
+/// Reads Windows' "Transparency effects" setting again; true if it changed.
+pub fn refresh_transparency() -> bool {
+    let before = transparency_enabled();
+    let now = read_system_transparency();
+    SYS_TRANSPARENCY_READ.call_once(|| {});
+    SYS_TRANSPARENCY.store(now, Ordering::Relaxed);
+    now != before
+}
+
+fn read_system_transparency() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.get_value::<u32, _>("EnableTransparency"))
+        .map_or(true, |v| v != 0)
+}
+
+/// Whether the lobby's window currently shows the system's translucent acrylic
+/// backdrop; when false (older Windows, failed DWM call, or Windows'
+/// "Transparency effects" disabled), the lobby paints its opaque `solid` surface.
 pub fn glass() -> bool {
-    GLASS.load(Ordering::Relaxed)
+    has_backdrop() && transparency_enabled()
 }
 
 fn win_build() -> u32 {
@@ -103,11 +137,21 @@ fn win_build() -> u32 {
         .unwrap_or(0)
 }
 
+/// Suppresses DWM's default caption background so Windows' "Show accent color
+/// on title bars and window borders" (`DWM\ColorPrevalence = 1`) never paints
+/// a solid accent stripe across the top of a custom-drawn translucent frame.
+fn suppress_caption_color(hwnd: HWND) {
+    if !set_ok(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_NONE) {
+        set(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_DEFAULT);
+    }
+}
+
 /// Puts the system's acrylic backdrop behind the whole window (the frame
 /// extended into the client area) and says whether it took. Needs Windows 11
 /// 22H2 (build 22621); older systems and failed calls keep the window opaque.
-/// Windows itself draws a plain colour instead while transparency effects are
-/// off, on battery saver and over Remote Desktop.
+/// While Windows' transparency effects are off, [`glass`] returns false so the
+/// lobby paints its clean opaque palette, and switches back to acrylic live
+/// when transparency is re-enabled.
 pub fn backdrop(hwnd: HWND) -> bool {
     let build = win_build();
     if build < 22621 {
@@ -125,11 +169,21 @@ pub fn backdrop(hwnd: HWND) -> bool {
         .is_ok()
             && DwmExtendFrameIntoClientArea(hwnd, &all).is_ok()
     };
-    crate::log!("lobby: backdrop: {}", if ok { "acrylic" } else { "failed, staying opaque" });
+    let trans = transparency_enabled();
+    crate::log!(
+        "lobby: backdrop: {}",
+        if ok {
+            if trans { "acrylic" } else { "acrylic attached (system transparency off, painting solid)" }
+        } else {
+            "failed, staying opaque"
+        }
+    );
     if ok {
-        // A caption colour would paint over the backdrop in the title bar.
-        set(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_DEFAULT);
-        GLASS.store(true, Ordering::Relaxed);
+        // Suppress DWM's caption fill (`DWMWA_COLOR_NONE`) instead of
+        // `DWMWA_COLOR_DEFAULT`, which paints the user's accent color across
+        // the caption zone when `DWM\ColorPrevalence = 1`.
+        suppress_caption_color(hwnd);
+        BACKDROP.store(true, Ordering::Relaxed);
     }
     ok
 }
@@ -141,6 +195,7 @@ pub fn floating_backdrop(hwnd: HWND) -> bool {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+    suppress_caption_color(hwnd);
     if win_build() < 22621 {
         return false;
     }
@@ -162,6 +217,7 @@ pub fn floating_backdrop(hwnd: HWND) -> bool {
 pub fn refresh_floating_backdrop(hwnd: HWND) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+    suppress_caption_color(hwnd);
 }
 
 /// UI appearance preference (auto follows Windows' app theme).
@@ -287,6 +343,7 @@ fn read_system_light() -> bool {
 pub fn lobby_frame(hwnd: HWND) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+    suppress_caption_color(hwnd);
 }
 
 /// Colours the native frame of the remote-session window in the active theme,
@@ -297,9 +354,13 @@ pub fn viewer_frame(hwnd: HWND, caption: u32) {
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_DEFAULT);
 }
 
+fn set_ok<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
+    unsafe { DwmSetWindowAttribute(hwnd, attr, value as *const T as *const _, size_of::<T>() as u32) }.is_ok()
+}
+
 fn set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) {
     // Unknown attributes fail on older Windows; the frame then stays as it was.
-    let _ = unsafe { DwmSetWindowAttribute(hwnd, attr, value as *const T as *const _, size_of::<T>() as u32) };
+    let _ = set_ok(hwnd, attr, value);
 }
 
 #[cfg(test)]

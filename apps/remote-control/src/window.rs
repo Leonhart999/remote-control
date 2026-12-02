@@ -1428,9 +1428,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_SETTINGCHANGE => {
-            if theme::refresh_light() {
-                theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
-                invalidate_caption(hwnd);
+            let light_changed = theme::refresh_light();
+            let trans_changed = theme::refresh_transparency();
+            if light_changed || trans_changed {
+                if light_changed {
+                    theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
+                    invalidate_caption(hwnd);
+                }
                 crate::toolbar::refresh();
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };

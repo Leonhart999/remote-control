@@ -51,10 +51,12 @@ object DecodedFrameSizeLedger {
     fun lookupPacked(ptsNs: Long): Long {
         if (ptsNs <= 0L) return 0L
         synchronized(lock) {
-            for (i in 0 until CAPACITY) {
-                if (timestamps[i] == ptsNs) {
-                    return (widths[i].toLong() shl 32) or (heights[i].toLong() and 0xffffffffL)
+            var idx = (cursor - 1 + CAPACITY) % CAPACITY
+            repeat(CAPACITY) {
+                if (timestamps[idx] == ptsNs) {
+                    return (widths[idx].toLong() shl 32) or (heights[idx].toLong() and 0xffffffffL)
                 }
+                idx = if (idx == 0) CAPACITY - 1 else idx - 1
             }
         }
         return 0L
@@ -644,7 +646,9 @@ class VideoDecoder(
                     // Ensure ledger has exact (frameW, frameH) BEFORE releasing to SurfaceTexture
                     // so GlVideoSurfaceView.RenderThread renders this GPU texture with the exact
                     // aspect ratio on Frame 0 (zero Compose recomposition lag).
-                    if (ptsNs > 0L && frameW > 0 && frameH > 0) {
+                    if ((stampedW != frameW || stampedH != frameH) &&
+                        ptsNs > 0L && frameW > 0 && frameH > 0
+                    ) {
                         DecodedFrameSizeLedger.record(ptsNs, frameW, frameH)
                     }
                     c.releaseOutputBuffer(outIdx, true)

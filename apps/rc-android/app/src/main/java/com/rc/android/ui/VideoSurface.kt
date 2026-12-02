@@ -35,7 +35,6 @@ fun VideoSurface(
     panY: Float = 0f,
     cornerRadius: Dp = 0.dp,
     outsideColor: Color = Color.Black,
-    ambient: Boolean = false,
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
 ) {
@@ -58,7 +57,6 @@ fun VideoSurface(
                     context = ctx,
                     onDecoderSurfaceReady = onSurfaceReady,
                     onDecoderSurfaceDestroyed = onSurfaceDestroyed,
-                    ambient = ambient,
                 ).also { view ->
                     glViewRef = view
                     view.updateRenderParams(
@@ -71,7 +69,6 @@ fun VideoSurface(
                         outsideR = outsideColor.red,
                         outsideG = outsideColor.green,
                         outsideB = outsideColor.blue,
-                        ambient = ambient,
                         sampleColor = sampleColor,
                         dominantColorCallback = onDominantColor,
                     )
@@ -88,7 +85,6 @@ fun VideoSurface(
                     outsideR = outsideColor.red,
                     outsideG = outsideColor.green,
                     outsideB = outsideColor.blue,
-                    ambient = ambient,
                     sampleColor = sampleColor,
                     dominantColorCallback = onDominantColor,
                 )

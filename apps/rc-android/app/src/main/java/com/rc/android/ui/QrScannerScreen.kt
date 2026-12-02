@@ -20,7 +20,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
@@ -75,7 +74,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -103,14 +102,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 private enum class ScanVisualState {
@@ -188,26 +190,58 @@ fun QrScannerScreen(
             .build()
         BarcodeScanning.getClient(opts)
     }
-    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val analysisPaused = remember { AtomicBoolean(false) }
+    val flow = remember {
+        object {
+            var closing = false
+            var decodeJob: Job? = null
+            var invalidJob: Job? = null
+        }
+    }
+
+    fun dismiss(action: () -> Unit) {
+        if (flow.closing) return
+        flow.closing = true
+        analysisPaused.set(true)
+        flow.decodeJob?.cancel()
+        flow.decodeJob = null
+        flow.invalidJob?.cancel()
+        flow.invalidJob = null
+        action()
+    }
 
     DisposableEffect(Unit) {
         onDispose {
+            flow.closing = true
+            analysisPaused.set(true)
+            flow.decodeJob?.cancel()
+            flow.invalidJob?.cancel()
             runCatching { boundCamera?.cameraControl?.enableTorch(false) }
             runCatching { barcodeScanner.close() }
-            analysisExecutor.shutdown()
         }
     }
 
     fun handleQrCandidate(rawText: String?, fromAlbum: Boolean) {
-        if (scanState == ScanVisualState.Locked) return
+        if (flow.closing || scanState == ScanVisualState.Locked) return
         val valid = extractValidRcCode(rawText)
         if (valid != null) {
+            analysisPaused.set(true)
+            flow.invalidJob?.cancel()
+            flow.invalidJob = null
             scanState = ScanVisualState.Locked
             hintKind = ScanHint.Recognized
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-            scope.launch {
+            flow.decodeJob?.cancel()
+            flow.decodeJob = scope.launch {
+                if (shakeOffset.value != 0f) {
+                    launch {
+                        shakeOffset.animateTo(0f, tween(60))
+                    }
+                }
                 delay(620L)
-                currentOnDecoded(valid)
+                if (!flow.closing) {
+                    currentOnDecoded(valid)
+                }
             }
         } else {
             val now = System.currentTimeMillis()
@@ -221,14 +255,15 @@ fun QrScannerScreen(
                 ScanHint.InvalidCode
             }
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            scope.launch {
+            flow.invalidJob?.cancel()
+            flow.invalidJob = scope.launch {
                 shakeOffset.snapTo(0f)
                 shakeOffset.animateTo(-14f, tween(55))
                 shakeOffset.animateTo(14f, tween(80))
                 shakeOffset.animateTo(-7f, tween(65))
                 shakeOffset.animateTo(0f, tween(55))
                 delay(1_900L)
-                if (scanState == ScanVisualState.Invalid) {
+                if (!flow.closing && scanState == ScanVisualState.Invalid) {
                     scanState = ScanVisualState.Idle
                     hintKind = ScanHint.Align
                 }
@@ -245,7 +280,7 @@ fun QrScannerScreen(
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || flow.closing || scanState == ScanVisualState.Locked) return@rememberLauncherForActivityResult
         runCatching { InputImage.fromFilePath(context, uri) }
             .onSuccess { image ->
                 barcodeScanner.process(image)
@@ -277,7 +312,7 @@ fun QrScannerScreen(
         }
     }
 
-    BackHandler(onBack = onClose)
+    BackHandler { dismiss(onClose) }
 
     Box(
         modifier = Modifier
@@ -292,10 +327,14 @@ fun QrScannerScreen(
             CameraPreviewAndAnalyzer(
                 lifecycleOwner = lifecycleOwner,
                 barcodeScanner = barcodeScanner,
-                executor = analysisExecutor,
+                analysisPaused = analysisPaused,
                 onCameraBound = { cam ->
                     boundCamera = cam
-                    hasTorch = cam.cameraInfo.hasFlashUnit()
+                    if (cam != null) {
+                        hasTorch = cam.cameraInfo.hasFlashUnit()
+                    } else {
+                        torchOn = false
+                    }
                 },
                 onQrDetected = { raw ->
                     handleQrCandidate(raw, fromAlbum = false)
@@ -359,12 +398,12 @@ fun QrScannerScreen(
         if (hasCameraPerm) {
             val vfSizeDp: Dp = if (isLandscape) 196.dp else 234.dp
             val vfCornerDp: Dp = if (isLandscape) 24.dp else 28.dp
-            val vfScale by animateFloatAsState(
+            val vfScaleState = animateFloatAsState(
                 targetValue = if (scanState == ScanVisualState.Locked) 0.91f else 1f,
                 animationSpec = spring(dampingRatio = 0.62f, stiffness = 460f),
                 label = "vfScale",
             )
-            val bracketColor by animateColorAsState(
+            val bracketColorState = animateColorAsState(
                 targetValue = when (scanState) {
                     ScanVisualState.Locked -> Color(0xFF30D158)
                     ScanVisualState.Invalid -> Color(0xFFFFB340)
@@ -372,16 +411,6 @@ fun QrScannerScreen(
                 },
                 animationSpec = tween(220),
                 label = "vfBracket",
-            )
-            val beamAnim = rememberInfiniteTransition(label = "scanBeam")
-            val beamProgress by beamAnim.animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(2300, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-                label = "beamY",
             )
             val density = LocalDensity.current
             val vfCenterShiftPx = with(density) { if (isLandscape) 0f else (-26).dp.toPx() }
@@ -393,7 +422,7 @@ fun QrScannerScreen(
                     .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen),
             ) {
                 drawRect(color = Color(0x9105070C))
-                val side = vfSizeDp.toPx() * vfScale
+                val side = vfSizeDp.toPx() * vfScaleState.value
                 val left = (size.width - side) * 0.5f + shakeOffset.value
                 val top = (size.height - side) * 0.5f + vfCenterShiftPx
                 val r = vfCornerDp.toPx()
@@ -421,112 +450,82 @@ fun QrScannerScreen(
                 Box(
                     modifier = Modifier
                         .size(vfSizeDp)
-                        .scale(vfScale),
+                        .graphicsLayer {
+                            val scale = vfScaleState.value
+                            scaleX = scale
+                            scaleY = scale
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val w = size.width
-                        val h = size.height
-                        val r = vfCornerDp.toPx()
-                        val arm = 30.dp.toPx()
-                        val sw = 3.5.dp.toPx()
+                    Spacer(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .drawWithCache {
+                                val w = size.width
+                                val h = size.height
+                                val r = vfCornerDp.toPx()
+                                val cornerRadius = CornerRadius(r, r)
+                                val arm = 30.dp.toPx()
+                                val idleFrameStroke = Stroke(width = 1.dp.toPx())
+                                val activeFrameStroke = Stroke(width = 2.dp.toPx())
+                                val bracketStroke = Stroke(
+                                    width = 3.5.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round,
+                                )
+                                val bracketsPath = Path().apply {
+                                    // Top-left bracket
+                                    moveTo(0f, arm)
+                                    lineTo(0f, r)
+                                    arcTo(Rect(0f, 0f, r * 2f, r * 2f), 180f, 90f, false)
+                                    lineTo(arm, 0f)
+                                    // Top-right bracket
+                                    moveTo(w - arm, 0f)
+                                    lineTo(w - r, 0f)
+                                    arcTo(Rect(w - r * 2f, 0f, w, r * 2f), 270f, 90f, false)
+                                    lineTo(w, arm)
+                                    // Bottom-left bracket
+                                    moveTo(0f, h - arm)
+                                    lineTo(0f, h - r)
+                                    arcTo(Rect(0f, h - r * 2f, r * 2f, h), 180f, -90f, false)
+                                    lineTo(arm, h)
+                                    // Bottom-right bracket
+                                    moveTo(w - arm, h)
+                                    lineTo(w - r, h)
+                                    arcTo(Rect(w - r * 2f, h - r * 2f, w, h), 90f, -90f, false)
+                                    lineTo(w, h - arm)
+                                }
 
-                        // Subtle inner glass frame line
-                        drawRoundRect(
-                            color = when (scanState) {
-                                ScanVisualState.Locked -> Color(0xFF30D158)
-                                ScanVisualState.Invalid -> Color(0xFFFFB340)
-                                ScanVisualState.Idle -> Color(0x2EFFFFFF)
-                            },
-                            cornerRadius = CornerRadius(r, r),
-                            style = Stroke(width = if (scanState == ScanVisualState.Idle) 1.dp.toPx() else 2.dp.toPx()),
-                        )
+                                onDrawBehind {
+                                    val stateNow = scanState
+                                    val bracketColor = bracketColorState.value
 
-                        val bracketStroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                        // Top-left bracket
-                        drawPath(
-                            Path().apply {
-                                moveTo(0f, arm)
-                                lineTo(0f, r)
-                                arcTo(Rect(0f, 0f, r * 2f, r * 2f), 180f, 90f, false)
-                                lineTo(arm, 0f)
-                            },
-                            color = bracketColor,
-                            style = bracketStroke,
-                        )
-                        // Top-right bracket
-                        drawPath(
-                            Path().apply {
-                                moveTo(w - arm, 0f)
-                                lineTo(w - r, 0f)
-                                arcTo(Rect(w - r * 2f, 0f, w, r * 2f), 270f, 90f, false)
-                                lineTo(w, arm)
-                            },
-                            color = bracketColor,
-                            style = bracketStroke,
-                        )
-                        // Bottom-left bracket
-                        drawPath(
-                            Path().apply {
-                                moveTo(0f, h - arm)
-                                lineTo(0f, h - r)
-                                arcTo(Rect(0f, h - r * 2f, r * 2f, h), 180f, -90f, false)
-                                lineTo(arm, h)
-                            },
-                            color = bracketColor,
-                            style = bracketStroke,
-                        )
-                        // Bottom-right bracket
-                        drawPath(
-                            Path().apply {
-                                moveTo(w - arm, h)
-                                lineTo(w - r, h)
-                                arcTo(Rect(w - r * 2f, h - r * 2f, w, h), 90f, -90f, false)
-                                lineTo(w, h - arm)
-                            },
-                            color = bracketColor,
-                            style = bracketStroke,
-                        )
+                                    // Subtle inner glass frame line
+                                    drawRoundRect(
+                                        color = when (stateNow) {
+                                            ScanVisualState.Locked -> Color(0xFF30D158)
+                                            ScanVisualState.Invalid -> Color(0xFFFFB340)
+                                            ScanVisualState.Idle -> Color(0x2EFFFFFF)
+                                        },
+                                        cornerRadius = cornerRadius,
+                                        style = if (stateNow == ScanVisualState.Idle) {
+                                            idleFrameStroke
+                                        } else {
+                                            activeFrameStroke
+                                        },
+                                    )
 
-                        // Flowing cyan-white Liquid Glass scanning beam
-                        if (scanState != ScanVisualState.Locked) {
-                            val padX = 16.dp.toPx()
-                            val padY = 18.dp.toPx()
-                            val y = padY + (h - padY * 2f) * beamProgress
-                            val edgeAlpha = when {
-                                beamProgress < 0.12f -> beamProgress / 0.12f
-                                beamProgress > 0.88f -> (1f - beamProgress) / 0.12f
-                                else -> 1f
-                            }.coerceIn(0f, 1f)
-                            // Soft glow halo
-                            drawRect(
-                                brush = Brush.horizontalGradient(
-                                    0.0f to Color.Transparent,
-                                    0.25f to Color(0xFF38BDF8).copy(alpha = 0.38f * edgeAlpha),
-                                    0.5f to Color.White.copy(alpha = 0.55f * edgeAlpha),
-                                    0.75f to Color(0xFF38BDF8).copy(alpha = 0.38f * edgeAlpha),
-                                    1.0f to Color.Transparent,
-                                    startX = padX,
-                                    endX = w - padX,
-                                ),
-                                topLeft = Offset(padX, y - 5.dp.toPx()),
-                                size = Size(w - padX * 2f, 10.dp.toPx()),
-                            )
-                            // Crisp 2dp center beam
-                            drawRect(
-                                brush = Brush.horizontalGradient(
-                                    0.0f to Color.Transparent,
-                                    0.25f to Color(0xF26ED2FF).copy(alpha = 0.95f * edgeAlpha),
-                                    0.5f to Color.White.copy(alpha = edgeAlpha),
-                                    0.75f to Color(0xF26ED2FF).copy(alpha = 0.95f * edgeAlpha),
-                                    1.0f to Color.Transparent,
-                                    startX = padX,
-                                    endX = w - padX,
-                                ),
-                                topLeft = Offset(padX, y - 1.dp.toPx()),
-                                size = Size(w - padX * 2f, 2.dp.toPx()),
-                            )
-                        }
+                                    drawPath(
+                                        path = bracketsPath,
+                                        color = bracketColor,
+                                        style = bracketStroke,
+                                    )
+                                }
+                            },
+                    )
+
+                    if (scanState != ScanVisualState.Locked) {
+                        ScanBeamOverlay(Modifier.fillMaxSize())
                     }
 
                     // Green lock-on checkmark badge (`.vf-ok`)
@@ -620,7 +619,7 @@ fun QrScannerScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             ScannerCircleButton(
-                onClick = onClose,
+                onClick = { dismiss(onClose) },
                 contentDescription = s.close,
             ) {
                 Icon(
@@ -686,9 +685,11 @@ fun QrScannerScreen(
                 .padding(horizontal = 10.dp, vertical = 7.dp),
         ) {
             val openAlbum: () -> Unit = {
-                photoPickerLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                )
+                if (!flow.closing && scanState != ScanVisualState.Locked) {
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                }
             }
             if (isLandscape) {
                 Column(
@@ -705,7 +706,7 @@ fun QrScannerScreen(
                         label = s.scannerSwitchPaste,
                         icon = Icons.Rounded.Keyboard,
                         fullWidth = true,
-                        onClick = onSwitchToPaste,
+                        onClick = { dismiss(onSwitchToPaste) },
                     )
                 }
             } else {
@@ -721,7 +722,7 @@ fun QrScannerScreen(
                     ScannerDockPill(
                         label = s.scannerSwitchPaste,
                         icon = Icons.Rounded.Keyboard,
-                        onClick = onSwitchToPaste,
+                        onClick = { dismiss(onSwitchToPaste) },
                     )
                 }
             }
@@ -784,48 +785,140 @@ private fun ScannerDockPill(
     }
 }
 
+@Composable
+private fun ScanBeamOverlay(modifier: Modifier = Modifier) {
+    val beamAnim = rememberInfiniteTransition(label = "scanBeam")
+    val beamProgressState = beamAnim.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2300, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "beamY",
+    )
+
+    Spacer(
+        modifier = modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
+            val padX = 16.dp.toPx()
+            val padY = 18.dp.toPx()
+            val beamW = (w - padX * 2f).coerceAtLeast(0f)
+            val travelH = h - padY * 2f
+            val haloHalfH = 5.dp.toPx()
+            val haloSize = Size(beamW, 10.dp.toPx())
+            val coreHalfH = 1.dp.toPx()
+            val coreSize = Size(beamW, 2.dp.toPx())
+            val haloBrush = Brush.horizontalGradient(
+                0.0f to Color.Transparent,
+                0.25f to Color(0xFF38BDF8).copy(alpha = 0.38f),
+                0.5f to Color.White.copy(alpha = 0.55f),
+                0.75f to Color(0xFF38BDF8).copy(alpha = 0.38f),
+                1.0f to Color.Transparent,
+                startX = padX,
+                endX = w - padX,
+            )
+            val coreBrush = Brush.horizontalGradient(
+                0.0f to Color.Transparent,
+                0.25f to Color(0xF26ED2FF).copy(alpha = 0.95f),
+                0.5f to Color.White,
+                0.75f to Color(0xF26ED2FF).copy(alpha = 0.95f),
+                1.0f to Color.Transparent,
+                startX = padX,
+                endX = w - padX,
+            )
+
+            onDrawBehind {
+                val beamProgress = beamProgressState.value
+                val y = padY + travelH * beamProgress
+                val edgeAlpha = when {
+                    beamProgress < 0.12f -> beamProgress / 0.12f
+                    beamProgress > 0.88f -> (1f - beamProgress) / 0.12f
+                    else -> 1f
+                }.coerceIn(0f, 1f)
+                if (edgeAlpha <= 0f || beamW <= 0f) return@onDrawBehind
+
+                // Soft glow halo
+                drawRect(
+                    brush = haloBrush,
+                    topLeft = Offset(padX, y - haloHalfH),
+                    size = haloSize,
+                    alpha = edgeAlpha,
+                )
+                // Crisp 2dp center beam
+                drawRect(
+                    brush = coreBrush,
+                    topLeft = Offset(padX, y - coreHalfH),
+                    size = coreSize,
+                    alpha = edgeAlpha,
+                )
+            }
+        },
+    )
+}
+
 @OptIn(ExperimentalGetImage::class)
 @Composable
 private fun CameraPreviewAndAnalyzer(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     barcodeScanner: com.google.mlkit.vision.barcode.BarcodeScanner,
-    executor: java.util.concurrent.ExecutorService,
-    onCameraBound: (Camera) -> Unit,
+    analysisPaused: AtomicBoolean,
+    onCameraBound: (Camera?) -> Unit,
     onQrDetected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val currentOnQr by rememberUpdatedState(onQrDetected)
     val currentOnCamera by rememberUpdatedState(onCameraBound)
 
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            val previewView = PreviewView(ctx).apply {
-                scaleType = PreviewView.ScaleType.FILL_CENTER
-                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, previewView) {
+        val analysisExecutor = Executors.newSingleThreadExecutor()
+        var disposed = false
+        val disposedAtomic = AtomicBoolean(false)
+        var boundProvider: ProcessCameraProvider? = null
+        var boundPreview: Preview? = null
+        var boundAnalysis: ImageAnalysis? = null
+        var boundCamera: Camera? = null
+
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener({
+            if (disposed || lifecycleOwner.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+                return@addListener
             }
-            val providerFuture = ProcessCameraProvider.getInstance(ctx)
-            providerFuture.addListener({
-                val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
-                val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
-                val analyzer = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-                    .also { analysis ->
-                        analysis.setAnalyzer(executor) { imageProxy ->
-                            val mediaImage = imageProxy.image
-                            if (mediaImage == null) {
-                                imageProxy.close()
-                                return@setAnalyzer
-                            }
+            val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+            val preview = Preview.Builder().build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
+            val analyzer = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { analysis ->
+                    analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        if (disposedAtomic.get() || analysisPaused.get()) {
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
+                        val mediaImage = imageProxy.image
+                        if (mediaImage == null) {
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
+                        try {
                             val inputImage = InputImage.fromMediaImage(
                                 mediaImage,
                                 imageProxy.imageInfo.rotationDegrees,
                             )
                             barcodeScanner.process(inputImage)
                                 .addOnSuccessListener { barcodes ->
+                                    if (disposedAtomic.get() || analysisPaused.get()) return@addOnSuccessListener
                                     val raw = barcodes.firstNotNullOfOrNull { it.rawValue }
                                     if (!raw.isNullOrBlank()) {
                                         currentOnQr(raw)
@@ -834,20 +927,49 @@ private fun CameraPreviewAndAnalyzer(
                                 .addOnCompleteListener {
                                     imageProxy.close()
                                 }
+                        } catch (_: Throwable) {
+                            imageProxy.close()
                         }
                     }
-                runCatching {
-                    provider.unbindAll()
-                    val cam = provider.bindToLifecycle(
-                        lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        analyzer,
-                    )
-                    currentOnCamera(cam)
                 }
-            }, ContextCompat.getMainExecutor(ctx))
-            previewView
-        },
+            runCatching {
+                provider.unbindAll()
+                val cam = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    analyzer,
+                )
+                boundProvider = provider
+                boundPreview = preview
+                boundAnalysis = analyzer
+                boundCamera = cam
+                currentOnCamera(cam)
+            }.onFailure {
+                runCatching { analyzer.clearAnalyzer() }
+            }
+        }, ContextCompat.getMainExecutor(context))
+
+        onDispose {
+            disposed = true
+            disposedAtomic.set(true)
+            runCatching { boundCamera?.cameraControl?.enableTorch(false) }
+            runCatching { boundAnalysis?.clearAnalyzer() }
+            runCatching {
+                val uses = listOfNotNull(boundPreview, boundAnalysis).toTypedArray()
+                if (uses.isNotEmpty()) boundProvider?.unbind(*uses)
+            }
+            analysisExecutor.shutdown()
+            boundCamera = null
+            boundAnalysis = null
+            boundPreview = null
+            boundProvider = null
+            currentOnCamera(null)
+        }
+    }
+
+    AndroidView(
+        factory = { previewView },
+        modifier = modifier.fillMaxSize(),
     )
 }

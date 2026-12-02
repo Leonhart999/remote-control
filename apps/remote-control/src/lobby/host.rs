@@ -76,9 +76,9 @@ use windows::{
                 SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetMenuDefaultItem,
                 SetWindowLongPtrW, SetWindowLongW, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-                WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-                WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE, WM_STYLECHANGING,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND,
+                WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+                WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE, WM_STYLECHANGING,
                 WM_SYSCOMMAND, WNDPROC, WS_SYSMENU,
             },
         },
@@ -441,14 +441,21 @@ unsafe extern "system" fn no_erase_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
     // Windows swaps the backdrop for a plain colour while the window is
     // inactive. Telling the frame it is always active keeps the backdrop; the
     // title bar then always looks active too.
-    if msg == WM_NCACTIVATE && theme::glass() {
+    if msg == WM_NCACTIVATE && theme::has_backdrop() {
         return call(WPARAM(1));
     }
-    // The app theme changed (light / dark): new frame, and a repaint draws
-    // the lobby in the new colours.
-    if msg == WM_SETTINGCHANGE && lparam.0 != 0 {
-        let what = unsafe { windows::core::PCWSTR(lparam.0 as *const u16).to_string() }.unwrap_or_default();
-        if what == "ImmersiveColorSet" && theme::refresh_light() {
+    // System appearance or transparency changed (light/dark, "Transparency
+    // effects", or "Show accent color on title bars"): re-apply frame
+    // attributes and repaint so the lobby switches live.
+    if msg == WM_DWMCOLORIZATIONCOLORCHANGED
+        || (msg == WM_SETTINGCHANGE
+            && (lparam.0 == 0
+                || unsafe { windows::core::PCWSTR(lparam.0 as *const u16).to_string() }
+                    .is_ok_and(|what| what == "ImmersiveColorSet")))
+    {
+        let light_changed = theme::refresh_light();
+        let trans_changed = theme::refresh_transparency();
+        if light_changed || trans_changed || msg == WM_DWMCOLORIZATIONCOLORCHANGED {
             theme::lobby_frame(hwnd);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);

@@ -30,7 +30,10 @@ use rc_proto::{
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
 use serde::Serialize;
-use tokio::{runtime::Runtime, sync::Notify};
+use tokio::{
+    runtime::Runtime,
+    sync::{Notify, watch},
+};
 
 use crate::{
     audio::AudioRuntime,
@@ -420,9 +423,15 @@ struct Inner {
     /// session's foreground service runs): no LAN scans, redials or keepers.
     /// `background_gen` tells which time (a timer from an earlier one does
     /// nothing).
-    in_background: AtomicBool,
+    bg_tx: watch::Sender<bool>,
     background_gen: AtomicU64,
     guests_wake: Arc<Notify>,
+}
+
+impl Inner {
+    fn is_background(&self) -> bool {
+        *self.bg_tx.borrow()
+    }
 }
 
 pub struct Engine {
@@ -499,7 +508,7 @@ impl Engine {
             audio_runtime: Arc::new(AudioRuntime::new(true, 100)),
             cb,
             detoured: AtomicBool::new(detoured),
-            in_background: AtomicBool::new(false),
+            bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
         });
@@ -586,7 +595,12 @@ impl Engine {
                 if let Some(ep) = ep {
                     ep.network_change().await;
                 }
+                if inner.is_background() {
+                    return;
+                }
                 redial_all(&inner);
+            } else if inner.is_background() {
+                return;
             }
             inner.guests_wake.notify_one();
             scan_once(&inner).await;
@@ -600,7 +614,7 @@ impl Engine {
     pub fn on_foreground(&self) {
         // Called on a Java thread; `check_relays` spawns for a 只走中转 line's own endpoint.
         let _guard = self.rt.enter();
-        let was_background = self.inner.in_background.swap(false, Ordering::SeqCst);
+        let was_background = self.inner.bg_tx.send_replace(false);
         self.inner.background_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.audio_runtime.set_away(false);
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
@@ -629,15 +643,19 @@ impl Engine {
     /// picture at once; after `BACKGROUND_LIMIT` the session ends.
     pub fn on_background(&self) {
         let inner = self.inner.clone();
-        inner.in_background.store(true, Ordering::SeqCst);
+        inner.bg_tx.send_replace(true);
         inner.audio_runtime.set_away(true);
         let generation = inner.background_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(s) = inner.session.lock().unwrap().as_ref() {
             s.send(Msg::Throttle { fps: THROTTLE_AWAY });
         }
+        let mut bg_rx = inner.bg_tx.subscribe();
         self.rt.spawn(async move {
-            tokio::time::sleep(BACKGROUND_LIMIT).await;
-            if !inner.in_background.load(Ordering::SeqCst)
+            tokio::select! {
+                _ = tokio::time::sleep(BACKGROUND_LIMIT) => {}
+                _ = bg_rx.wait_for(|&bg| !bg) => return,
+            }
+            if !inner.is_background()
                 || inner.background_gen.load(Ordering::SeqCst) != generation
             {
                 return;
@@ -872,7 +890,7 @@ impl Engine {
             self.inner.audio_runtime.set_active_rate_hz(SAMPLE_RATE);
             self.inner
                 .audio_runtime
-                .set_away(self.inner.in_background.load(Ordering::SeqCst));
+                .set_away(self.inner.is_background());
             self.inner.audio_runtime.request_reset();
             serde_json::to_string(&a.to_json()).ok()
         };
@@ -1846,6 +1864,27 @@ fn next_keep_wait(wait: Duration) -> Duration {
     (wait * 2).min(KEEP_WAIT_MAX)
 }
 
+/// Parks while the app is in the background.
+/// Returns `Some(false)` if already foreground, `Some(true)` after waking from
+/// a background pause, or `None` if the watch channel closed.
+async fn wait_foreground(bg_rx: &mut watch::Receiver<bool>) -> Option<bool> {
+    if !*bg_rx.borrow_and_update() {
+        return Some(false);
+    }
+    bg_rx.wait_for(|&bg| !bg).await.ok().map(|_| true)
+}
+
+/// Sleeps for `dur` while the app remains in the foreground.
+/// Returns `Some(true)` if the full duration completed in the foreground,
+/// `Some(false)` if the app entered the background first, or `None` if closed.
+async fn sleep_while_foreground(dur: Duration, bg_rx: &mut watch::Receiver<bool>) -> Option<bool> {
+    tokio::select! {
+        biased;
+        res = bg_rx.wait_for(|&bg| bg) => res.ok().map(|_| false),
+        _ = tokio::time::sleep(dur) => Some(true),
+    }
+}
+
 /// iroh keeps a relay that is not its home only while it sends through it,
 /// and idles its connection there out after 60 s. So while a computer whose
 /// home is a self-hosted relay is online, this phone stays at that relay too
@@ -1856,10 +1895,17 @@ fn next_keep_wait(wait: Duration) -> Duration {
 /// hello. Tried again later and later while it does not get through. Same
 /// rule as the Windows app (`node::keep_loop`).
 async fn keep_loop(inner: Arc<Inner>) {
+    let mut bg_rx = inner.bg_tx.subscribe();
     loop {
-        tokio::time::sleep(KEEP_EVERY).await;
-        if inner.in_background.load(Ordering::SeqCst) {
-            continue;
+        match sleep_while_foreground(KEEP_EVERY, &mut bg_rx).await {
+            None => break,
+            Some(false) => {
+                if wait_foreground(&mut bg_rx).await.is_none() {
+                    break;
+                }
+                continue;
+            }
+            Some(true) => {}
         }
         let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
             continue;
@@ -2009,7 +2055,7 @@ async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
 /// while any relay failed (matching Windows `guests_loop`).
 async fn guests_loop(inner: Arc<Inner>) {
     loop {
-        if inner.in_background.load(Ordering::SeqCst) {
+        if inner.is_background() {
             inner.guests_wake.notified().await;
             continue;
         }
@@ -2032,11 +2078,19 @@ async fn guests_loop(inner: Arc<Inner>) {
 /// one answering at another address than the one in use (an IPv6 address on
 /// IPv4-only Wi-Fi) moves there, as on Windows.
 async fn fallback_loop(inner: Arc<Inner>) {
+    let mut bg_rx = inner.bg_tx.subscribe();
     let mut down_since: Option<Instant> = None;
     loop {
-        tokio::time::sleep(FALLBACK_EVERY).await;
-        if inner.in_background.load(Ordering::SeqCst) {
-            continue;
+        match sleep_while_foreground(FALLBACK_EVERY, &mut bg_rx).await {
+            None => break,
+            Some(false) => {
+                down_since = None;
+                if wait_foreground(&mut bg_rx).await.is_none() {
+                    break;
+                }
+                continue;
+            }
+            Some(true) => {}
         }
         let groups = inner.store.lock().unwrap().own_relay_groups();
         if groups.is_empty() {
@@ -2080,6 +2134,10 @@ async fn fallback_loop(inner: Arc<Inner>) {
                 moved.push((cur, at));
             }
         }
+        if inner.is_background() {
+            down_since = None;
+            continue;
+        }
         let mut changed = !moved.is_empty();
         for (cur, at) in moved {
             ep.remove_relay(&cur).await;
@@ -2116,14 +2174,26 @@ async fn fallback_loop(inner: Arc<Inner>) {
 }
 
 async fn lan_discovery_loop(inner: Arc<Inner>) {
-    let mut tick = tokio::time::interval(LAN_SCAN_INTERVAL);
+    let mut bg_rx = inner.bg_tx.subscribe();
+    let mut wait_first = false;
     loop {
-        tick.tick().await;
-        // Android blocks a background app's network: no scans until it is back.
-        if inner.in_background.load(Ordering::SeqCst) {
-            continue;
+        // Android blocks a background app's network: park until foreground.
+        match wait_foreground(&mut bg_rx).await {
+            None => break,
+            // `on_foreground()` already runs an immediate `scan_once`; wait a
+            // full interval before resuming periodic scans.
+            Some(true) => wait_first = true,
+            Some(false) => {}
+        }
+        if wait_first {
+            match sleep_while_foreground(LAN_SCAN_INTERVAL, &mut bg_rx).await {
+                None => break,
+                Some(false) => continue,
+                Some(true) => {}
+            }
         }
         scan_once(&inner).await;
+        wait_first = true;
     }
 }
 
@@ -2658,7 +2728,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     }
                     continue;
                 }
-                if inner.in_background.load(Ordering::SeqCst) {
+                if inner.is_background() {
                     // The network is blocked in the background: no dial (and no
                     // backoff growing) until the app is back (`redial_all`).
                     wake.notified().await;
@@ -3293,5 +3363,59 @@ mod keep_tests {
         assert_eq!(st.display_host_volume(), 0);
         assert!(st.is_host_muted());
         assert_eq!(st.to_cfg().host_volume, 0);
+    }
+
+    #[tokio::test]
+    async fn wait_foreground_parks_only_while_backgrounded() {
+        let (tx, mut rx) = watch::channel(false);
+        assert_eq!(wait_foreground(&mut rx).await, Some(false));
+
+        tx.send_replace(true);
+        let resumed = tokio::spawn(async move { wait_foreground(&mut rx).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!resumed.is_finished());
+        tx.send_replace(false);
+        assert_eq!(resumed.await.unwrap(), Some(true));
+
+        let (tx2, mut rx2) = watch::channel(true);
+        drop(tx2);
+        assert_eq!(wait_foreground(&mut rx2).await, None);
+    }
+
+    #[tokio::test]
+    async fn sleep_while_foreground_completes_or_interrupts_on_background() {
+        let (tx, mut rx) = watch::channel(false);
+        assert_eq!(
+            sleep_while_foreground(Duration::from_millis(15), &mut rx).await,
+            Some(true)
+        );
+
+        // Already backgrounded: returns immediately without sleeping.
+        tx.send_replace(true);
+        assert_eq!(
+            sleep_while_foreground(Duration::from_secs(60), &mut rx).await,
+            Some(false)
+        );
+
+        // Backgrounded mid-sleep: interrupts promptly.
+        tx.send_replace(false);
+        let tx_bg = tx.clone();
+        let bg_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            tx_bg.send_replace(true);
+        });
+        assert_eq!(
+            sleep_while_foreground(Duration::from_secs(60), &mut rx).await,
+            Some(false)
+        );
+        bg_task.await.unwrap();
+
+        // Channel closed while foreground: returns None promptly.
+        tx.send_replace(false);
+        drop(tx);
+        assert_eq!(
+            sleep_while_foreground(Duration::from_secs(60), &mut rx).await,
+            None
+        );
     }
 }

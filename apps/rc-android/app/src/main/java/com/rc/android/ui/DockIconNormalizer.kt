@@ -23,8 +23,6 @@ import kotlin.math.max
  */
 data class DockIconAsset(
     val bitmap: ImageBitmap,
-    val isFullBleed: Boolean = false,
-    val isDarkGlyph: Boolean = false,
 )
 
 object DockIconNormalizer {
@@ -46,23 +44,17 @@ object DockIconNormalizer {
         var maxX = -1
         var maxY = -1
         var opaqueCount = 0
-        var lumaSum = 0.0
 
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
-                val argb = pixels[row + x]
-                val a = (argb ushr 24) and 0xFF
+                val a = (pixels[row + x] ushr 24) and 0xFF
                 if (a >= ALPHA_THRESHOLD) {
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
                     if (y > maxY) maxY = y
                     opaqueCount++
-                    val r = (argb ushr 16) and 0xFF
-                    val g = (argb ushr 8) and 0xFF
-                    val b = argb and 0xFF
-                    lumaSum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
                 }
             }
         }
@@ -75,7 +67,6 @@ object DockIconNormalizer {
         val ch = maxY - minY + 1
         val boxArea = (cw * ch).coerceAtLeast(1)
         val fillRatio = opaqueCount.toFloat() / boxArea.toFloat()
-        val avgLuma = (lumaSum / opaqueCount.toDouble()).toFloat()
 
         // Apple macOS HIG optical weight equalization on a transparent canvas:
         // - Dense squircles (WeChat, Antigravity, Antigravity-tools): ~85% (matches Launchpad tile)
@@ -114,10 +105,6 @@ object DockIconNormalizer {
         outCanvas.drawBitmap(glyphBmp, 0f, 0f, iconPaint)
         glyphBmp.recycle()
 
-        return DockIconAsset(
-            bitmap = out.asImageBitmap(),
-            isFullBleed = false,
-            isDarkGlyph = avgLuma < 0.28f,
-        )
+        return DockIconAsset(bitmap = out.asImageBitmap())
     }
 }

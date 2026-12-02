@@ -580,6 +580,7 @@ struct State {
     pop_glass: bool,
     tip_glass: bool,
     last_light: bool,
+    last_trans: bool,
     /// Full-screen bar controls in `bar_hwnd`'s client pixels.
     parts: Vec<(Part, RECT)>,
     /// Current screen rects of the full-screen bar and active popup (for `near()`).
@@ -894,6 +895,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             pop_glass,
             tip_glass,
             last_light: theme::light(),
+            last_trans: theme::transparency_enabled(),
             parts: Vec::new(),
             bar_screen: RECT::default(),
             panel_screen: None,
@@ -3401,9 +3403,11 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         st.stats = false;
     }
     let cur_light = theme::light();
-    let theme_changed = cur_light != st.last_light;
+    let cur_trans = theme::transparency_enabled();
+    let theme_changed = cur_light != st.last_light || cur_trans != st.last_trans;
     if theme_changed {
         st.last_light = cur_light;
+        st.last_trans = cur_trans;
         st.collapsed_drawn = false;
     }
     if look.full != st.full {
@@ -3709,7 +3713,11 @@ fn paint_bar_window(hwnd: HWND) {
         let k = (px(96) as f32 / 96.0).max(1.0);
         let pf = |v: f32| v * k;
         let pal = pal_full_bar();
-        let (tint, tint_a) = if st.bar_glass { (pal.glass_tint, pal.glass_bar_a) } else { (pal.bar_bg, 1.0) };
+        let (tint, tint_a) = if st.bar_glass && theme::transparency_enabled() {
+            (pal.glass_tint, pal.glass_bar_a)
+        } else {
+            (pal.bar_bg, 1.0)
+        };
         let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
         let m = measure(&px, &IN_BAR, &look, None);
         let h = px(BAR_H);
@@ -3739,7 +3747,11 @@ fn paint_pop_window(hwnd: HWND) {
     with(|st| {
         let px = gdi::scale(st.owner);
         let pal = pal_popup(look.full);
-        let (tint, tint_a) = if st.pop_glass { (pal.glass_tint, pal.glass_pop_a) } else { (pal.pop_bg, 1.0) };
+        let (tint, tint_a) = if st.pop_glass && theme::transparency_enabled() {
+            (pal.glass_tint, pal.glass_pop_a)
+        } else {
+            (pal.pop_bg, 1.0)
+        };
         let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
         let f = c.font(px(13), false);
         let f_sm = c.font(px(12), false);
@@ -3784,7 +3796,11 @@ fn paint_tip_window(hwnd: HWND) {
     with(|st| {
         let px = gdi::scale(st.owner);
         let pal = pal_popup(st.full);
-        let (tint, tint_a) = if st.tip_glass { (pal.glass_tint, pal.glass_bar_a) } else { (pal.pop_bg, 1.0) };
+        let (tint, tint_a) = if st.tip_glass && theme::transparency_enabled() {
+            (pal.glass_tint, pal.glass_bar_a)
+        } else {
+            (pal.pop_bg, 1.0)
+        };
         let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
         let f = c.font(px(13), false);
         let r = c.size;
@@ -4502,6 +4518,7 @@ mod tests {
             pop_glass: false,
             tip_glass: false,
             last_light: false,
+            last_trans: true,
             parts: Vec::new(),
             bar_screen: RECT::default(),
             panel_screen: None,

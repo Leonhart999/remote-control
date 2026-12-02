@@ -6,7 +6,6 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
-import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
@@ -21,7 +20,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.roundToInt
 
 /**
  * Hardware zero-copy MediaCodec -> SurfaceTexture (OES) -> EGL/GLES 2.0 -> SurfaceView renderer.
@@ -36,7 +34,6 @@ class GlVideoSurfaceView(
     context: Context,
     private val onDecoderSurfaceReady: (Surface) -> Unit,
     private val onDecoderSurfaceDestroyed: (Surface) -> Unit,
-    ambient: Boolean = false,
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
     @Volatile private var streamWidth: Int = 1920
@@ -48,7 +45,6 @@ class GlVideoSurfaceView(
     @Volatile private var bgR: Float = 0f
     @Volatile private var bgG: Float = 0f
     @Volatile private var bgB: Float = 0f
-    @Volatile private var ambientEnabled: Boolean = ambient
     @Volatile private var sampleColorEnabled: Boolean = false
     @Volatile private var colorSampleDirty: Boolean = true
     @Volatile private var colorSampleDirtyMs: Long = 0L
@@ -70,42 +66,46 @@ class GlVideoSurfaceView(
         outsideR: Float = 0f,
         outsideG: Float = 0f,
         outsideB: Float = 0f,
-        ambient: Boolean = ambientEnabled,
         sampleColor: Boolean = false,
         dominantColorCallback: ((Float, Float, Float) -> Unit)? = null,
     ) {
         val newW = streamW.coerceAtLeast(1)
         val newH = streamH.coerceAtLeast(1)
+        val newZoom = zoom.coerceIn(1f, 6f)
+        val newCornerRadius = cornerRadius.coerceAtLeast(0f)
+        val newBgR = outsideR.coerceIn(0f, 1f)
+        val newBgG = outsideG.coerceIn(0f, 1f)
+        val newBgB = outsideB.coerceIn(0f, 1f)
         val sizeChanged = streamWidth != newW || streamHeight != newH
         val sampleActivated = !sampleColorEnabled && sampleColor
-        val changed = sizeChanged ||
-            zoomScale != zoom ||
+        val sampleChanged = sampleColorEnabled != sampleColor
+        val visualChanged = sizeChanged ||
+            zoomScale != newZoom ||
             panX != px ||
             panY != py ||
-            cornerRadiusPx != cornerRadius ||
-            bgR != outsideR ||
-            bgG != outsideG ||
-            bgB != outsideB ||
-            ambientEnabled != ambient ||
-            sampleColorEnabled != sampleColor
+            cornerRadiusPx != newCornerRadius ||
+            bgR != newBgR ||
+            bgG != newBgG ||
+            bgB != newBgB
         streamWidth = newW
         streamHeight = newH
-        zoomScale = zoom.coerceIn(1f, 6f)
+        zoomScale = newZoom
         panX = px
         panY = py
-        cornerRadiusPx = cornerRadius.coerceAtLeast(0f)
-        bgR = outsideR.coerceIn(0f, 1f)
-        bgG = outsideG.coerceIn(0f, 1f)
-        bgB = outsideB.coerceIn(0f, 1f)
-        ambientEnabled = ambient
+        cornerRadiusPx = newCornerRadius
+        bgR = newBgR
+        bgG = newBgG
+        bgB = newBgB
         sampleColorEnabled = sampleColor
         onDominantColor = dominantColorCallback
         if (sampleActivated || sizeChanged) {
-            colorSampleDirty = true
             colorSampleDirtyMs = SystemClock.uptimeMillis()
+            colorSampleDirty = true
         }
-        if (changed) {
+        if (visualChanged) {
             renderThread?.requestRender()
+        } else if (sampleChanged) {
+            renderThread?.wakeForColorSample()
         }
     }
 
@@ -163,25 +163,21 @@ class GlVideoSurfaceView(
         private var uTexSizeLoc = -1
         private var uTexelsPerPxLoc = -1
         private var uBgColorLoc = -1
-        private var uAmbientEnabledLoc = -1
-        private var uAmbientTexelSizeLoc = -1
-        private var uAmbientCoverScaleLoc = -1
         private var aPosLoc = -1
         private var aTexLoc = -1
 
-        // Lazily initialized only when ambient mode is enabled
-        private var ambientProgram = 0
-        private var ambAPosLoc = -1
-        private var ambATexLoc = -1
-        private var ambUStMatrixLoc = -1
-        private var ambUTexelSizeLoc = -1
-        private var ambientFboId = 0
-        private var ambientTexId = 0
-        private var ambientFboW = 0
-        private var ambientFboH = 0
-        private var ambientInitFailed = false
+        // Lazily initialized 4x4 offscreen FBO for Hub tray dominant-color sampling
+        private var colorSampleProgram = 0
+        private var csAPosLoc = -1
+        private var csATexLoc = -1
+        private var csUStMatrixLoc = -1
+        private var csUTexelSizeLoc = -1
+        private var colorSampleFboId = 0
+        private var colorSampleTexId = 0
+        private var colorSampleFboReady = false
+        private var colorSampleInitFailed = false
         private var lastColorSampleMs = 0L
-        private val colorSampleBuf: ByteBuffer = ByteBuffer.allocateDirect(4 * 4 * 4).order(ByteOrder.nativeOrder())
+        private val colorSampleBuf: ByteBuffer = ByteBuffer.allocateDirect(COLOR_SAMPLE_SIZE * COLOR_SAMPLE_SIZE * 4).order(ByteOrder.nativeOrder())
 
         private val quadBuffer: FloatBuffer = ByteBuffer
             .allocateDirect(4 * 4 * 4)
@@ -203,6 +199,12 @@ class GlVideoSurfaceView(
         fun requestRender() {
             synchronized(lock) {
                 renderRequested = true
+                lock.notifyAll()
+            }
+        }
+
+        fun wakeForColorSample() {
+            synchronized(lock) {
                 lock.notifyAll()
             }
         }
@@ -278,6 +280,8 @@ class GlVideoSurfaceView(
 
             while (running.get()) {
                 var drainCount = 0
+                var needDraw = false
+                var sampleTimerReady = false
                 var vw = 0
                 var vh = 0
                 var keepGoing = true
@@ -285,7 +289,7 @@ class GlVideoSurfaceView(
                     while (running.get() && !renderRequested && pendingFrames == 0) {
                         val waitMs = pendingColorSampleWaitMs(hasReceivedFrame)
                         if (waitMs == 0L) {
-                            renderRequested = true
+                            sampleTimerReady = true
                             break
                         }
                         try {
@@ -304,6 +308,7 @@ class GlVideoSurfaceView(
                     } else {
                         drainCount = pendingFrames
                         pendingFrames = 0
+                        needDraw = renderRequested || drainCount > 0
                         renderRequested = false
                         vw = viewportW
                         vh = viewportH
@@ -311,35 +316,42 @@ class GlVideoSurfaceView(
                 }
                 if (!keepGoing) break
 
-                if (drainCount > 0) {
-                    try {
-                        // One latch per queued frame: the last one is the newest picture.
-                        repeat(drainCount) {
-                            st.updateTexImage()
-                        }
-                        st.getTransformMatrix(stMatrix)
-                        val packed = DecodedFrameSizeLedger.lookupPacked(st.timestamp)
-                        if (packed != 0L) {
-                            val fw = (packed ushr 32).toInt()
-                            val fh = (packed and 0xffffffffL).toInt()
-                            if (fw > 0 && fh > 0 && (latchedW != fw || latchedH != fh)) {
-                                latchedW = fw
-                                latchedH = fh
-                                colorSampleDirty = true
-                                colorSampleDirtyMs = SystemClock.uptimeMillis()
+                if (needDraw) {
+                    if (drainCount > 0) {
+                        try {
+                            // One latch per queued frame: the last one is the newest picture.
+                            repeat(drainCount) {
+                                st.updateTexImage()
                             }
+                            st.getTransformMatrix(stMatrix)
+                            val packed = DecodedFrameSizeLedger.lookupPacked(st.timestamp)
+                            if (packed != 0L) {
+                                val fw = (packed ushr 32).toInt()
+                                val fh = (packed and 0xffffffffL).toInt()
+                                if (fw > 0 && fh > 0 && (latchedW != fw || latchedH != fh)) {
+                                    latchedW = fw
+                                    latchedH = fh
+                                    colorSampleDirtyMs = SystemClock.uptimeMillis()
+                                    colorSampleDirty = true
+                                }
+                            }
+                            if (!hasReceivedFrame) {
+                                hasReceivedFrame = true
+                                colorSampleDirtyMs = SystemClock.uptimeMillis()
+                                colorSampleDirty = true
+                            }
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "updateTexImage failed: ${e.message}")
                         }
-                        if (!hasReceivedFrame) {
-                            hasReceivedFrame = true
-                            colorSampleDirty = true
-                            colorSampleDirtyMs = SystemClock.uptimeMillis()
-                        }
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "updateTexImage failed: ${e.message}")
                     }
-                }
 
-                drawFrame(vw, vh, hasReceivedFrame, latchedW, latchedH)
+                    drawFrame(vw, vh, hasReceivedFrame, latchedW, latchedH)
+                    if (hasReceivedFrame) {
+                        maybeSampleDominantColor()
+                    }
+                } else if (sampleTimerReady && hasReceivedFrame) {
+                    maybeSampleDominantColor()
+                }
             }
 
             onDecoderSurfaceDestroyed(decSurf)
@@ -354,14 +366,9 @@ class GlVideoSurfaceView(
             latchedW: Int,
             latchedH: Int,
         ) {
-            val useAmbient = ambientEnabled
             if (!hasFrame) {
                 GLES20.glViewport(0, 0, vw, vh)
-                if (useAmbient) {
-                    GLES20.glClearColor(bgR, bgG, bgB, 1f)
-                } else {
-                    GLES20.glClearColor(0f, 0f, 0f, 1f)
-                }
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
                 GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
                 EGL14.eglSwapBuffers(eglDisplay, eglSurface)
                 return
@@ -393,29 +400,6 @@ class GlVideoSurfaceView(
             val left = cw * 0.5f + panX - scaledW * 0.5f
             val top = ch * 0.5f + panY - scaledH * 0.5f
 
-            var ambientReady = false
-            var coverScaleX = 1f
-            var coverScaleY = 1f
-            if (useAmbient) {
-                val targetW: Int
-                val targetH: Int
-                if (sw >= sh) {
-                    targetW = AMBIENT_LONG_EDGE
-                    targetH = (AMBIENT_LONG_EDGE / streamAspect).roundToInt().coerceIn(8, AMBIENT_LONG_EDGE)
-                } else {
-                    targetH = AMBIENT_LONG_EDGE
-                    targetW = (AMBIENT_LONG_EDGE * streamAspect).roundToInt().coerceIn(8, AMBIENT_LONG_EDGE)
-                }
-                ambientReady = renderAmbientPass(targetW, targetH)
-                if (viewAspect > streamAspect) {
-                    coverScaleX = 1f
-                    coverScaleY = streamAspect / viewAspect
-                } else {
-                    coverScaleX = viewAspect / streamAspect
-                    coverScaleY = 1f
-                }
-            }
-
             GLES20.glViewport(0, 0, vw, vh)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -424,18 +408,6 @@ class GlVideoSurfaceView(
 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
-
-            if (ambientReady) {
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ambientTexId)
-                GLES20.glUniform1f(uAmbientEnabledLoc, 1f)
-                GLES20.glUniform2f(uAmbientTexelSizeLoc, 1f / ambientFboW.toFloat(), 1f / ambientFboH.toFloat())
-                GLES20.glUniform2f(uAmbientCoverScaleLoc, coverScaleX, coverScaleY)
-            } else if (useAmbient) {
-                GLES20.glUniform1f(uAmbientEnabledLoc, 2f)
-            } else {
-                GLES20.glUniform1f(uAmbientEnabledLoc, 0f)
-            }
 
             GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
             GLES20.glUniform2f(uViewSizeLoc, cw, ch)
@@ -458,15 +430,13 @@ class GlVideoSurfaceView(
 
             GLES20.glDisableVertexAttribArray(aPosLoc)
             GLES20.glDisableVertexAttribArray(aTexLoc)
-            if (ambientReady) {
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
-            }
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        }
 
+        private fun maybeSampleDominantColor() {
             // Event-driven dominant-color probe ONLY when Hub Liquid Glass stage tray is active.
             // Samples once (~120ms after frame arrival/resize) and at most once every 3.5s so
             // synchronous glReadPixels never stalls video playback at 2 Hz.
@@ -494,75 +464,85 @@ class GlVideoSurfaceView(
         }
 
         private fun sampleDominantRgb(cb: (Float, Float, Float) -> Unit) {
-            if (!renderAmbientPass(4, 4)) return
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ambientFboId)
+            if (!renderColorSamplePass()) return
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, colorSampleFboId)
             colorSampleBuf.position(0)
-            GLES20.glReadPixels(0, 0, 4, 4, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, colorSampleBuf)
+            GLES20.glReadPixels(
+                0,
+                0,
+                COLOR_SAMPLE_SIZE,
+                COLOR_SAMPLE_SIZE,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                colorSampleBuf,
+            )
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            val pixelCount = COLOR_SAMPLE_SIZE * COLOR_SAMPLE_SIZE
             var rSum = 0f
             var gSum = 0f
             var bSum = 0f
-            for (i in 0 until 16) {
+            for (i in 0 until pixelCount) {
                 val base = i * 4
                 rSum += (colorSampleBuf.get(base).toInt() and 0xFF) / 255f
                 gSum += (colorSampleBuf.get(base + 1).toInt() and 0xFF) / 255f
                 bSum += (colorSampleBuf.get(base + 2).toInt() and 0xFF) / 255f
             }
-            cb(rSum / 16f, gSum / 16f, bSum / 16f)
+            val invCount = 1f / pixelCount.toFloat()
+            cb(rSum * invCount, gSum * invCount, bSum * invCount)
         }
 
-        private fun ensureAmbientGl(targetW: Int, targetH: Int): Boolean {
-            if (ambientInitFailed) return false
-            if (ambientProgram == 0) {
-                val prog = buildProgram(AMBIENT_VERTEX_SHADER, AMBIENT_FRAGMENT_SHADER)
+        private fun ensureColorSampleGl(): Boolean {
+            if (colorSampleInitFailed) return false
+            if (colorSampleProgram == 0) {
+                val prog = buildProgram(COLOR_SAMPLE_VERTEX_SHADER, COLOR_SAMPLE_FRAGMENT_SHADER)
                 if (prog == 0) {
-                    ambientInitFailed = true
+                    colorSampleInitFailed = true
                     return false
                 }
-                ambientProgram = prog
-                ambAPosLoc = GLES20.glGetAttribLocation(prog, "aPos")
-                ambATexLoc = GLES20.glGetAttribLocation(prog, "aTex")
-                ambUStMatrixLoc = GLES20.glGetUniformLocation(prog, "uStMatrix")
-                ambUTexelSizeLoc = GLES20.glGetUniformLocation(prog, "uTexelSize")
-                val ambUTexLoc = GLES20.glGetUniformLocation(prog, "uTex")
-                if (ambUTexLoc >= 0) {
+                colorSampleProgram = prog
+                csAPosLoc = GLES20.glGetAttribLocation(prog, "aPos")
+                csATexLoc = GLES20.glGetAttribLocation(prog, "aTex")
+                csUStMatrixLoc = GLES20.glGetUniformLocation(prog, "uStMatrix")
+                csUTexelSizeLoc = GLES20.glGetUniformLocation(prog, "uTexelSize")
+                val csUTexLoc = GLES20.glGetUniformLocation(prog, "uTex")
+                if (csUTexLoc >= 0) {
                     GLES20.glUseProgram(prog)
-                    GLES20.glUniform1i(ambUTexLoc, 0)
+                    GLES20.glUniform1i(csUTexLoc, 0)
                     GLES20.glUseProgram(0)
                 }
             }
-            if (ambientTexId == 0) {
+            if (colorSampleTexId == 0) {
                 val tex = IntArray(1)
                 GLES20.glGenTextures(1, tex, 0)
-                ambientTexId = tex[0]
-                if (ambientTexId == 0) {
-                    ambientInitFailed = true
+                colorSampleTexId = tex[0]
+                if (colorSampleTexId == 0) {
+                    colorSampleInitFailed = true
                     return false
                 }
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ambientTexId)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, colorSampleTexId)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
             }
-            if (ambientFboId == 0) {
+            if (colorSampleFboId == 0) {
                 val fbo = IntArray(1)
                 GLES20.glGenFramebuffers(1, fbo, 0)
-                ambientFboId = fbo[0]
-                if (ambientFboId == 0) {
-                    ambientInitFailed = true
+                colorSampleFboId = fbo[0]
+                if (colorSampleFboId == 0) {
+                    colorSampleInitFailed = true
                     return false
                 }
             }
-            if (ambientFboW != targetW || ambientFboH != targetH) {
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ambientTexId)
+            if (!colorSampleFboReady) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, colorSampleTexId)
                 GLES20.glTexImage2D(
                     GLES20.GL_TEXTURE_2D,
                     0,
                     GLES20.GL_RGBA,
-                    targetW,
-                    targetH,
+                    COLOR_SAMPLE_SIZE,
+                    COLOR_SAMPLE_SIZE,
                     0,
                     GLES20.GL_RGBA,
                     GLES20.GL_UNSIGNED_BYTE,
@@ -570,74 +550,73 @@ class GlVideoSurfaceView(
                 )
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
 
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ambientFboId)
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, colorSampleFboId)
                 GLES20.glFramebufferTexture2D(
                     GLES20.GL_FRAMEBUFFER,
                     GLES20.GL_COLOR_ATTACHMENT0,
                     GLES20.GL_TEXTURE_2D,
-                    ambientTexId,
+                    colorSampleTexId,
                     0,
                 )
                 val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
                 if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                    Log.w(TAG, "Ambient FBO incomplete: 0x${status.toString(16)}")
-                    ambientInitFailed = true
+                    Log.w(TAG, "Color-sample FBO incomplete: 0x${status.toString(16)}")
+                    colorSampleInitFailed = true
                     return false
                 }
-                ambientFboW = targetW
-                ambientFboH = targetH
+                colorSampleFboReady = true
             }
             return true
         }
 
-        private fun renderAmbientPass(targetW: Int, targetH: Int): Boolean {
-            if (!ensureAmbientGl(targetW, targetH)) return false
+        private fun renderColorSamplePass(): Boolean {
+            if (!ensureColorSampleGl()) return false
 
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, ambientFboId)
-            GLES20.glViewport(0, 0, targetW, targetH)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, colorSampleFboId)
+            GLES20.glViewport(0, 0, COLOR_SAMPLE_SIZE, COLOR_SAMPLE_SIZE)
 
-            GLES20.glUseProgram(ambientProgram)
+            GLES20.glUseProgram(colorSampleProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
 
-            GLES20.glUniformMatrix4fv(ambUStMatrixLoc, 1, false, stMatrix, 0)
-            GLES20.glUniform2f(ambUTexelSizeLoc, 1f / targetW.toFloat(), 1f / targetH.toFloat())
+            GLES20.glUniformMatrix4fv(csUStMatrixLoc, 1, false, stMatrix, 0)
+            val invSize = 1f / COLOR_SAMPLE_SIZE.toFloat()
+            GLES20.glUniform2f(csUTexelSizeLoc, invSize, invSize)
 
             quadBuffer.position(0)
-            GLES20.glEnableVertexAttribArray(ambAPosLoc)
-            GLES20.glVertexAttribPointer(ambAPosLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
+            GLES20.glEnableVertexAttribArray(csAPosLoc)
+            GLES20.glVertexAttribPointer(csAPosLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
 
             quadBuffer.position(2)
-            GLES20.glEnableVertexAttribArray(ambATexLoc)
-            GLES20.glVertexAttribPointer(ambATexLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
+            GLES20.glEnableVertexAttribArray(csATexLoc)
+            GLES20.glVertexAttribPointer(csATexLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-            GLES20.glDisableVertexAttribArray(ambAPosLoc)
-            GLES20.glDisableVertexAttribArray(ambATexLoc)
+            GLES20.glDisableVertexAttribArray(csAPosLoc)
+            GLES20.glDisableVertexAttribArray(csATexLoc)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             return true
         }
 
-        private fun releaseAmbientGl() {
-            if (ambientFboId != 0) {
-                GLES20.glDeleteFramebuffers(1, intArrayOf(ambientFboId), 0)
-                ambientFboId = 0
+        private fun releaseColorSampleGl() {
+            if (colorSampleFboId != 0) {
+                GLES20.glDeleteFramebuffers(1, intArrayOf(colorSampleFboId), 0)
+                colorSampleFboId = 0
             }
-            if (ambientTexId != 0) {
-                GLES20.glDeleteTextures(1, intArrayOf(ambientTexId), 0)
-                ambientTexId = 0
+            if (colorSampleTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(colorSampleTexId), 0)
+                colorSampleTexId = 0
             }
-            if (ambientProgram != 0) {
-                GLES20.glDeleteProgram(ambientProgram)
-                ambientProgram = 0
+            if (colorSampleProgram != 0) {
+                GLES20.glDeleteProgram(colorSampleProgram)
+                colorSampleProgram = 0
             }
-            ambientFboW = 0
-            ambientFboH = 0
-            ambientInitFailed = false
+            colorSampleFboReady = false
+            colorSampleInitFailed = false
         }
 
         private fun initGl(): Boolean {
@@ -685,16 +664,10 @@ class GlVideoSurfaceView(
             uTexSizeLoc = GLES20.glGetUniformLocation(program, "uTexSize")
             uTexelsPerPxLoc = GLES20.glGetUniformLocation(program, "uTexelsPerPx")
             uBgColorLoc = GLES20.glGetUniformLocation(program, "uBgColor")
-            uAmbientEnabledLoc = GLES20.glGetUniformLocation(program, "uAmbientEnabled")
-            uAmbientTexelSizeLoc = GLES20.glGetUniformLocation(program, "uAmbientTexelSize")
-            uAmbientCoverScaleLoc = GLES20.glGetUniformLocation(program, "uAmbientCoverScale")
 
-            // Bind distinct texture units for samplerExternalOES (0) and sampler2D (1)
             GLES20.glUseProgram(program)
             val uTexLoc = GLES20.glGetUniformLocation(program, "uTex")
             if (uTexLoc >= 0) GLES20.glUniform1i(uTexLoc, 0)
-            val uAmbientTexLoc = GLES20.glGetUniformLocation(program, "uAmbientTex")
-            if (uAmbientTexLoc >= 0) GLES20.glUniform1i(uAmbientTexLoc, 1)
             GLES20.glUseProgram(0)
 
             val tex = IntArray(1)
@@ -724,7 +697,7 @@ class GlVideoSurfaceView(
             }
             surfaceTexture = null
 
-            releaseAmbientGl()
+            releaseColorSampleGl()
 
             if (oesTexId != 0) {
                 GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
@@ -752,11 +725,11 @@ class GlVideoSurfaceView(
 
     companion object {
         private const val TAG = "GlVideoSurfaceView"
-        private const val AMBIENT_LONG_EDGE = 32
+        private const val COLOR_SAMPLE_SIZE = 4
         private const val COLOR_SAMPLE_SETTLE_MS = 120L
         private const val COLOR_SAMPLE_INTERVAL_MS = 3500L
 
-        private const val AMBIENT_VERTEX_SHADER = """
+        private const val COLOR_SAMPLE_VERTEX_SHADER = """
             precision mediump float;
             attribute vec2 aPos;
             attribute vec2 aTex;
@@ -767,7 +740,7 @@ class GlVideoSurfaceView(
             }
         """
 
-        private const val AMBIENT_FRAGMENT_SHADER = """
+        private const val COLOR_SAMPLE_FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
 
@@ -814,7 +787,6 @@ class GlVideoSurfaceView(
             const vec3 LUMA_W = vec3(0.2126, 0.7152, 0.0722);
 
             uniform samplerExternalOES uTex;
-            uniform sampler2D uAmbientTex;
             uniform mat4 uStMatrix;
             uniform vec2 uViewSize;
             uniform vec4 uVideoRect; // left, top, width, height in top-left px
@@ -822,9 +794,6 @@ class GlVideoSurfaceView(
             uniform vec2 uTexSize;
             uniform float uTexelsPerPx;
             uniform vec3 uBgColor;
-            uniform float uAmbientEnabled;
-            uniform vec2 uAmbientTexelSize;
-            uniform vec2 uAmbientCoverScale;
 
             varying vec2 vScreenUv;
 
@@ -838,21 +807,6 @@ class GlVideoSurfaceView(
                 vec2 clamped = clamp(stNorm, halfTexel, vec2(1.0) - halfTexel);
                 vec2 uv = (uStMatrix * vec4(clamped, 0.0, 1.0)).xy;
                 return texture2D(uTex, uv).rgb;
-            }
-
-            vec3 sampleAmbient(vec2 uv) {
-                vec2 t = uAmbientTexelSize;
-                vec3 acc =
-                    texture2D(uAmbientTex, uv + vec2(-t.x, -t.y)).rgb * 1.0 +
-                    texture2D(uAmbientTex, uv + vec2( 0.0, -t.y)).rgb * 2.0 +
-                    texture2D(uAmbientTex, uv + vec2( t.x, -t.y)).rgb * 1.0 +
-                    texture2D(uAmbientTex, uv + vec2(-t.x,  0.0)).rgb * 2.0 +
-                    texture2D(uAmbientTex, uv                   ).rgb * 4.0 +
-                    texture2D(uAmbientTex, uv + vec2( t.x,  0.0)).rgb * 2.0 +
-                    texture2D(uAmbientTex, uv + vec2(-t.x,  t.y)).rgb * 1.0 +
-                    texture2D(uAmbientTex, uv + vec2( 0.0,  t.y)).rgb * 2.0 +
-                    texture2D(uAmbientTex, uv + vec2( t.x,  t.y)).rgb * 1.0;
-                return acc * 0.0625;
             }
 
             // 5-tap Catmull-Rom cubic luma resampling matching the Windows viewer (torgb.rs):
@@ -1019,31 +973,7 @@ class GlVideoSurfaceView(
                 // Map screen pixel into video normalized [0..1] (top-left origin)
                 vec2 vidUv = (px - uVideoRect.xy) / uVideoRect.zw;
                 if (vidUv.x < 0.0 || vidUv.x > 1.0 || vidUv.y < 0.0 || vidUv.y > 1.0) {
-                    vec3 barCol;
-                    if (uAmbientEnabled > 1.5) {
-                        barCol = uBgColor;
-                    } else if (uAmbientEnabled > 0.5) {
-                        vec2 covUv = (vScreenUv - 0.5) * uAmbientCoverScale + 0.5;
-                        vec2 ambUv = vec2(covUv.x, 1.0 - covUv.y);
-                        vec3 amb = sampleAmbient(ambUv);
-                        float luma = dot(amb, LUMA_W);
-                        amb = clamp(mix(vec3(luma), amb, 1.4), 0.0, 1.0) * 0.5;
-
-                        vec2 clampedPx = clamp(px, uVideoRect.xy, uVideoRect.xy + uVideoRect.zw);
-                        float distToVideo = length(px - clampedPx);
-                        float shadow = mix(0.55, 1.0, smoothstep(0.0, 14.0, distToVideo));
-                        barCol = amb * shadow;
-                    } else if (uCornerRadius > 0.5) {
-                        barCol = uBgColor;
-                    } else {
-                        barCol = vec3(0.0);
-                    }
-                    if (uCornerRadius > 0.5) {
-                        vec2 halfView = uViewSize * 0.5;
-                        float d = sdRoundedBox(px - halfView, halfView, uCornerRadius);
-                        float mask = 1.0 - smoothstep(-0.75, 0.75, d);
-                        barCol = mix(uBgColor, barCol, mask);
-                    }
+                    vec3 barCol = (uCornerRadius > 0.5) ? uBgColor : vec3(0.0);
                     gl_FragColor = vec4(barCol, 1.0);
                     return;
                 }

@@ -62,6 +62,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -85,6 +86,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -97,6 +99,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.AudioState
@@ -282,14 +285,16 @@ class HaloState internal constructor() {
 }
 
 @Composable
-fun rememberHalo(): HaloState {
+fun rememberHalo(active: Boolean = true): HaloState {
     val halo = remember { HaloState() }
-    LaunchedEffect(halo) {
+    LaunchedEffect(halo, active) {
+        if (!active) return@LaunchedEffect
+        val baseAngle = halo.angle.floatValue
         val start = withFrameNanos { it }
         while (true) {
             withFrameNanos { now ->
                 val ms = (now - start) / 1_000_000L
-                halo.angle.floatValue = (ms % HALO_TURN_MS) * 360f / HALO_TURN_MS
+                halo.angle.floatValue = (baseAngle + (ms % HALO_TURN_MS) * 360f / HALO_TURN_MS) % 360f
             }
             delay(HALO_FRAME_MS)
         }
@@ -795,7 +800,7 @@ fun Modifier.liquidPress(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     // Matches android.html `.lp` tactile curve: quick compress, bouncy Apple spring release
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (pressed && enabled) pressedScale else 1f,
         animationSpec = if (pressed) {
             tween(durationMillis = 70)
@@ -809,7 +814,11 @@ fun Modifier.liquidPress(
     )
     val haptics = LocalHapticFeedback.current
     this
-        .scale(scale)
+        .graphicsLayer {
+            val s = scaleState.value
+            scaleX = s
+            scaleY = s
+        }
         .clickable(
             interactionSource = interaction,
             indication = null,
@@ -833,9 +842,9 @@ fun StatusDot(
     size: Dp = 6.5.dp,
     modifier: Modifier = Modifier,
 ) {
-    val alpha = if (breathing) {
+    val alphaState: State<Float>? = if (breathing) {
         val inf = rememberInfiniteTransition(label = "dotBreath")
-        val a by inf.animateFloat(
+        inf.animateFloat(
             initialValue = 0.45f,
             targetValue = 1.0f,
             animationSpec = infiniteRepeatable(
@@ -844,16 +853,16 @@ fun StatusDot(
             ),
             label = "dotAlpha",
         )
-        a
     } else {
-        1f
+        null
     }
 
     Box(
         modifier = modifier
             .size(size)
-            .clip(CircleShape)
-            .background(color.copy(alpha = alpha)),
+            .drawBehind {
+                drawCircle(color = color.copy(alpha = alphaState?.value ?: 1f))
+            },
     )
 }
 
@@ -1107,7 +1116,7 @@ fun QualitySegmentedRow(
     val currentOnSelect by rememberUpdatedState(onSelect)
     val haptics = LocalHapticFeedback.current
     val selectedIndex = options.indexOfFirst { it.first == selectedValue }.coerceAtLeast(0)
-    val thumbPos by animateFloatAsState(
+    val thumbPosState = animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
         label = "segThumb",
@@ -1128,15 +1137,17 @@ fun QualitySegmentedRow(
                 .padding(2.dp),
         ) {
             val segW = maxWidth / options.size
-            // Sliding thumb under the selected label
+            val thumbShape = RoundedCornerShape(7.dp)
+            // Sliding translucent glass thumb under the selected label (no elevation shadow:
+            // Android's RenderNode shadow casts a dark inner box behind semi-transparent fills).
             Box(
                 modifier = Modifier
-                    .offset(x = segW * thumbPos)
+                    .offset { IntOffset((segW.toPx() * thumbPosState.value).roundToInt(), 0) }
                     .width(segW)
                     .fillMaxHeight()
-                    .shadow(2.dp, RoundedCornerShape(7.dp))
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(RcInk.thumb),
+                    .clip(thumbShape)
+                    .background(RcInk.thumb)
+                    .border(0.5.dp, Color(0x33FFFFFF), thumbShape),
             )
             Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 options.forEachIndexed { i, (value, label) ->

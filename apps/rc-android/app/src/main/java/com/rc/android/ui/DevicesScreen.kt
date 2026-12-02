@@ -7,6 +7,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -69,6 +70,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -80,7 +82,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -113,7 +115,7 @@ import com.rc.android.model.RcUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DevicesScreen(
     state: RcUiState,
@@ -123,6 +125,7 @@ fun DevicesScreen(
     onClearPasteFeedback: () -> Unit,
     onOpenScanner: () -> Unit,
     openAddSheetTrigger: Int = 0,
+    animationsActive: Boolean = true,
     onSelectDevice: (DeviceItem) -> Unit,
     onRememberDevice: (DeviceItem) -> Unit,
     onAgreeRemember: (DeviceItem) -> Unit,
@@ -232,56 +235,14 @@ fun DevicesScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            val plusHaptics = LocalHapticFeedback.current
-                            val plusInteraction = remember { MutableInteractionSource() }
-                            val plusPressed by plusInteraction.collectIsPressedAsState()
-                            val plusScale by androidx.compose.animation.core.animateFloatAsState(
-                                targetValue = if (plusPressed) 0.90f else 1f,
-                                animationSpec = if (plusPressed) tween(70) else spring(0.66f, 460f),
-                                label = "plusScale",
+                            DevicesAddButton(
+                                contentDescription = s.addComputerDesc,
+                                onClick = {
+                                    onClearPasteFeedback()
+                                    addSheetOpen = true
+                                },
+                                onLongClick = onOpenScanner,
                             )
-                            val plusRim = Brush.linearGradient(
-                                0.0f to c.rimHi,
-                                0.36f to c.rimMid,
-                                0.66f to Color.Transparent,
-                                1.0f to c.rimLo,
-                            )
-                            val plusShadow = if (c.isDark) Color(0x66000000) else Color(0x2619233A)
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .scale(plusScale)
-                                    .shadow(
-                                        elevation = if (c.isDark) 6.dp else 5.dp,
-                                        shape = CircleShape,
-                                        ambientColor = plusShadow,
-                                        spotColor = plusShadow,
-                                    )
-                                    .clip(CircleShape)
-                                    .background(c.navBtnBg)
-                                    .border(width = 0.85.dp, brush = plusRim, shape = CircleShape)
-                                    .combinedClickable(
-                                        interactionSource = plusInteraction,
-                                        indication = null,
-                                        onClick = {
-                                            plusHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onClearPasteFeedback()
-                                            addSheetOpen = true
-                                        },
-                                        onLongClick = {
-                                            plusHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onOpenScanner()
-                                        },
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = s.addComputerDesc,
-                                    tint = c.label,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                            }
                             LiquidNavCircleButton(
                                 onClick = onOpenSettings,
                                 contentDescription = s.settings,
@@ -430,6 +391,7 @@ fun DevicesScreen(
                                     devices = activeDevices,
                                     isWide = isWide,
                                     isOfflineSection = false,
+                                    animationsActive = animationsActive,
                                     renamingDeviceId = renamingDeviceId,
                                     onStartRename = { renamingDeviceId = it.id },
                                     onCommitRename = { dev, newName ->
@@ -463,7 +425,7 @@ fun DevicesScreen(
                                             horizontalArrangement = Arrangement.Center,
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            StatusDot(color = c.label2, breathing = true, size = 7.dp)
+                                            StatusDot(color = c.label2, breathing = animationsActive, size = 7.dp)
                                             Spacer(Modifier.width(10.dp))
                                             Text(
                                                 text = s.scanningLanEmpty,
@@ -483,6 +445,7 @@ fun DevicesScreen(
                                     devices = offlineDevices,
                                     isWide = isWide,
                                     isOfflineSection = true,
+                                    animationsActive = animationsActive,
                                     renamingDeviceId = renamingDeviceId,
                                     onStartRename = { renamingDeviceId = it.id },
                                     onCommitRename = { dev, newName ->
@@ -864,6 +827,69 @@ fun DevicesScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DevicesAddButton(
+    contentDescription: String,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val plusScaleState = animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = if (pressed) tween(70) else spring(0.66f, 460f),
+        label = "plusScale",
+    )
+    val plusRim = Brush.linearGradient(
+        0.0f to c.rimHi,
+        0.36f to c.rimMid,
+        0.66f to Color.Transparent,
+        1.0f to c.rimLo,
+    )
+    val plusShadow = if (c.isDark) Color(0x66000000) else Color(0x2619233A)
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .graphicsLayer {
+                val s = plusScaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .shadow(
+                elevation = if (c.isDark) 6.dp else 5.dp,
+                shape = CircleShape,
+                ambientColor = plusShadow,
+                spotColor = plusShadow,
+            )
+            .clip(CircleShape)
+            .background(c.navBtnBg)
+            .border(width = 0.85.dp, brush = plusRim, shape = CircleShape)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                },
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Add,
+            contentDescription = contentDescription,
+            tint = c.label,
+            modifier = Modifier.size(19.dp),
+        )
+    }
+}
+
 @Composable
 private fun DeviceSectionHeader(
     title: String,
@@ -900,6 +926,7 @@ private fun DeviceGroupSection(
     devices: List<DeviceItem>,
     isWide: Boolean,
     isOfflineSection: Boolean,
+    animationsActive: Boolean,
     renamingDeviceId: String?,
     onStartRename: (DeviceItem) -> Unit,
     onCommitRename: (DeviceItem, String) -> Unit,
@@ -935,6 +962,7 @@ private fun DeviceGroupSection(
                                 DeviceRow(
                                     device = device,
                                     isRenaming = renamingDeviceId == device.id,
+                                    animationsActive = animationsActive,
                                     onStartRename = { onStartRename(device) },
                                     onCommitRename = { onCommitRename(device, it) },
                                     onCancelRename = onCancelRename,
@@ -961,6 +989,7 @@ private fun DeviceGroupSection(
                     DeviceRow(
                         device = device,
                         isRenaming = renamingDeviceId == device.id,
+                        animationsActive = animationsActive,
                         onStartRename = { onStartRename(device) },
                         onCommitRename = { onCommitRename(device, it) },
                         onCancelRename = onCancelRename,
@@ -985,6 +1014,7 @@ private fun DeviceGroupSection(
 private fun DeviceRow(
     device: DeviceItem,
     isRenaming: Boolean,
+    animationsActive: Boolean,
     onStartRename: () -> Unit,
     onCommitRename: (String) -> Unit,
     onCancelRename: () -> Unit,
@@ -1005,9 +1035,9 @@ private fun DeviceRow(
     val canTapRow = !isRenaming && (device.isOnline || device.status == "checking" || isUnreachOrRefused || askIn)
     var menuExpanded by remember { mutableStateOf(false) }
 
-    val askPulse = if (askIn) {
+    val askPulseState: State<Float>? = if (askIn && animationsActive) {
         val inf = rememberInfiniteTransition(label = "askPulse")
-        val v by inf.animateFloat(
+        inf.animateFloat(
             initialValue = 0.72f,
             targetValue = 1.22f,
             animationSpec = infiniteRepeatable(
@@ -1016,21 +1046,23 @@ private fun DeviceRow(
             ),
             label = "askAlpha",
         )
-        v
     } else {
-        1f
+        null
     }
 
     val rowBgModifier = if (askIn) {
-        Modifier.background(
-            Brush.linearGradient(
-                listOf(
-                    c.askGradA.copy(alpha = (c.askGradA.alpha * askPulse).coerceIn(0f, 0.42f)),
-                    c.askGradB.copy(alpha = (c.askGradB.alpha * askPulse).coerceIn(0f, 0.24f)),
-                    c.askGradC,
+        Modifier.drawBehind {
+            val p = askPulseState?.value ?: 1f
+            drawRect(
+                brush = Brush.linearGradient(
+                    listOf(
+                        c.askGradA.copy(alpha = (c.askGradA.alpha * p).coerceIn(0f, 0.42f)),
+                        c.askGradB.copy(alpha = (c.askGradB.alpha * p).coerceIn(0f, 0.24f)),
+                        c.askGradC,
+                    ),
                 ),
-            ),
-        )
+            )
+        }
     } else {
         Modifier
     }
@@ -1061,7 +1093,10 @@ private fun DeviceRow(
                     .width(3.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
-                    .background(c.warn.copy(alpha = (0.70f * askPulse).coerceIn(0.45f, 1f))),
+                    .drawBehind {
+                        val p = askPulseState?.value ?: 1f
+                        drawRect(color = c.warn.copy(alpha = (0.70f * p).coerceIn(0.45f, 1f)))
+                    },
             )
         }
 
@@ -1143,7 +1178,7 @@ private fun DeviceRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (dotColor != null) {
-                    StatusDot(color = dotColor, breathing = dotBreathing, size = 7.dp)
+                    StatusDot(color = dotColor, breathing = dotBreathing && animationsActive, size = 7.dp)
                 }
                 Text(
                     text = subText,

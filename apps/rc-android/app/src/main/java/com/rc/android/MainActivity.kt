@@ -20,9 +20,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -37,10 +39,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -59,9 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,6 +88,7 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    @OptIn(ExperimentalAnimationApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -114,9 +113,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by vm.ui.collectAsState()
-            // Passed down as State and read only where shown, so 4–60 Hz updates skip this tree.
+            // Passed down as State and read only where shown, so 4 Hz updates skip this tree.
             val liveStats = vm.liveStats.collectAsState()
-            val hostCursor = vm.hostCursor.collectAsState()
             val updater = remember { vm.updater(this@MainActivity) }
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
@@ -217,6 +215,11 @@ class MainActivity : ComponentActivity() {
                     ) { layer ->
                         when (layer) {
                             AppLayer.Devices -> Box(Modifier.fillMaxSize()) {
+                                val settingsTransition = updateTransition(settingsOpen, label = "settingsVis")
+                                val qrTransition = updateTransition(qrScannerOpen, label = "qrVis")
+                                val devicesAnimationsActive =
+                                    !(settingsTransition.currentState && settingsTransition.targetState) &&
+                                        !(qrTransition.currentState && qrTransition.targetState)
                                 DevicesScreen(
                                     state = state,
                                     onOpenSettings = { settingsOpen = true },
@@ -226,6 +229,7 @@ class MainActivity : ComponentActivity() {
                                     onClearPasteFeedback = { vm.clearPasteFeedback() },
                                     onOpenScanner = { qrScannerOpen = true },
                                     openAddSheetTrigger = openAddSheetTrigger,
+                                    animationsActive = devicesAnimationsActive,
                                     onSelectDevice = { dev ->
                                         val (w, h) = currentScreenPixels()
                                         vm.connectToDevice(dev, w, h, currentScreenHz())
@@ -241,8 +245,8 @@ class MainActivity : ComponentActivity() {
                                         vm.showToast(strings.toastRechecking)
                                     },
                                 )
-                                AnimatedVisibility(
-                                    visible = settingsOpen,
+                                settingsTransition.AnimatedVisibility(
+                                    visible = { it },
                                     enter = fadeIn(tween(180)) + slideInHorizontally(tween(240)) { it / 3 },
                                     exit = fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { it / 3 },
                                 ) {
@@ -269,8 +273,8 @@ class MainActivity : ComponentActivity() {
                                         onBack = { settingsOpen = false },
                                     )
                                 }
-                                AnimatedVisibility(
-                                    visible = qrScannerOpen,
+                                qrTransition.AnimatedVisibility(
+                                    visible = { it },
                                     enter = fadeIn(tween(200)) + scaleIn(
                                         initialScale = 1.04f,
                                         animationSpec = spring(dampingRatio = 0.84f, stiffness = 380f),
@@ -313,6 +317,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             AppLayer.Fullscreen -> {
+                                val hostCursor = vm.hostCursor.collectAsState()
                                 FullscreenScreen(
                                     state = state,
                                     liveStats = liveStats,

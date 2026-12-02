@@ -315,11 +315,17 @@ private fun <T> SettingsSegmentedControl(
                         .offset { IntOffset(drawLeftPx.roundToInt(), 0) }
                         .width(with(density) { drawWidthPx.toDp() })
                         .height(28.dp)
-                        .shadow(
-                            elevation = 3.dp,
-                            shape = pillShape,
-                            ambientColor = Color(0x28000000),
-                            spotColor = Color(0x28000000),
+                        .then(
+                            if (!c.isDark) {
+                                Modifier.shadow(
+                                    elevation = 3.dp,
+                                    shape = pillShape,
+                                    ambientColor = Color(0x28000000),
+                                    spotColor = Color(0x28000000),
+                                )
+                            } else {
+                                Modifier
+                            },
                         )
                         .clip(pillShape)
                         .background(c.segThumb)

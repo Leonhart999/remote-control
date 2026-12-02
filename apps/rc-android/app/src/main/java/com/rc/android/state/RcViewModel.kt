@@ -67,6 +67,7 @@ import java.net.Inet6Address
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
@@ -90,6 +91,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val audioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-audio-ctrl").apply { isDaemon = true }
     }
+    /** Serializes session/view control JNI calls so connect/disconnect, focus, watch-windows, and quality stay ordered. */
+    private val sessionCtrlExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rc-session-ctrl").apply { isDaemon = true }
+    }
     /** Decodes icon/thumbnail PNGs: the native thread that delivers them also forwards input. */
     private val imageExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-image-decode").apply { isDaemon = true }
@@ -98,6 +103,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val audioPlayer = AudioPlayer()
     private val pendingLiveVolume = AtomicInteger(-1)
     private val pendingLiveHostVolume = AtomicInteger(-1)
+    private val sessionGen = AtomicLong(0L)
 
     @Volatile
     private var appInForeground = true
@@ -161,8 +167,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         val deviceName = customName.ifEmpty { modelName }
         val selfForm = if (appCtx.resources.configuration.smallestScreenWidthDp >= 600) 4 else 3
-        val broadcasts = collectBroadcastAddresses(appCtx)
-        val subnets = collectLocalSubnets(appCtx)
+        val net = queryActiveNetwork(appCtx, includeKey = true)
+        val broadcasts = extractBroadcastAddresses(net.props)
+        val subnets = extractLocalSubnets(net.props)
         ioExecutor.execute {
             val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
             if (err.isNotEmpty()) {
@@ -181,7 +188,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
             RcNative.nativeTriggerScan()
         }
-        watchNetwork(appCtx)
+        watchNetwork(appCtx, net.key)
         watchSessionService(appCtx)
     }
 
@@ -228,10 +235,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var lastNetworkKey: String? = null
     private val networkSettled = Runnable { onNetworkSettled() }
 
-    private fun watchNetwork(appCtx: Context) {
+    private fun watchNetwork(appCtx: Context, initialKey: String) {
         if (networkCallback != null) return
         val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        lastNetworkKey = networkKey(appCtx)
+        lastNetworkKey = initialKey
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = networkMaybeChanged()
             override fun onLost(network: Network) = networkMaybeChanged()
@@ -256,12 +263,12 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun onNetworkSettled() {
         val ctx = appContext ?: return
-        val key = networkKey(ctx)
+        val net = queryActiveNetwork(ctx, includeKey = true)
         // Capability callbacks also fire for signal strength and the like: skip those.
-        if (key == lastNetworkKey) return
-        lastNetworkKey = key
-        val broadcasts = collectBroadcastAddresses(ctx)
-        val subnets = collectLocalSubnets(ctx)
+        if (net.key == lastNetworkKey) return
+        lastNetworkKey = net.key
+        val broadcasts = extractBroadcastAddresses(net.props)
+        val subnets = extractLocalSubnets(net.props)
         ioExecutor.execute {
             // Empty too: the old Wi-Fi's broadcast address is no use on mobile data.
             RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
@@ -270,14 +277,30 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    /** What the engine cares about: which network, how it is reached, and its addresses. */
-    private fun networkKey(context: Context): String {
+    private class ActiveNetworkQuery(
+        val props: LinkProperties?,
+        val key: String,
+    )
+
+    /**
+     * Single ConnectivityManager query returning [LinkProperties] and, when [includeKey] is true,
+     * a stable network fingerprint (which network, transports, interface, and sorted addresses).
+     */
+    private fun queryActiveNetwork(context: Context, includeKey: Boolean): ActiveNetworkQuery {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return ""
-            val net = cm.activeNetwork ?: return "none"
-            val caps = cm.getNetworkCapabilities(net)
-            val props = cm.getLinkProperties(net)
+                ?: return ActiveNetworkQuery(props = null, key = "")
+            val active = cm.activeNetwork
+                ?: return ActiveNetworkQuery(props = null, key = if (includeKey) "none" else "")
+            val props = runCatching { cm.getLinkProperties(active) }
+                .onFailure { Log.w(TAG, "getLinkProperties error: ${it.message}") }
+                .getOrNull()
+            if (!includeKey) {
+                return ActiveNetworkQuery(props = props, key = "")
+            }
+            val caps = runCatching { cm.getNetworkCapabilities(active) }
+                .onFailure { Log.w(TAG, "getNetworkCapabilities error: ${it.message}") }
+                .getOrNull()
             val transports = listOf(
                 NetworkCapabilities.TRANSPORT_WIFI,
                 NetworkCapabilities.TRANSPORT_CELLULAR,
@@ -287,19 +310,22 @@ class RcViewModel : ViewModel(), NativeCallback {
             val addrs = props?.linkAddresses.orEmpty()
                 .mapNotNull { it.address?.hostAddress }
                 .sorted()
-            "$net|$transports|${props?.interfaceName}|$addrs"
+            val key = "$active|$transports|${props?.interfaceName}|$addrs"
+            ActiveNetworkQuery(props = props, key = key)
         } catch (e: Throwable) {
-            Log.w(TAG, "networkKey error: ${e.message}")
-            ""
+            Log.w(TAG, "queryActiveNetwork error: ${e.message}")
+            ActiveNetworkQuery(props = null, key = "")
         }
     }
 
     /** The app came back to the foreground: computers waiting out a redial backoff are tried now. */
     fun onForeground(context: Context) {
         appInForeground = true
-        val broadcasts = collectBroadcastAddresses(context.applicationContext)
-        val subnets = collectLocalSubnets(context.applicationContext)
+        val appCtx = context.applicationContext
         lifecycleExecutor.execute {
+            val net = queryActiveNetwork(appCtx, includeKey = false)
+            val broadcasts = extractBroadcastAddresses(net.props)
+            val subnets = extractLocalSubnets(net.props)
             RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
             RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
             RcNative.nativeOnForeground()
@@ -314,8 +340,9 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun triggerScan(context: Context) {
-        val broadcasts = collectBroadcastAddresses(context)
+        val appCtx = context.applicationContext
         ioExecutor.execute {
+            val broadcasts = extractBroadcastAddresses(queryActiveNetwork(appCtx, includeKey = false).props)
             if (broadcasts.isNotEmpty()) {
                 RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
             }
@@ -451,6 +478,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHeightPx: Int,
         screenHz: Int = 60,
     ) {
+        val gen = sessionGen.incrementAndGet()
         decoder.resetSession()
         audioPlayer.stopAndRelease()
         val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
@@ -471,7 +499,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
         val initRelayOnly = _ui.value.quality.relayOnly
-        ioExecutor.execute {
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() != gen) return@execute
             val err = RcNative.nativeConnect(
                 device.id,
                 initFitW,
@@ -486,11 +515,15 @@ class RcViewModel : ViewModel(), NativeCallback {
                 // Before the handshake goes out: the Hub preview starts at its low preset.
                 sendHostQualityNow()
             } else {
-                _ui.update {
-                    it.copy(
-                        sessionPhase = SessionPhase.Error,
-                        sessionMessage = err,
-                    )
+                _ui.update { st ->
+                    if (sessionGen.get() != gen) {
+                        st
+                    } else {
+                        st.copy(
+                            sessionPhase = SessionPhase.Error,
+                            sessionMessage = err,
+                        )
+                    }
                 }
             }
         }
@@ -504,17 +537,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun enterFullscreen() {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
-            ioExecutor.execute {
-                if (st.activeWindow != null) {
-                    RcNative.nativeFocusWindow(0L)
-                }
-                RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_OFF)
-            }
+            val needClearFocus = st.activeWindow != null
             _ui.update {
                 it.copy(
                     layer = AppLayer.Fullscreen,
                     activeWindow = null,
                 )
+            }
+            sessionCtrlExecutor.execute {
+                if (needClearFocus) {
+                    RcNative.nativeFocusWindow(0L)
+                }
+                sendWatchWindowsNow()
             }
             syncHostQuality()
         }
@@ -524,32 +558,33 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
             val needRestore = st.activeWindow != null
-            ioExecutor.execute {
-                RcNative.nativeReleaseAll()
-                if (needRestore) {
-                    RcNative.nativeFocusWindow(0L)
-                }
-                RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_FULL)
-            }
             _ui.update {
                 it.copy(
                     layer = AppLayer.Hub,
                     activeWindow = null,
                 )
             }
+            sessionCtrlExecutor.execute {
+                RcNative.nativeReleaseAll()
+                if (needRestore) {
+                    RcNative.nativeFocusWindow(0L)
+                }
+                sendWatchWindowsNow()
+            }
             syncHostQuality()
         }
     }
 
     fun disconnectAndReturnToDevices() {
+        sessionGen.incrementAndGet()
         decoder.resetSession()
         audioPlayer.stopAndRelease()
         pendingLiveVolume.set(-1)
         pendingLiveHostVolume.set(-1)
-        ioExecutor.execute { RcNative.nativeDisconnect() }
         _ui.update { it.withoutSession() }
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
+        sessionCtrlExecutor.execute { RcNative.nativeDisconnect() }
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
@@ -628,7 +663,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun focusWindow(window: RunningWindowItem) {
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
-        ioExecutor.execute { RcNative.nativeFocusWindow(window.hwnd) }
         _ui.update { st ->
             val nextMonitor = if (window.monitor in st.monitors.indices) {
                 window.monitor
@@ -648,8 +682,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 layer = nextLayer,
             )
         }
-        if (_ui.value.layer == AppLayer.Fullscreen) {
-            ioExecutor.execute { RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_OFF) }
+        val inFullscreen = _ui.value.layer == AppLayer.Fullscreen
+        sessionCtrlExecutor.execute {
+            RcNative.nativeFocusWindow(window.hwnd)
+            if (inFullscreen) {
+                sendWatchWindowsNow()
+            }
         }
         syncHostQuality()
     }
@@ -786,6 +824,28 @@ class RcViewModel : ViewModel(), NativeCallback {
         audioExecutor.execute { RcNative.nativeSetAudioOptions(next.lossless, next.channels) }
     }
 
+    private val watchWindowsLock = Any()
+
+    /**
+     * Keeps the host's window-thumbnail subscription aligned with the current layer:
+     * Hub previews need full thumbnails, while Fullscreen turns them off. Reads the state
+     * when it runs (under a lock) on [sessionCtrlExecutor] so rapid toggles converge cleanly.
+     */
+    private fun syncWatchWindows() {
+        sessionCtrlExecutor.execute { sendWatchWindowsNow() }
+    }
+
+    private fun sendWatchWindowsNow() {
+        synchronized(watchWindowsLock) {
+            val mode = if (_ui.value.layer == AppLayer.Hub) {
+                RcNative.WIN_WATCH_FULL
+            } else {
+                RcNative.WIN_WATCH_OFF
+            }
+            RcNative.nativeSetWatchWindows(mode)
+        }
+    }
+
     private val hostQualityLock = Any()
 
     /**
@@ -794,7 +854,7 @@ class RcViewModel : ViewModel(), NativeCallback {
      * when it runs (under a lock) so quick Hub/Fullscreen toggles always end on the latest.
      */
     private fun syncHostQuality() {
-        ioExecutor.execute { sendHostQualityNow() }
+        sessionCtrlExecutor.execute { sendHostQualityNow() }
     }
 
     private fun sendHostQualityNow() {
@@ -1024,6 +1084,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (phase == SessionPhase.Connected) {
             syncHostQuality()
+            syncWatchWindows()
         } else {
             audioPlayer.stopAndRelease()
         }
@@ -1118,28 +1179,42 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onAppIcon(appKey: String, pngBytes: ByteArray) {
         if (pngBytes.isEmpty()) return
+        val gen = sessionGen.get()
         imageExecutor.execute {
+            if (sessionGen.get() != gen || _ui.value.activeDevice == null) return@execute
             val rawBmp = runCatching {
                 BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
             }.getOrNull() ?: return@execute
             val imgBmp = rawBmp.asImageBitmap()
             val dockAsset = runCatching { DockIconNormalizer.normalize(rawBmp) }.getOrNull()
             _ui.update { st ->
-                st.copy(
-                    appIcons = st.appIcons + (appKey to imgBmp),
-                    dockIcons = if (dockAsset != null) st.dockIcons + (appKey to dockAsset) else st.dockIcons,
-                )
+                if (sessionGen.get() != gen || st.activeDevice == null || st.layer == AppLayer.Devices) {
+                    st
+                } else {
+                    st.copy(
+                        appIcons = st.appIcons + (appKey to imgBmp),
+                        dockIcons = if (dockAsset != null) st.dockIcons + (appKey to dockAsset) else st.dockIcons,
+                    )
+                }
             }
         }
     }
 
     override fun onWindowThumb(hwnd: Long, pngBytes: ByteArray) {
         if (pngBytes.isEmpty()) return
+        val gen = sessionGen.get()
         imageExecutor.execute {
+            if (sessionGen.get() != gen || _ui.value.activeDevice == null) return@execute
             val bmp = runCatching {
                 BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
             }.getOrNull() ?: return@execute
-            _ui.update { it.copy(windowThumbs = it.windowThumbs + (hwnd to bmp)) }
+            _ui.update { st ->
+                if (sessionGen.get() != gen || st.activeDevice == null || st.layer == AppLayer.Devices) {
+                    st
+                } else {
+                    st.copy(windowThumbs = st.windowThumbs + (hwnd to bmp))
+                }
+            }
         }
     }
 
@@ -1349,6 +1424,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.shutdown()
         lifecycleExecutor.shutdown()
         audioExecutor.shutdown()
+        sessionCtrlExecutor.shutdown()
         imageExecutor.shutdown()
     }
 
@@ -1498,13 +1574,11 @@ class RcViewModel : ViewModel(), NativeCallback {
         )
     }
 
-    private fun collectBroadcastAddresses(context: Context): List<String> {
+    private fun extractBroadcastAddresses(props: LinkProperties?): List<String> {
+        if (props == null) return emptyList()
         val result = LinkedHashSet<String>()
         try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val active = cm?.activeNetwork
-            val props: LinkProperties? = if (active != null) cm.getLinkProperties(active) else null
-            props?.linkAddresses?.forEach { la ->
+            props.linkAddresses.forEach { la ->
                 val addr = la.address
                 if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                     val prefix = la.prefixLength
@@ -1518,21 +1592,22 @@ class RcViewModel : ViewModel(), NativeCallback {
                 }
             }
         } catch (e: Throwable) {
-            Log.w(TAG, "collectBroadcastAddresses error: ${e.message}")
+            Log.w(TAG, "extractBroadcastAddresses error: ${e.message}")
         }
         return result.toList()
     }
 
     /** The active network's IPv4 addresses as "a.b.c.d/prefix": which LAN addresses can answer here. */
-    private fun collectLocalSubnets(context: Context): List<String> = try {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val props = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
-        props?.linkAddresses.orEmpty()
-            .filter { it.address is Inet4Address }
-            .map { "${it.address.hostAddress}/${it.prefixLength}" }
-    } catch (e: Throwable) {
-        Log.w(TAG, "collectLocalSubnets error: ${e.message}")
-        emptyList()
+    private fun extractLocalSubnets(props: LinkProperties?): List<String> {
+        if (props == null) return emptyList()
+        return try {
+            props.linkAddresses
+                .filter { it.address is Inet4Address }
+                .map { "${it.address.hostAddress}/${it.prefixLength}" }
+        } catch (e: Throwable) {
+            Log.w(TAG, "extractLocalSubnets error: ${e.message}")
+            emptyList()
+        }
     }
 
     companion object {
