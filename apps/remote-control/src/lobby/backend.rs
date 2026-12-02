@@ -37,6 +37,7 @@ pub struct Snap {
     pub awake: bool,
     pub language: crate::i18n::LangPref,
     pub theme: crate::theme::ThemePref,
+    pub theme_axes: crate::theme::ThemeAxes,
     /// 只被控: no way of controlling other devices in the window.
     pub host_only: bool,
     /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
@@ -204,10 +205,11 @@ fn preview_make_code(token: [u8; 8]) -> (String, String) {
     (tok_hex, code.encode())
 }
 
-fn parse_snap(text: &str) -> (Snap, bool, bool) {
+fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
     let mut s = Snap::default();
     let mut has_lang = false;
     let mut has_theme = false;
+    let mut has_axes = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
@@ -235,6 +237,11 @@ fn parse_snap(text: &str) -> (Snap, bool, bool) {
                     has_theme = true;
                 }
                 s.hide_trans_tip = on(11);
+                let axes_field = g(12);
+                if let Some(a) = crate::theme::ThemeAxes::parse(&axes_field) {
+                    s.theme_axes = a;
+                    has_axes = true;
+                }
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "hosting" => s.hosting = Some(g(2)),
@@ -300,7 +307,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool) {
             _ => {}
         }
     }
-    (s, has_lang, has_theme)
+    (s, has_lang, has_theme, has_axes)
 }
 
 #[allow(dead_code)]
@@ -558,7 +565,7 @@ impl Sh {
                 Ok(text) => {
                     remote_failing = None;
                     *self.trouble.lock().unwrap() = None;
-                    let (s, has_lang, has_theme) = parse_snap(&text);
+                    let (s, has_lang, has_theme, has_axes) = parse_snap(&text);
                     let mut cur = self.snap.lock().unwrap();
                     if self.snap_gen.load(Ordering::SeqCst) == seq {
                         if has_lang {
@@ -566,6 +573,9 @@ impl Sh {
                         }
                         if has_theme && crate::theme::set_pref(s.theme) {
                             super::host::refresh_frame();
+                        }
+                        if has_axes {
+                            crate::theme::set_axes(s.theme_axes);
                         }
                         if *cur != s {
                             *cur = s;
@@ -881,12 +891,22 @@ impl Backend {
         self.act(&format!("set-theme\t{}", pref.as_str()));
     }
 
+    pub fn set_theme_axes(&self, axes: crate::theme::ThemeAxes) {
+        crate::theme::set_axes(axes);
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().theme_axes = axes;
+            self.sh.changed();
+            return;
+        }
+        self.act(&format!("set-theme-axes\t{}", axes.as_str()));
+    }
+
     /// Takes a new snapshot now rather than at the next poll.
     fn refresh(&self) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ask = self.sh.snapshot_query();
         if let Ok(t) = self.sh.request(&ask) {
-            let (s, has_lang, has_theme) = parse_snap(&t);
+            let (s, has_lang, has_theme, has_axes) = parse_snap(&t);
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
                 if has_lang {
@@ -894,6 +914,9 @@ impl Backend {
                 }
                 if has_theme && crate::theme::set_pref(s.theme) {
                     super::host::refresh_frame();
+                }
+                if has_axes {
+                    crate::theme::set_axes(s.theme_axes);
                 }
                 *cur = s;
             }

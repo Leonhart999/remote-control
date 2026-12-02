@@ -69,8 +69,10 @@ fn glass() -> bool {
 }
 
 /// One theme's colours, the demo's tokens (`docs/redesign/desktop.html`:
-/// `lobby7.css` over `desktop.css`), premultiplied. The lobby follows the
-/// app theme Windows uses ([`theme::light`]).
+/// `lobby7.css` over `desktop.css`), premultiplied. Derived live from
+/// `(theme::light(), theme::axes())` via OKLCH; when `vivid == 0` it falls
+/// back verbatim to the neutral `LIGHT` / `DARK` glass tokens.
+#[derive(Clone, Copy)]
 #[allow(dead_code)] // Some tokens wait for the areas not restyled yet.
 struct Pal {
     /// The window's tint over the backdrop: the colour of `--win-bg`, at 30%
@@ -130,6 +132,14 @@ struct Pal {
     dlg_edge: Color32,
     /// Device pictures.
     av: Color32,
+    /// Whether OKLCH theme tinting is active (`vivid > 3`).
+    tinted: bool,
+    accent: Color32,
+    accent_text: Color32,
+    accent_glow: Color32,
+    av_tint: Color32,
+    av_fg: Color32,
+    av_ring: Color32,
 }
 
 static DARK: Pal = Pal {
@@ -174,6 +184,13 @@ static DARK: Pal = Pal {
     dlg_solid: hex(0x24252c),
     dlg_edge: rgba(0xffffff, 0.10),
     av: rgba(0xffffff, 0.10),
+    tinted: false,
+    accent: hex(0x0a84ff),
+    accent_text: hex(0x6cb6ff),
+    accent_glow: rgba(0x2b7bd6, 0.36),
+    av_tint: rgba(0xffffff, 0.10),
+    av_fg: hex(0xf5f5f7),
+    av_ring: rgba(0xffffff, 0.08),
 };
 
 static LIGHT: Pal = Pal {
@@ -218,11 +235,68 @@ static LIGHT: Pal = Pal {
     dlg_solid: hex(0xfbfbfc),
     dlg_edge: rgba(0x000000, 0.12),
     av: rgba(0xffffff, 0.70),
+    tinted: false,
+    accent: hex(0x007aff),
+    accent_text: hex(0x0066d6),
+    accent_glow: rgba(0x0a70e0, 0.28),
+    av_tint: rgba(0xffffff, 0.70),
+    av_fg: hex(0x1d1d1f),
+    av_ring: rgba(0x000000, 0.075),
 };
 
-/// The colours of the app theme Windows uses now.
-fn pal() -> &'static Pal {
-    if theme::light() { &LIGHT } else { &DARK }
+fn rgb3(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+fn rgba3(c: [u8; 3], a: f32) -> Color32 {
+    rgba(theme::rgb_u32(c), a)
+}
+
+fn build_pal(light: bool, axes: theme::ThemeAxes) -> Pal {
+    let mut p = if light { LIGHT } else { DARK };
+    let d = theme::derive_theme(axes, light);
+    if !d.tinted {
+        return p;
+    }
+    let v = axes.vivid as f32 / 100.0;
+    p.tinted = true;
+    p.tint = rgba3(d.base_tint, if light { 0.28 + 0.10 * v } else { 0.30 + 0.11 * v });
+    p.solid = rgb3(d.solid_base);
+    p.accent = rgb3(d.accent);
+    p.accent_text = rgb3(if light { d.accent_lo } else { d.accent_hi });
+    p.accent_glow = rgba3(d.accent, if light { 0.30 } else { 0.40 });
+    p.btn_primary = rgb3(d.accent_hi);
+    p.btn_primary_lo = rgb3(d.accent_lo);
+    p.switch_on = rgb3(d.accent_hi);
+    p.switch_on_lo = rgb3(d.accent);
+    p.shadow = rgba3(d.shadow, if light { 0.22 } else { 0.38 });
+    p.nav_ind = if light { rgba(0xffffff, 0.82) } else { rgba3(d.accent, 0.15) };
+    p.av_tint = rgba3(d.accent, if light { 0.13 } else { 0.17 });
+    p.av_fg = rgb3(if light { d.accent_lo } else { d.accent_hi });
+    p.av_ring = rgba3(d.accent, if light { 0.22 } else { 0.25 });
+    p
+}
+
+/// The active palette derived from `(theme::light(), theme::axes())`, cached per thread.
+fn pal() -> Pal {
+    use std::cell::Cell;
+    thread_local! {
+        static CACHE: Cell<(bool, theme::ThemeAxes, Pal)> = Cell::new((false, theme::ThemeAxes::DEFAULT, DARK));
+        static INIT: Cell<bool> = const { Cell::new(false) };
+    }
+    let light = theme::light();
+    let axes = theme::axes();
+    CACHE.with(|c| {
+        let (cl, ca, cp) = c.get();
+        if INIT.with(Cell::get) && cl == light && ca == axes {
+            cp
+        } else {
+            let next = build_pal(light, axes);
+            c.set((light, axes, next));
+            INIT.with(|i| i.set(true));
+            next
+        }
+    })
 }
 
 
@@ -306,6 +380,7 @@ mod ic {
     pub const LAPTOP: char = '\u{E7F8}';
     pub const TABLET: char = '\u{E70A}';
     pub const THEME: char = '\u{E790}';
+    pub const BRUSH: char = '\u{E771}';
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -621,6 +696,9 @@ pub struct App {
     vdisp_h: String,
     vdisp_hz: String,
     vdisp_form_init: bool,
+    theme_diy_open: bool,
+    theme_save_due: Option<(theme::ThemeAxes, Instant)>,
+    hosting_active: bool,
 }
 
 /// `hidden`: started at sign-in, with only the icon in the tray.
@@ -676,6 +754,9 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 vdisp_h: "1080".into(),
                 vdisp_hz: "60".into(),
                 vdisp_form_init: false,
+                theme_diy_open: false,
+                theme_save_due: None,
+                hosting_active: false,
             }
         },
     )
@@ -859,25 +940,39 @@ fn w_spin(p: &egui::Painter, at: Pos2, r: f32, width: f32, color: Color32) {
 
 /// `--accent-text`: the icons of settings lines, links, 添加.
 fn w_accent_text() -> Color32 {
-    if theme::light() { hex(0x0066d6) } else { hex(0x6cb6ff) }
+    pal().accent_text
 }
 
 /// `--accent`: the focus ring of a text field, the ring of a card jumped to.
 fn w_accent() -> Color32 {
-    if theme::light() { hex(0x007aff) } else { hex(0x0a84ff) }
+    pal().accent
 }
 
-/// `--accent-tint`, neutral in both themes.
+/// `--accent-tint`, neutral when un-tinted or soft theme tint when tinted.
 fn w_accent_tint() -> Color32 {
-    if theme::light() { rgba(0x000000, 0.06) } else { rgba(0xffffff, 0.10) }
+    let c = pal();
+    if c.tinted {
+        c.av_tint
+    } else if theme::light() {
+        rgba(0x000000, 0.06)
+    } else {
+        rgba(0xffffff, 0.10)
+    }
 }
 
 fn w_accent_tint2() -> Color32 {
-    if theme::light() { rgba(0x000000, 0.10) } else { rgba(0xffffff, 0.16) }
+    let c = pal();
+    if c.tinted {
+        c.av_ring
+    } else if theme::light() {
+        rgba(0x000000, 0.10)
+    } else {
+        rgba(0xffffff, 0.16)
+    }
 }
 
 fn w_accent_glow() -> Color32 {
-    if theme::light() { rgba(0x0a70e0, 0.28) } else { rgba(0x2b7bd6, 0.36) }
+    pal().accent_glow
 }
 
 /// `--row-hover`: a line under the pointer.
@@ -2125,7 +2220,8 @@ fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -
         if bg > 0.0 {
             p.rect_filled(rect, 10.0, chrome_row_hover().gamma_multiply(bg));
         }
-        let icon_color = pal().text2.lerp_to_gamma(pal().text, on_t);
+        let active_icon = if pal().tinted { pal().accent_text } else { pal().text };
+        let icon_color = pal().text2.lerp_to_gamma(active_icon, on_t);
         let icon_at = pos2(rect.left() + 24.0, rect.center().y);
         if c == ic::DEVICES {
             chrome_icon_devices(p, icon_at, icon_k, icon_color);
@@ -2138,7 +2234,8 @@ fn nav(ui: &mut egui::Ui, c: char, text: &str, on: bool, count: Option<usize>) -
             let g = p.layout_no_wrap(n.to_string(), font(11.5), Color32::PLACEHOLDER);
             let w = (g.size().x + 14.0).max(22.0);
             let pill = Rect::from_center_size(pos2(rect.right() - 12.0 - w / 2.0, rect.center().y), vec2(w, 20.0));
-            let (fill, color) = if on { (chrome_count_on(), pal().text) } else { (pal().fill, pal().text2) };
+            let active_fg = if pal().tinted { pal().accent_text } else { pal().text };
+            let (fill, color) = if on { (chrome_count_on(), active_fg) } else { (pal().fill, pal().text2) };
             p.rect_filled(pill, 10.0, fill);
             p.galley(pill.center() - g.size() / 2.0, g, color);
         }
@@ -2364,13 +2461,20 @@ fn chrome_row_hover() -> Color32 {
     if theme::light() { rgba(0xffffff, 0.5) } else { rgba(0xffffff, 0.035) }
 }
 fn chrome_count_on() -> Color32 {
-    if theme::light() { rgba(0x000000, 0.07) } else { rgba(0xffffff, 0.18) }
+    let c = pal();
+    if c.tinted {
+        c.av_tint
+    } else if theme::light() {
+        rgba(0x000000, 0.07)
+    } else {
+        rgba(0xffffff, 0.18)
+    }
 }
 fn chrome_accent_text() -> Color32 {
-    if theme::light() { hex(0x0066d6) } else { hex(0x6cb6ff) }
+    pal().accent_text
 }
 fn chrome_nav_shadow() -> Color32 {
-    if theme::light() { rgba(0x1e2d5a, 0.2) } else { rgba(0x000000, 0.25) }
+    if theme::light() { pal().shadow } else { rgba(0x000000, 0.25) }
 }
 
 /// A blurred rounded rect, `blur` the width of its soft edge (CSS blur
@@ -2471,9 +2575,16 @@ fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Rect) {
         }
     };
     let rect = Rect::from_center_size(pos2(on.center().x, y + on.height() / 2.0), vec2(on.width() * sx, on.height() * sy));
+    let c = pal();
     let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), 6.0, 28.0, chrome_nav_shadow());
-    let fill = egui::Shape::rect_filled(rect, 10.0, pal().nav_ind);
-    ui.painter().set(slot, egui::Shape::Vec(vec![shadow, fill, chrome_top_light(rect, 10.0, pal().btn_rim)]));
+    let fill = egui::Shape::rect_filled(rect, 10.0, c.nav_ind);
+    let mut shapes = vec![shadow, fill, chrome_top_light(rect, 10.0, c.btn_rim)];
+    if c.tinted {
+        let bar = Rect::from_center_size(pos2(rect.left() + 4.5, rect.center().y), vec2(3.0, 18.0));
+        shapes.push(chrome_shadow(bar, 1.5, 8.0, c.accent_glow));
+        shapes.push(egui::Shape::rect_filled(bar, 1.5, c.accent));
+    }
+    ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
 /// The page's scroll bar (`.sbar-track`): a thin thumb at the right edge,
@@ -3227,24 +3338,29 @@ fn dev_sh_md() -> [(f32, f32, f32, Color32); 2] {
 /// The demo keeps its blue for the field with the focus and its 添加
 /// (`--accent`, `--accent-text`); its tints are neutral (`--accent-tint`, `-2`, `--accent-glow`).
 fn dev_blue() -> Color32 {
-    if theme::light() { hex(0x007aff) } else { hex(0x0a84ff) }
+    pal().accent
 }
 
 fn dev_blue_text() -> Color32 {
-    if theme::light() { hex(0x0066d6) } else { hex(0x6cb6ff) }
+    pal().accent_text
 }
 
 fn dev_tint(strong: bool) -> Color32 {
-    match (theme::light(), strong) {
-        (true, false) => rgba(0x000000, 0.06),
-        (true, true) => rgba(0x000000, 0.10),
-        (false, false) => rgba(0xffffff, 0.10),
-        (false, true) => rgba(0xffffff, 0.16),
+    let c = pal();
+    if c.tinted {
+        if strong { c.av_ring } else { c.av_tint }
+    } else {
+        match (theme::light(), strong) {
+            (true, false) => rgba(0x000000, 0.06),
+            (true, true) => rgba(0x000000, 0.10),
+            (false, false) => rgba(0xffffff, 0.10),
+            (false, true) => rgba(0xffffff, 0.16),
+        }
     }
 }
 
 fn dev_glow() -> Color32 {
-    if theme::light() { rgba(0x0a70e0, 0.28) } else { rgba(0x2b7bd6, 0.36) }
+    pal().accent_glow
 }
 
 /// The icon `c` centred on `at`, turned by `angle` (radians, clockwise).
@@ -3636,6 +3752,63 @@ impl host::LobbyApp for App {
         if glass() { pal().tint } else { pal().solid }.to_normalized_gamma_f32()
     }
 
+    fn bg_ambient(&self) -> host::BgAmbient {
+        let axes = theme::axes().clamped();
+        let light = theme::light();
+        let solid = !glass();
+        let d = theme::derive_theme(axes, light);
+        let to_f32 = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+        if !d.tinted {
+            let base = if solid {
+                let s = if light { LIGHT.solid } else { DARK.solid };
+                [s.r() as f32 / 255.0, s.g() as f32 / 255.0, s.b() as f32 / 255.0]
+            } else if light {
+                [0xf8 as f32 / 255.0, 0xf9 as f32 / 255.0, 0xfc as f32 / 255.0]
+            } else {
+                [0x0a as f32 / 255.0, 0x0c as f32 / 255.0, 0x14 as f32 / 255.0]
+            };
+            return host::BgAmbient {
+                c1: base,
+                c2: base,
+                c3: base,
+                base,
+                base_alpha: if solid { 1.0 } else { 0.30 },
+                glow_boost: 0.0,
+                angle_rad: 0.0,
+                vivid: 0.0,
+                style: axes.style.to_u8() as u32,
+                solid,
+                motion_speed: 0.0,
+                animate: false,
+            };
+        }
+        let v = axes.vivid as f32 / 100.0;
+        let base_alpha = if solid {
+            1.0
+        } else if light {
+            0.28 + 0.10 * v
+        } else {
+            0.30 + 0.11 * v
+        };
+        let glow_boost = (if solid { 0.46 } else { 0.36 }) * v.powf(0.9);
+        let motion_speed = if axes.motion == 0 { 0.0 } else { 0.18 + (axes.motion as f32 / 100.0) * 1.15 };
+        let animate = axes.motion > 0 && axes.vivid > 3 && self.b.sessions().is_empty() && !self.hosting_active;
+        host::BgAmbient {
+            c1: to_f32(d.c1),
+            c2: to_f32(d.c2),
+            c3: to_f32(d.c3),
+            base: to_f32(if solid { d.solid_base } else { d.base_tint }),
+            base_alpha,
+            glow_boost,
+            angle_rad: (axes.angle as f32 - 90.0).to_radians(),
+            vivid: v,
+            style: axes.style.to_u8() as u32,
+            solid,
+            motion_speed,
+            animate,
+        }
+    }
+
     fn on_close(&mut self, _ctx: &egui::Context) {
         if super::backend::PREVIEW {
             std::process::exit(0);
@@ -3644,6 +3817,7 @@ impl host::LobbyApp for App {
     }
 
     fn on_exit(&mut self) {
+        self.flush_theme_save();
         self.b.flush_undoables();
     }
 
@@ -3654,6 +3828,14 @@ impl host::LobbyApp for App {
         let light = theme::light();
         if STYLED_LIGHT.swap(light, std::sync::atomic::Ordering::Relaxed) != light || ctx.theme() != if light { egui::Theme::Light } else { egui::Theme::Dark } {
             apply_theme(&ctx);
+        }
+        if let Some((axes, at)) = self.theme_save_due {
+            if at.elapsed() >= Duration::from_millis(220) {
+                self.theme_save_due = None;
+                self.b.set_theme_axes(axes);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
         }
         // The preview's demo states, on keys (F6: incoming consent, F8: host control capsule).
         #[cfg(feature = "preview")]
@@ -3666,6 +3848,7 @@ impl host::LobbyApp for App {
         }
         let snap = self.b.snap();
         self.host_only = snap.host_only;
+        self.hosting_active = snap.hosting.is_some();
         self.take_notices(&snap);
         if let Some(res) = self.net_check.take_fix_done() {
             match res {
@@ -3694,7 +3877,7 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if self.confirm.is_none() && !self.host_only {
+        if self.confirm.is_none() {
             self.paste_anywhere(&ctx);
         }
         let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -3789,8 +3972,15 @@ impl host::LobbyApp for App {
 }
 
 impl App {
+    fn flush_theme_save(&mut self) {
+        if let Some((axes, _)) = self.theme_save_due.take() {
+            self.b.set_theme_axes(axes);
+        }
+    }
+
     /// Closing the window: it goes to the tray, and counts as closed.
     fn hide_to_tray(&mut self) {
+        self.flush_theme_save();
         self.b.flush_undoables();
         self.toasts.clear();
         self.renaming = None;
@@ -3950,7 +4140,7 @@ impl App {
         }
     }
 
-    /// Ctrl+V with no text field focused: a connection code goes in.
+    /// Ctrl+V with no text field focused: a connection code or `rc-theme:` code goes in.
     fn paste_anywhere(&mut self, ctx: &egui::Context) {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
@@ -3962,11 +4152,28 @@ impl App {
             })
         });
         if let Some(t) = pasted {
-            self.submit_code(&t);
+            let is_theme = t.trim().to_ascii_lowercase().starts_with("rc-theme:");
+            if !self.host_only || is_theme {
+                self.submit_code(&t);
+            }
         }
     }
 
     fn submit_code(&mut self, text: &str) {
+        if text.trim().to_ascii_lowercase().starts_with("rc-theme:") {
+            match theme::ThemeAxes::parse(text) {
+                Some(axes) => {
+                    self.theme_save_due = None;
+                    self.b.set_theme_axes(axes);
+                    self.paste.clear();
+                    self.toast(Tone::Ok, tr("已应用主题配色", "Theme palette applied"));
+                }
+                None => {
+                    self.toast(Tone::Err, tr("主题码格式无效", "Invalid theme code"));
+                }
+            }
+            return;
+        }
         let line = match ConnCode::find(text) {
             Some((c, _)) => c.encode(),
             None => text.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -4019,9 +4226,11 @@ impl App {
             if bg > 0.0 {
                 p.rect_filled(rect, 14.0, pal().fill.gamma_multiply(bg));
             }
+            let c = pal();
             let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
-            p.rect(av, 10.0, pal().av, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
-            glyph(p, av.center(), self_form_icon(snap.form), 17.0, pal().text);
+            let (av_bg, av_edge, av_fg) = if c.tinted { (c.av_tint, c.av_ring, c.av_fg) } else { (c.av, c.stroke, c.text) };
+            p.rect(av, 10.0, av_bg, Stroke::new(1.0, av_edge), StrokeKind::Inside);
+            glyph(p, av.center(), self_form_icon(snap.form), 17.0, av_fg);
             let x = av.right() + 12.0;
             let name = if snap.name.is_empty() { "…" } else { &snap.name };
             let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
@@ -4369,7 +4578,13 @@ impl App {
         // Right half (`split-qr`) active / hover background.
         let right_cr = CornerRadius { nw: 0, sw: 0, ne: 19, se: 19 };
         if qr_open {
-            let open_bg = if light { rgba(0x007aff, 0.14) } else { rgba(0x0a84ff, 0.22) };
+            let open_bg = if c.tinted {
+                c.av_tint
+            } else if light {
+                rgba(0x007aff, 0.14)
+            } else {
+                rgba(0x0a84ff, 0.22)
+            };
             p.rect_filled(qr_rect, right_cr, open_bg);
         } else if qr_ht > 0.0 {
             p.rect_filled(qr_rect, right_cr, c.fill_hover.gamma_multiply(qr_ht * fade));
@@ -4397,7 +4612,7 @@ impl App {
 
         // Right half vector QR icon.
         let qr_fg = if qr_open {
-            if light { hex(0x007aff) } else { hex(0x6cb6ff) }
+            c.accent_text
         } else {
             c.text2.lerp_to_gamma(c.text, qr_ht).gamma_multiply(fade)
         };
@@ -5206,6 +5421,8 @@ impl App {
             (c.fill, c.text3, c.btn_rim)
         } else if warm {
             (Color32::TRANSPARENT, Color32::WHITE, rgba(0xffffff, 0.4))
+        } else if c.tinted {
+            (c.av_tint, c.av_fg, c.av_ring)
         } else {
             (c.fill_hover, c.text, c.btn_rim)
         };
@@ -5623,6 +5840,10 @@ impl App {
         let self_hi = self.settings_highlight(ui.ctx(), SettingsTarget::SelfName);
         let focus_name = std::mem::take(&mut self.focus_name);
         let mut open_trans_settings = false;
+        let mut theme_toast: Option<String> = None;
+        let theme_diy_open = &mut self.theme_diy_open;
+        let theme_save_due = &mut self.theme_save_due;
+        let show_trans_row = theme::has_backdrop() && !theme::transparency_enabled();
         let self_resp = group_highlighted(ui, self_hi, |ui| {
             let name = &mut self.name;
             let saved = &mut self.saved;
@@ -5696,7 +5917,62 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                 });
-            if theme::has_backdrop() && !theme::transparency_enabled() {
+            let cur_axes = theme::axes();
+            let preset_name = theme::PRESETS
+                .iter()
+                .find(|p| cur_axes.matches_preset(p))
+                .map(|p| if is_en() { p.en } else { p.zh });
+            let ambient_desc = match preset_name {
+                Some(name) if is_en() => format!("{name} · ambient glass tint and accent"),
+                Some(name) => format!("当前：{name} · 为毛玻璃添加柔和色彩与动效"),
+                None if is_en() => format!("Custom ({}°) · expand 5-axis tuner", cur_axes.hue),
+                None => format!("自定义（色相 {}°）· 展开 5 根自由轴微调", cur_axes.hue),
+            };
+            Item::new(Lead::Icon(ic::BRUSH), tr("氛围配色", "Ambient Color"))
+                .desc(&ambient_desc)
+                .right_width(280.0)
+                .show(ui, |ui| {
+                    let toggle_label = if *theme_diy_open {
+                        tr("收起 ▴", "Hide ▴")
+                    } else {
+                        tr("自定义 ▾", "Customize ▾")
+                    };
+                    if Btn::new(toggle_label).height(28.0).show(ui).clicked() {
+                        *theme_diy_open = !*theme_diy_open;
+                    }
+                    ui.add_space(4.0);
+                    if let Some(picked) = theme_swatch_strip(ui, cur_axes) {
+                        *theme_save_due = None;
+                        b.set_theme_axes(picked);
+                        ui.ctx().request_repaint();
+                    }
+                });
+            if *theme_diy_open
+                && let Some(action) = theme_diy_drawer(ui, cur_axes, !show_trans_row)
+            {
+                match action {
+                    ThemeDiyAction::Drag(next) => {
+                        theme::set_axes(next);
+                        *theme_save_due = Some((next, Instant::now()));
+                        ui.ctx().request_repaint();
+                    }
+                    ThemeDiyAction::Save(next, msg) => {
+                        *theme_save_due = None;
+                        b.set_theme_axes(next);
+                        ui.ctx().request_repaint();
+                        if let Some(m) = msg {
+                            theme_toast = Some(m);
+                        }
+                    }
+                    ThemeDiyAction::CopyCode(code) => {
+                        ui.ctx().copy_text(code);
+                        theme_toast = Some(
+                            tr("已复制主题码，粘贴到任意位置即可应用", "Theme code copied — paste anywhere to apply").into(),
+                        );
+                    }
+                }
+            }
+            if show_trans_row {
                 Item::new(Lead::Icon(ic::INFO), tr("透明效果未开启", "Transparency Effects Off"))
                     .desc(tr(
                         "Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃",
@@ -5710,6 +5986,9 @@ impl App {
                     });
             }
         });
+        if let Some(msg) = theme_toast {
+            self.toast(Tone::Ok, msg);
+        }
         if open_trans_settings {
             self.open_transparency_settings();
         }
@@ -6947,6 +7226,451 @@ fn mobile_uncontrollable_msg(form: u8) -> &'static str {
     } else {
         tr("手机只能控制电脑，不能被控制", "Phones can control PCs but can't be controlled")
     }
+}
+
+// ---- 5-Axis OKLCH Ambient Theme UI Controls ----
+
+enum ThemeDiyAction {
+    Drag(theme::ThemeAxes),
+    Save(theme::ThemeAxes, Option<String>),
+    CopyCode(String),
+}
+
+fn theme_swatch_strip(ui: &mut egui::Ui, cur: theme::ThemeAxes) -> Option<theme::ThemeAxes> {
+    let n = theme::PRESETS.len();
+    let total_w = n as f32 * 22.0 + n.saturating_sub(1) as f32 * 7.0 + 6.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 28.0), Sense::hover());
+    let light = theme::light();
+    let c = pal();
+    let mut picked = None;
+    for (i, preset) in theme::PRESETS.iter().enumerate() {
+        let center = pos2(rect.left() + 3.0 + 11.0 + i as f32 * 29.0, rect.center().y);
+        let hit = Rect::from_center_size(center, Vec2::splat(24.0));
+        let r = ui.interact(hit, resp.id.with(("swatch", preset.id)), Sense::click());
+        let label = if is_en() { preset.en } else { preset.zh };
+        let active = cur.matches_preset(preset);
+        r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, label));
+        let ht = w_anim(ui.ctx(), r.id.with("h"), r.hovered() as u8 as f32, 0.16, W_EASE);
+        let rad = 9.5 * (1.0 + 0.10 * ht);
+        let p = ui.painter();
+        let circle_r = Rect::from_center_size(center, Vec2::splat(rad * 2.0));
+        if preset.axes.vivid == 0 {
+            let stops = if light {
+                [(0.0, hex(0xf6f7fa)), (1.0, hex(0xd7dbe3))]
+            } else {
+                [(0.0, hex(0x4b505d)), (1.0, hex(0x23262f))]
+            };
+            dev_fill(p, circle_r, rad, |q| dev_linear(circle_r, 135.0, &stops, q));
+            let d = rad * 0.52;
+            p.line_segment([center + vec2(-d, d), center + vec2(d, -d)], Stroke::new(1.4, c.text3));
+        } else {
+            let h1 = preset.axes.hue as f32;
+            let hs = preset.axes.harmony as f32 / 100.0;
+            let h2 = (h1 + 22.0 + hs * 108.0) % 360.0;
+            let s1 = rgb3(theme::oklch_rgb(if light { 0.67 } else { 0.64 }, 0.145, h1));
+            let s2 = rgb3(theme::oklch_rgb(if light { 0.74 } else { 0.56 }, 0.13, h2));
+            let stops = [(0.0, s1), (1.0, s2)];
+            dev_fill(p, circle_r, rad, |q| dev_linear(circle_r, 135.0, &stops, q));
+        }
+        let inner_rim = if light { rgba(0x000000, 0.12) } else { rgba(0xffffff, 0.22) };
+        p.circle_stroke(center, rad - 0.5, Stroke::new(1.0, inner_rim));
+        if active {
+            let ring = if preset.axes.vivid == 0 { c.text2 } else { c.accent };
+            p.circle_stroke(center, rad + 2.5, Stroke::new(1.8, ring));
+        }
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label).clicked() {
+            picked = Some(preset.axes);
+        }
+    }
+    picked
+}
+
+fn theme_gradient_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    readout: &str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    stops: &[(f32, Color32)],
+    progress: Option<(Color32, Color32)>,
+) -> Option<f32> {
+    let c = pal();
+    let light = theme::light();
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
+    let p = ui.painter();
+    p.text(pos2(rect.left(), rect.top() + 8.0), Align2::LEFT_CENTER, label, font(12.0), c.text2);
+    p.text(pos2(rect.right(), rect.top() + 8.0), Align2::RIGHT_CENTER, readout, font(11.5), c.text);
+
+    let hit = Rect::from_min_max(pos2(rect.left(), rect.top() + 16.0), rect.max);
+    let r = ui.interact(hit, ui.id().with(id_salt), Sense::click_and_drag());
+    r.widget_info(|| WidgetInfo::slider(true, value as f64, label));
+
+    let min = *range.start();
+    let max = *range.end();
+    let t = ((value - min) / (max - min).max(1e-5)).clamp(0.0, 1.0);
+    let track = Rect::from_min_max(
+        pos2(hit.left() + 7.0, hit.center().y - 3.5),
+        pos2(hit.right() - 7.0, hit.center().y + 3.5),
+    );
+    let thumb_x = track.left() + t * track.width();
+
+    if let Some((lo, hi)) = progress {
+        p.rect_filled(track, 3.5, c.field);
+        if t > 0.005 {
+            let fill_r = Rect::from_min_max(track.min, pos2(thumb_x.max(track.left() + 7.0), track.max.y));
+            let p_stops = [(0.0, lo), (1.0, hi)];
+            dev_fill(p, fill_r, 3.5, |q| dev_linear(track, 90.0, &p_stops, q));
+        }
+        p.rect_stroke(track, 3.5, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+    } else {
+        dev_fill(p, track, 3.5, |q| dev_linear(track, 90.0, stops, q));
+        let rim = if light { rgba(0x000000, 0.10) } else { rgba(0xffffff, 0.16) };
+        p.rect_stroke(track, 3.5, Stroke::new(1.0, rim), StrokeKind::Inside);
+    }
+
+    let active = r.hovered() || r.dragged();
+    let kt = w_anim(ui.ctx(), r.id.with("k"), active as u8 as f32, 0.14, W_EASE);
+    let center = pos2(thumb_x, track.center().y);
+    let rad = 6.2 + 1.1 * kt;
+    p.circle_filled(center + vec2(0.0, 1.0), rad + 0.8, rgba(0x000000, if light { 0.18 } else { 0.38 }));
+    p.circle_filled(center, rad, Color32::WHITE);
+    let ring = if c.tinted { c.accent } else { c.text2 };
+    p.circle_stroke(center, rad - 0.8, Stroke::new(1.8, ring));
+
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if (r.dragged() || r.clicked())
+        && let Some(pos) = ui.ctx().pointer_interact_pos()
+    {
+        let nt = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+        let nv = min + nt * (max - min);
+        if (nv - value).abs() > 1e-3 {
+            return Some(nv);
+        }
+    }
+    None
+}
+
+fn theme_angle_dial(ui: &mut egui::Ui, axes: theme::ThemeAxes, d: &theme::DerivedTheme) -> Option<u16> {
+    let c = pal();
+    let light = theme::light();
+    let (rect, _) = ui.allocate_exact_size(vec2(92.0, 90.0), Sense::hover());
+    let p = ui.painter();
+    p.text(pos2(rect.left(), rect.top() + 8.0), Align2::LEFT_CENTER, tr("光源方位", "Angle"), font(12.0), c.text2);
+    p.text(
+        pos2(rect.right(), rect.top() + 8.0),
+        Align2::RIGHT_CENTER,
+        format!("{}°", axes.angle),
+        font(11.5),
+        c.text,
+    );
+
+    let dial_r = 34.0;
+    let center = pos2(rect.center().x, rect.top() + 18.0 + dial_r);
+    let dial_box = Rect::from_center_size(center, Vec2::splat(dial_r * 2.0));
+    let r = ui.interact(dial_box.expand(4.0), ui.id().with("theme-angle-dial"), Sense::click_and_drag());
+    r.widget_info(|| WidgetInfo::slider(true, axes.angle as f64, tr("光源方位", "Angle")));
+
+    let rad = (axes.angle as f32 - 90.0).to_radians();
+    let dir = vec2(rad.cos(), rad.sin());
+    let c1 = rgba3(d.c1, if d.tinted { if light { 0.48 } else { 0.44 } } else { 0.14 });
+    let c2 = rgba3(d.c2, if d.tinted { if light { 0.24 } else { 0.22 } } else { 0.04 });
+    let stops = [(0.0, c1), (0.55, c.field), (1.0, c2)];
+    dev_fill(p, dial_box, dial_r, |q| dev_linear(dial_box, (axes.angle as f32 + 180.0) % 360.0, &stops, q));
+    p.circle_stroke(center, dial_r - 0.5, Stroke::new(1.0, c.stroke));
+    p.circle_stroke(center, dial_r - 9.0, Stroke::new(0.8, c.sep));
+
+    let handle = center + dir * (dial_r - 8.5);
+    let ray_col = (if c.tinted { c.accent } else { c.text2 }).gamma_multiply(0.55);
+    p.line_segment([center, handle], Stroke::new(1.5, ray_col));
+    p.circle_filled(center, 2.0, c.text3);
+
+    let kt = w_anim(ui.ctx(), r.id.with("k"), (r.hovered() || r.dragged()) as u8 as f32, 0.14, W_EASE);
+    let hr = 5.2 + 1.0 * kt;
+    p.circle_filled(handle + vec2(0.0, 1.0), hr + 0.8, rgba(0x000000, if light { 0.20 } else { 0.42 }));
+    p.circle_filled(handle, hr, if c.tinted { c.accent } else { c.text });
+    p.circle_stroke(handle, hr, Stroke::new(1.8, Color32::WHITE));
+
+    let r = r
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tr("拖动旋转光源方向，双击恢复 315°", "Drag to rotate light direction, double-click for 315°"));
+    if r.double_clicked() && axes.angle != theme::ThemeAxes::DEFAULT.angle {
+        return Some(theme::ThemeAxes::DEFAULT.angle);
+    }
+    if (r.dragged() || r.clicked())
+        && let Some(pos) = ui.ctx().pointer_interact_pos()
+    {
+        let v = pos - center;
+        if v.length_sq() > 4.0 {
+            let deg = ((v.y.atan2(v.x).to_degrees() + 90.0).rem_euclid(360.0).round() as u16) % 360;
+            if deg != axes.angle {
+                return Some(deg);
+            }
+        }
+    }
+    None
+}
+
+fn random_theme_axes(prev: theme::ThemeAxes) -> theme::ThemeAxes {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64);
+    let mut s = nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut next = || {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let mut hue = (next() % 360) as u16;
+    let dist = ((hue as i32 - prev.hue as i32).abs()).min(360 - (hue as i32 - prev.hue as i32).abs());
+    if dist < 45 {
+        hue = (prev.hue + 95 + (next() % 170) as u16) % 360;
+    }
+    let harmony = 20 + (next() % 66) as u8;
+    let vivid = 48 + (next() % 29) as u8;
+    let angle = ((next() % 72) as u16) * 5;
+    let motion = 15 + (next() % 36) as u8;
+    let style = theme::ThemeStyle::from_u8((next() % 3) as u8);
+    theme::ThemeAxes { hue, harmony, vivid, angle, motion, style }
+}
+
+fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_last: bool) -> Option<ThemeDiyAction> {
+    let c = pal();
+    let light = theme::light();
+    let d = theme::derive_theme(axes, light);
+    let under = ui.painter().add(egui::Shape::Noop);
+    let mut action: Option<ThemeDiyAction> = None;
+
+    let frame_resp = Frame::new()
+        .inner_margin(Margin { left: 16, right: 16, top: 14, bottom: 14 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Row 1: Style segmented selector + Quick actions (Random / Copy / Reset)
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(tr("光影形态", "Style")).font(font(12.5)).color(c.text2));
+                let styles = [theme::ThemeStyle::Glow, theme::ThemeStyle::Aurora, theme::ThemeStyle::Beam];
+                let labels = [tr("柔雾", "Glow"), tr("极光", "Aurora"), tr("天光", "Beam")];
+                let on = styles.iter().position(|s| *s == axes.style).unwrap_or(0);
+                if let Some(i) = set_seg(ui, &labels, on) {
+                    let mut next = axes;
+                    next.style = styles[i];
+                    action = Some(ThemeDiyAction::Save(next, None));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if Btn::new(tr("重置", "Reset")).look(Look::Ghost).height(26.0).show(ui).clicked() {
+                        action = Some(ThemeDiyAction::Save(
+                            theme::ThemeAxes::DEFAULT,
+                            Some(tr("已恢复默认冰川蓝主题", "Reset to default Glacier theme").into()),
+                        ));
+                    }
+                    if Btn::new(tr("复制码", "Copy")).height(26.0).show(ui).clicked() {
+                        action = Some(ThemeDiyAction::CopyCode(axes.code_str()));
+                    }
+                    if Btn::new(tr("随机灵感", "Random")).height(26.0).show(ui).clicked() {
+                        action = Some(ThemeDiyAction::Save(random_theme_axes(axes), None));
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // Row 2: 2x2 sliders on left + circular Angle compass dial on right
+            let avail = ui.available_width();
+            let dial_col_w = 92.0;
+            let gap_main = 16.0;
+            let sliders_w = (avail - dial_col_w - gap_main).max(200.0);
+            let col_gap = 14.0;
+            let col_w = ((sliders_w - col_gap) * 0.5).max(90.0);
+
+            // Build gradient stops once per frame
+            let hue_l = if light { 0.68 } else { 0.64 };
+            let hue_stops: Vec<(f32, Color32)> = (0..=12)
+                .map(|k| {
+                    let t = k as f32 / 12.0;
+                    (t, rgb3(theme::oklch_rgb(hue_l, 0.145, t * 360.0)))
+                })
+                .collect();
+            let harm_stops = [
+                (0.0, rgb3(theme::oklch_rgb(hue_l, 0.14, axes.hue as f32))),
+                (0.5, rgb3(theme::oklch_rgb(hue_l, 0.14, (axes.hue as f32 + 22.0 + axes.harmony as f32 * 1.08) % 360.0))),
+                (1.0, rgb3(theme::oklch_rgb(hue_l, 0.14, (axes.hue as f32 - 18.0 - axes.harmony as f32 * 0.62).rem_euclid(360.0)))),
+            ];
+            let vivid_stops = [
+                (0.0, if light { hex(0xd5d8e0) } else { hex(0x3a3d48) }),
+                (1.0, rgb3(theme::oklch_rgb(hue_l, 0.155, axes.hue as f32))),
+            ];
+
+            let mut dragged_axes = axes;
+            let mut dragged = false;
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap_main;
+                ui.vertical(|ui| {
+                    ui.set_width(sliders_w);
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        ui.allocate_ui(vec2(col_w, 38.0), |ui| {
+                            let readout = format!("{}°", axes.hue);
+                            if let Some(v) = theme_gradient_slider(
+                                ui,
+                                "theme-hue",
+                                tr("主色相", "Hue"),
+                                &readout,
+                                axes.hue as f32,
+                                0.0..=359.0,
+                                &hue_stops,
+                                None,
+                            ) {
+                                dragged_axes.hue = v.round() as u16 % 360;
+                                dragged = true;
+                            }
+                        });
+                        ui.allocate_ui(vec2(col_w, 38.0), |ui| {
+                            let tag = if axes.harmony <= 30 {
+                                tr("单色", "Mono")
+                            } else if axes.harmony <= 65 {
+                                tr("邻近", "Analog")
+                            } else {
+                                tr("撞色", "Split")
+                            };
+                            let readout = format!("{tag} {}", axes.harmony);
+                            if let Some(v) = theme_gradient_slider(
+                                ui,
+                                "theme-harmony",
+                                tr("色彩跨度", "Harmony"),
+                                &readout,
+                                axes.harmony as f32,
+                                0.0..=100.0,
+                                &harm_stops,
+                                None,
+                            ) {
+                                dragged_axes.harmony = v.round() as u8;
+                                dragged = true;
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        ui.allocate_ui(vec2(col_w, 38.0), |ui| {
+                            let readout = if axes.vivid <= 3 {
+                                tr("无色", "Off").to_string()
+                            } else {
+                                format!("{}%", axes.vivid)
+                            };
+                            if let Some(v) = theme_gradient_slider(
+                                ui,
+                                "theme-vivid",
+                                tr("显色浓度", "Vividness"),
+                                &readout,
+                                axes.vivid as f32,
+                                0.0..=100.0,
+                                &vivid_stops,
+                                None,
+                            ) {
+                                dragged_axes.vivid = v.round() as u8;
+                                dragged = true;
+                            }
+                        });
+                        ui.allocate_ui(vec2(col_w, 38.0), |ui| {
+                            let readout = if axes.motion == 0 {
+                                tr("静态", "Static").to_string()
+                            } else {
+                                format!("{}%", axes.motion)
+                            };
+                            let prog = if c.tinted {
+                                (rgb3(d.accent_lo), rgb3(d.accent_hi))
+                            } else {
+                                (c.text3, c.text2)
+                            };
+                            if let Some(v) = theme_gradient_slider(
+                                ui,
+                                "theme-motion",
+                                tr("流光动效", "Motion"),
+                                &readout,
+                                axes.motion as f32,
+                                0.0..=100.0,
+                                &[],
+                                Some(prog),
+                            ) {
+                                dragged_axes.motion = v.round() as u8;
+                                dragged = true;
+                            }
+                        });
+                    });
+                });
+
+                if let Some(deg) = theme_angle_dial(ui, axes, &d) {
+                    dragged_axes.angle = deg;
+                    dragged = true;
+                }
+            });
+
+            if dragged && action.is_none() {
+                action = Some(ThemeDiyAction::Drag(dragged_axes));
+            }
+
+            ui.add_space(10.0);
+
+            // Row 3: 4 derived OKLCH swatches + perf hint + share code pill
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dots_rect, _) = ui.allocate_exact_size(vec2(46.0, 16.0), Sense::hover());
+                let p = ui.painter();
+                let colors = if d.tinted {
+                    [rgb3(d.c1), rgb3(d.c2), rgb3(d.c3), rgb3(d.accent)]
+                } else {
+                    [c.card, c.fill, c.fill_hover, c.text3]
+                };
+                for (i, col) in colors.into_iter().enumerate() {
+                    let ctr = pos2(dots_rect.left() + 5.0 + i as f32 * 12.0, dots_rect.center().y);
+                    p.circle_filled(ctr, 4.5, col);
+                    p.circle_stroke(ctr, 4.5, Stroke::new(0.8, c.stroke));
+                }
+                let perf_hint = if !d.tinted {
+                    tr("纯净中性 · 零额外绘制", "Neutral · zero ambient overhead")
+                } else if axes.motion == 0 {
+                    tr("静态柔光 · 仅界面变动时绘制", "Static wash · zero idle ticks")
+                } else {
+                    tr("24 fps GPU 流光 · 失焦/远控自动休眠", "24 fps GPU drift · pauses when idle")
+                };
+                ui.label(RichText::new(perf_hint).font(font(11.5)).color(c.text3));
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let code = axes.code_str();
+                    let g = ui.painter().layout_no_wrap(code.clone(), FontId::monospace(11.0), c.text2);
+                    let pill_w = g.size().x + 14.0;
+                    let (pr, r) = ui.allocate_exact_size(vec2(pill_w, 22.0), Sense::click());
+                    let hot = r.hovered();
+                    ui.painter().rect_filled(pr, 6.0, if hot { c.fill_hover } else { c.field });
+                    ui.painter().rect_stroke(pr, 6.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+                    ui.painter().galley(pr.center() - g.size() / 2.0, g, if hot { c.text } else { c.text2 });
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tr("点击复制主题分享码", "Click to copy theme share code"))
+                        .clicked()
+                    {
+                        action = Some(ThemeDiyAction::CopyCode(code));
+                    }
+                });
+            });
+        })
+        .response;
+
+    let rect = frame_resp.rect;
+    let bg = if light { rgba(0x000000, 0.025) } else { rgba(0x000000, 0.16) };
+    let btm = if is_last { SET_RADIUS as u8 } else { 0 };
+    let corners = CornerRadius { nw: 0, ne: 0, sw: btm, se: btm };
+    let mut shapes = vec![egui::Shape::rect_filled(rect, corners, bg)];
+    shapes.push(egui::Shape::hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep)));
+    ui.painter().set(under, egui::Shape::Vec(shapes));
+    action
 }
 
 #[cfg(test)]

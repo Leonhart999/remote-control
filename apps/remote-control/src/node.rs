@@ -1608,6 +1608,7 @@ impl Node {
         let settings = Settings::load(&store::settings_path(&opts.key));
         crate::i18n::set_pref(settings.language);
         crate::theme::set_pref(settings.theme);
+        crate::theme::set_axes(settings.theme_axes);
         let mut store = Store::load(&store::devices_path(&opts.key)).unwrap_or_else(|e| {
             log!("{e:#}; starting with an empty device list");
             Store::empty(&store::devices_path(&opts.key))
@@ -1903,6 +1904,11 @@ impl Node {
             "set-name" => Ok(self.settings(|s| s.name = clean(f.get(1).copied().unwrap_or("")))),
             "set-language" => Ok(self.settings(|s| s.language = crate::i18n::LangPref::parse(f.get(1).copied().unwrap_or("")))),
             "set-theme" => Ok(self.settings(|s| s.theme = crate::theme::ThemePref::parse(f.get(1).copied().unwrap_or("")))),
+            "set-theme-axes" => Ok(self.settings(|s| {
+                if let Some(a) = crate::theme::ThemeAxes::parse(f.get(1).copied().unwrap_or("")) {
+                    s.theme_axes = a;
+                }
+            })),
             "set-public" => Ok(self.settings(|s| s.public_relays = f.get(1) == Some(&"1"))),
             "relay-claim" => self.claim_relay(f.get(1).copied().unwrap_or("")),
             "relay-use" => self.use_relay(f.get(1).copied().unwrap_or("")),
@@ -2002,7 +2008,7 @@ impl Node {
         );
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -2014,6 +2020,7 @@ impl Node {
             s.host_only as u8,
             s.theme.as_str(),
             s.hide_trans_tip as u8,
+            s.theme_axes.as_str(),
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -2480,6 +2487,7 @@ impl Node {
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         crate::i18n::set_pref(st.settings.language);
         crate::theme::set_pref(st.settings.theme);
+        crate::theme::set_axes(st.settings.theme_axes);
         if self.sh.opts.service
             && before_boot != st.settings.boot_online
             && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)

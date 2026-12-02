@@ -160,25 +160,37 @@ struct Look {
 }
 
 fn look() -> Look {
-    // Allow: soft sky blue matching the lobby's primary buttons.
+    // Allow: follows the active theme accent (soft sky/glacier blue by default).
     // Deny: alert red tint + subtle crimson border + red text.
-    if theme::light() {
+    let is_light = theme::light();
+    let derived = theme::derive_theme(theme::axes(), is_light);
+    if is_light {
+        let (allow_base, allow_hover) = if derived.tinted {
+            (theme::rgb_u32(derived.accent), theme::rgb_u32(derived.accent_hi))
+        } else {
+            (0x167be8, 0x2888f2)
+        };
         Look {
             bg: rgb(0xfbfbfc),
             title: rgb(0x1d1d1f),
             body: rgb(0x727277),
             deny: ([rgb(0xfdebec), rgb(0xfad9db), rgb(0xd92d20)], Some(rgb(0xf2b8bc))),
-            allow: ([rgb(0x167be8), rgb(0x2888f2), rgb(0xffffff)], None),
+            allow: ([rgb(allow_base), rgb(allow_hover), rgb(0xffffff)], None),
             edge: ([0.0; 3], 0.12),
             shadow: (0.22, 16.0, 40.0),
         }
     } else {
+        let (allow_base, allow_hover) = if derived.tinted {
+            (theme::rgb_u32(derived.accent_lo), theme::rgb_u32(derived.accent))
+        } else {
+            (0x3484e0, 0x4694ee)
+        };
         Look {
             bg: rgb(0x24252c),
             title: rgb(0xf5f5f7),
             body: rgb(0xa3a4ad),
             deny: ([rgb(0x47282c), rgb(0x592e33), rgb(0xff6b63)], Some(rgb(0x78383f))),
-            allow: ([rgb(0x3484e0), rgb(0x4694ee), rgb(0xffffff)], None),
+            allow: ([rgb(allow_base), rgb(allow_hover), rgb(0xffffff)], None),
             edge: ([255.0; 3], 0.10),
             shadow: (0.45, 18.0, 48.0),
         }

@@ -331,6 +331,7 @@
       pcIncoming: '模拟他人连入本机',
       pcAskIn: '模拟请求记住',
       pcDrop: '模拟断线重连',
+      pcWhiteBg: '模拟纯白代码背景',
       pcTransOff: '模拟关闭系统透明效果',
       pcEmpty: '0 设备空状态',
       pcCopySample: '复制测试连接码',
@@ -348,6 +349,7 @@
       pcIncoming: 'Simulate Incoming Control',
       pcAskIn: 'Simulate Remember Request',
       pcDrop: 'Simulate Disconnect',
+      pcWhiteBg: 'Simulate White Editor Behind',
       pcTransOff: 'Simulate Transparency Off',
       pcEmpty: 'Empty State (0 Devices)',
       pcCopySample: 'Copy Sample Code',
@@ -380,6 +382,7 @@
     form: 'portrait',
     pcEmpty: false,
     pcTransOff: false,
+    pcWhiteBg: false,
     phEmpty: false,
     menuOpen: false,
   };
@@ -441,6 +444,7 @@
           { a: 'askin', label: t('pcAskIn') },
           { a: 'drop', label: t('pcDrop') },
           { sep: true },
+          { a: 'whitebg', label: t('pcWhiteBg'), checked: st.pcWhiteBg },
           { a: 'trans', label: t('pcTransOff'), checked: st.pcTransOff },
           { a: 'empty', label: t('pcEmpty'), checked: st.pcEmpty },
           { a: 'copy-sample', label: t('pcCopySample') },
@@ -591,6 +595,7 @@
       if (e.source === frames.pc.contentWindow) {
         if (typeof m.empty === 'boolean') st.pcEmpty = m.empty;
         if (typeof m.transOff === 'boolean') st.pcTransOff = m.transOff;
+        if (typeof m.whiteBg === 'boolean') st.pcWhiteBg = m.whiteBg;
       } else if (e.source === frames.phone.contentWindow) {
         if (typeof m.empty === 'boolean') st.phEmpty = m.empty;
         if (m.form) st.form = m.form;

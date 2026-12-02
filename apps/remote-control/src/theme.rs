@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         Once,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
 
@@ -263,11 +263,297 @@ impl ThemePref {
     }
 }
 
+/// Background ambient light geometry rendered by the lobby's D3D11 pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeStyle {
+    #[default]
+    Glow,
+    Aurora,
+    Beam,
+}
+
+impl ThemeStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ThemeStyle::Glow => "glow",
+            ThemeStyle::Aurora => "aurora",
+            ThemeStyle::Beam => "beam",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "glow" => Some(ThemeStyle::Glow),
+            "aurora" => Some(ThemeStyle::Aurora),
+            "beam" => Some(ThemeStyle::Beam),
+            _ => None,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            ThemeStyle::Glow => 0,
+            ThemeStyle::Aurora => 1,
+            ThemeStyle::Beam => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => ThemeStyle::Aurora,
+            2 => ThemeStyle::Beam,
+            _ => ThemeStyle::Glow,
+        }
+    }
+}
+
+/// Five orthogonal perceptual axes + light style driving OKLCH theme derivation
+/// and the lobby's static/24fps D3D11 ambient background pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeAxes {
+    /// OKLCH primary hue in degrees (`0..360`).
+    pub hue: u16,
+    /// Secondary/tertiary hue spread (`0..=100`, mono -> dual/aurora).
+    pub harmony: u8,
+    /// Tint & foreground accent intensity (`0..=100`, `0` = neutral colorless glass).
+    pub vivid: u8,
+    /// Ambient light origin angle in degrees (`0..360`).
+    pub angle: u16,
+    /// Background drift speed (`0..=100`, `0` = fully static 0% idle wake).
+    pub motion: u8,
+    pub style: ThemeStyle,
+}
+
+impl ThemeAxes {
+    /// Default Glacier Blue preset matching the app icon and classic blue tone.
+    pub const DEFAULT: Self = Self {
+        hue: 245,
+        harmony: 26,
+        vivid: 58,
+        angle: 315,
+        motion: 25,
+        style: ThemeStyle::Glow,
+    };
+
+    pub const fn clamped(self) -> Self {
+        Self {
+            hue: self.hue % 360,
+            harmony: if self.harmony > 100 { 100 } else { self.harmony },
+            vivid: if self.vivid > 100 { 100 } else { self.vivid },
+            angle: self.angle % 360,
+            motion: if self.motion > 100 { 100 } else { self.motion },
+            style: self.style,
+        }
+    }
+
+    pub const fn pack(self) -> u64 {
+        let a = self.clamped();
+        (a.hue as u64)
+            | ((a.harmony as u64) << 9)
+            | ((a.vivid as u64) << 16)
+            | ((a.angle as u64) << 23)
+            | ((a.motion as u64) << 32)
+            | ((a.style.to_u8() as u64) << 39)
+    }
+
+    pub const fn unpack(v: u64) -> Self {
+        Self {
+            hue: (v & 0x1ff) as u16,
+            harmony: ((v >> 9) & 0x7f) as u8,
+            vivid: ((v >> 16) & 0x7f) as u8,
+            angle: ((v >> 23) & 0x1ff) as u16,
+            motion: ((v >> 32) & 0x7f) as u8,
+            style: ThemeStyle::from_u8(((v >> 39) & 0x7) as u8),
+        }
+        .clamped()
+    }
+
+    pub fn as_str(self) -> String {
+        let a = self.clamped();
+        format!("{},{},{},{},{},{}", a.hue, a.harmony, a.vivid, a.angle, a.motion, a.style.as_str())
+    }
+
+    pub fn code_str(self) -> String {
+        format!("rc-theme:{}", self.as_str())
+    }
+
+    /// Parses either `245,26,58,315,25,glow` or `rc-theme:245,26,58,315,25,glow`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        let body = trimmed
+            .strip_prefix("rc-theme:")
+            .or_else(|| trimmed.strip_prefix("RC-THEME:"))
+            .unwrap_or(trimmed)
+            .trim();
+        let mut parts = body.split(',');
+        let hue = parts.next()?.trim().parse::<u16>().ok()?;
+        let harmony = parts.next()?.trim().parse::<u8>().ok()?;
+        let vivid = parts.next()?.trim().parse::<u8>().ok()?;
+        let angle = parts.next()?.trim().parse::<u16>().ok()?;
+        let motion = parts.next()?.trim().parse::<u8>().ok()?;
+        let style = ThemeStyle::parse(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self { hue, harmony, vivid, angle, motion, style }.clamped())
+    }
+
+    pub fn matches_preset(self, p: &ThemePreset) -> bool {
+        if p.axes.vivid == 0 {
+            self.vivid == 0 && self.motion == 0
+        } else {
+            self.clamped() == p.axes.clamped()
+        }
+    }
+}
+
+impl Default for ThemeAxes {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePreset {
+    pub id: &'static str,
+    pub zh: &'static str,
+    pub en: &'static str,
+    pub axes: ThemeAxes,
+}
+
+pub const PRESETS: &[ThemePreset] = &[
+    ThemePreset {
+        id: "glacier",
+        zh: "冰川蓝",
+        en: "Glacier",
+        axes: ThemeAxes { hue: 245, harmony: 26, vivid: 58, angle: 315, motion: 25, style: ThemeStyle::Glow },
+    },
+    ThemePreset {
+        id: "aurora",
+        zh: "极光青",
+        en: "Aurora",
+        axes: ThemeAxes { hue: 196, harmony: 56, vivid: 64, angle: 300, motion: 40, style: ThemeStyle::Aurora },
+    },
+    ThemePreset {
+        id: "nebula",
+        zh: "星云紫",
+        en: "Nebula",
+        axes: ThemeAxes { hue: 302, harmony: 62, vivid: 62, angle: 225, motion: 35, style: ThemeStyle::Glow },
+    },
+    ThemePreset {
+        id: "dawn",
+        zh: "晨曦暖",
+        en: "Dawn",
+        axes: ThemeAxes { hue: 62, harmony: 52, vivid: 55, angle: 330, motion: 20, style: ThemeStyle::Beam },
+    },
+    ThemePreset {
+        id: "sunset",
+        zh: "日落海",
+        en: "Sunset",
+        axes: ThemeAxes { hue: 256, harmony: 86, vivid: 66, angle: 205, motion: 42, style: ThemeStyle::Aurora },
+    },
+    ThemePreset {
+        id: "neutral",
+        zh: "纯净无色",
+        en: "Neutral",
+        axes: ThemeAxes { hue: 245, harmony: 0, vivid: 0, angle: 315, motion: 0, style: ThemeStyle::Glow },
+    },
+];
+
+/// Perceptually balanced colors derived from `(ThemeAxes, light)` in OKLCH.
+#[derive(Clone, Copy, Debug)]
+pub struct DerivedTheme {
+    pub tinted: bool,
+    pub c1: [u8; 3],
+    pub c2: [u8; 3],
+    pub c3: [u8; 3],
+    pub base_tint: [u8; 3],
+    pub solid_base: [u8; 3],
+    pub accent: [u8; 3],
+    pub accent_hi: [u8; 3],
+    pub accent_lo: [u8; 3],
+    pub shadow: [u8; 3],
+}
+
+pub const fn rgb_u32(c: [u8; 3]) -> u32 {
+    ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32)
+}
+
+fn oklch_to_linear_rgb(l: f32, c: f32, h_deg: f32) -> [f32; 3] {
+    let h = h_deg.to_radians();
+    let a = c * h.cos();
+    let b = c * h.sin();
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let ll = l_ * l_ * l_;
+    let mm = m_ * m_ * m_;
+    let ss = s_ * s_ * s_;
+    [
+        4.076_741_7 * ll - 3.307_711_6 * mm + 0.230_969_93 * ss,
+        -1.268_438 * ll + 2.609_757_4 * mm - 0.341_319_4 * ss,
+        -0.004_196_086_3 * ll - 0.703_418_6 * mm + 1.707_614_7 * ss,
+    ]
+}
+
+fn in_srgb_gamut(rgb: [f32; 3]) -> bool {
+    rgb.iter().all(|&v| (-1e-4..=1.0001).contains(&v))
+}
+
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let x = c.clamp(0.0, 1.0);
+    let v = if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Converts OKLCH `(L, C, h_deg)` into an in-gamut sRGB triple by clamping chroma
+/// along constant lightness & hue when needed.
+pub fn oklch_rgb(l: f32, c: f32, h_deg: f32) -> [u8; 3] {
+    let mut rgb = oklch_to_linear_rgb(l, c, h_deg);
+    if !in_srgb_gamut(rgb) {
+        let (mut lo, mut hi) = (0.0f32, c.max(0.0));
+        for _ in 0..8 {
+            let mid = 0.5 * (lo + hi);
+            if in_srgb_gamut(oklch_to_linear_rgb(l, mid, h_deg)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        rgb = oklch_to_linear_rgb(l, lo, h_deg);
+    }
+    [linear_to_srgb_u8(rgb[0]), linear_to_srgb_u8(rgb[1]), linear_to_srgb_u8(rgb[2])]
+}
+
+pub fn derive_theme(axes: ThemeAxes, light: bool) -> DerivedTheme {
+    let a = axes.clamped();
+    let v = a.vivid as f32 / 100.0;
+    let hs = a.harmony as f32 / 100.0;
+    let h1 = a.hue as f32;
+    let h2 = (h1 + 22.0 + hs * 108.0) % 360.0;
+    let h3 = (h1 - 18.0 - hs * 62.0).rem_euclid(360.0);
+    let wash_c = 0.175 * v.powf(0.85);
+    let acc_c = 0.145 * (v * 1.35).min(1.0);
+    DerivedTheme {
+        tinted: a.vivid > 3,
+        c1: oklch_rgb(if light { 0.77 } else { 0.56 }, wash_c, h1),
+        c2: oklch_rgb(if light { 0.80 } else { 0.52 }, wash_c * (0.45 + 0.55 * hs), h2),
+        c3: oklch_rgb(if light { 0.76 } else { 0.48 }, wash_c * (0.35 + 0.65 * hs), h3),
+        base_tint: oklch_rgb(if light { 0.965 } else { 0.165 }, 0.028 * v, h1),
+        solid_base: oklch_rgb(if light { 0.95 } else { 0.185 }, 0.018 * v, h1),
+        accent: oklch_rgb(if light { 0.54 } else { 0.73 }, acc_c, h1),
+        accent_hi: oklch_rgb(if light { 0.60 } else { 0.78 }, acc_c, h1),
+        accent_lo: oklch_rgb(if light { 0.47 } else { 0.64 }, acc_c, h1),
+        shadow: oklch_rgb(if light { 0.30 } else { 0.10 }, 0.075 * v, h1),
+    }
+}
+
 /// User preference (`ThemePref`) and whether Windows' apps use the light theme
 /// (Settings > Personalization > Colors). System value is read once and again
 /// when Windows says it changed ([`refresh_light`]).
 static PREF: AtomicU8 = AtomicU8::new(0);
 static PREF_INIT: Once = Once::new();
+static AXES: AtomicU64 = AtomicU64::new(ThemeAxes::DEFAULT.pack());
 static SYS_LIGHT: AtomicBool = AtomicBool::new(false);
 static SYS_LIGHT_READ: Once = Once::new();
 
@@ -298,14 +584,25 @@ pub fn set_pref(pref: ThemePref) -> bool {
     light() != before
 }
 
-/// Loads `theme=` from the settings file next to `key` and applies it.
+pub fn axes() -> ThemeAxes {
+    ThemeAxes::unpack(AXES.load(Ordering::Relaxed))
+}
+
+/// Updates the 5-axis color/ambient configuration; returns true if it changed.
+pub fn set_axes(axes: ThemeAxes) -> bool {
+    let packed = axes.clamped().pack();
+    AXES.swap(packed, Ordering::Relaxed) != packed
+}
+
+/// Loads `theme=` and `theme_axis=` from the settings file next to `key` and applies them.
 pub fn init_from_key(key: &Path) {
+    let settings = crate::store::Settings::load(&crate::store::settings_path(key));
+    set_axes(settings.theme_axes);
     #[cfg(feature = "preview")]
     if std::env::var_os("RC_PREVIEW_THEME").is_some() {
         ensure_pref();
         return;
     }
-    let settings = crate::store::Settings::load(&crate::store::settings_path(key));
     set_pref(settings.theme);
 }
 
@@ -377,6 +674,29 @@ mod tests {
         assert_eq!(ThemePref::parse("unknown"), ThemePref::Auto);
         for p in [ThemePref::Auto, ThemePref::Light, ThemePref::Dark] {
             assert_eq!(ThemePref::parse(p.as_str()), p);
+        }
+    }
+
+    #[test]
+    fn axes_pack_and_parse_round_trip() {
+        for p in PRESETS {
+            assert_eq!(ThemeAxes::unpack(p.axes.pack()), p.axes);
+            assert_eq!(ThemeAxes::parse(&p.axes.as_str()), Some(p.axes));
+            assert_eq!(ThemeAxes::parse(&p.axes.code_str()), Some(p.axes));
+        }
+        assert_eq!(ThemeAxes::parse("not-a-theme"), None);
+        assert_eq!(ThemeAxes::parse("1,2,3,4,5,invalid"), None);
+    }
+
+    #[test]
+    fn oklch_derivation_stays_valid_across_all_hues() {
+        for h in (0..360).step_by(15) {
+            let a = ThemeAxes { hue: h, harmony: 60, vivid: 75, angle: 315, motion: 30, style: ThemeStyle::Aurora };
+            for is_light in [false, true] {
+                let d = derive_theme(a, is_light);
+                assert!(d.tinted);
+                assert_ne!(d.accent, [0, 0, 0]);
+            }
         }
     }
 }
