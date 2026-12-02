@@ -24,7 +24,7 @@ is not guaranteed; upgrading the iOS app does not upgrade the PC.
   badge (`2.0×`), live connection readout, picture presets (resolution / frame rate / bitrate
   cap), relay-only switch, fps / latency badge, and rotation lock.
 - Monitor management: switch physical monitors, create a controller-sized or custom virtual
-  monitor, and close your own virtual monitors. A host with no connected display can report the
+  monitor, and close virtual monitors after confirming the selected display. A host with no connected display can report the
   problem and offer driver installation or display creation before the first video frame.
 - Sound is opt-in. Set this device’s playback volume independently of the Windows speaker volume;
   choose Opus or lossless PCM and mono or stereo. Audio output uses `AVAudioEngine`.

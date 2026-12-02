@@ -722,10 +722,9 @@ final class AppModel: ObservableObject {
 
     func setAudioVolume(_ volume: Int, commit: Bool) {
         guard phase == .connected, audioEnabled else { return }
-        let level = SessionAudioState.clampVolume(volume)
-        let next = localAudioVolume.set(level, commit: commit, in: audio)
-        updateAudio(next)
-        volumeCommands.update(level, for: .local, commit: commit) { [weak self] value, commit in
+        let change = localAudioVolume.set(volume, commit: commit, in: audio)
+        updateAudio(change.state)
+        volumeCommands.update(change.commandVolume, for: .local, commit: commit) { [weak self] value, commit in
             guard let self else { return }
             self.io.async { self.bridge.setAudioVolume(value, commit: commit) }
         }
