@@ -681,10 +681,14 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
             via.extend(net::public_relays());
         }
     }
-    let target = net::dial_addr(id, &addrs, &via);
-    let conn = match tokio::time::timeout(Duration::from_secs(15), ep.connect(target, ALPN)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {
+    rc_relay::tls::learn_all(&via);
+    let outcome = net::connect_with_fallback(&ep, id, &addrs, &via, &[], ALPN, Duration::from_secs(15), || None).await;
+    if outcome.poisoned_addrs {
+        let _ = ask(&format!("clear-addrs\t{id}"));
+    }
+    let conn = match outcome.result {
+        net::DialResult::Connected(c) => c,
+        net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {
             bail!(
                 "{}",
                 tr(
@@ -693,7 +697,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
                 )
             )
         }
-        Ok(Err(e)) if !format!("{e:#}").contains("timed out") => {
+        net::DialResult::Failed(e) if !format!("{e:#}").contains("timed out") => {
             bail!("{}{e:#}", tr("连不上对方：", "Could not connect to peer: "))
         }
         _ => bail!(

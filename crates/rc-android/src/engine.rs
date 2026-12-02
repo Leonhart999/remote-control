@@ -1064,15 +1064,40 @@ impl Engine {
                 return (Vec::new(), Vec::new(), Vec::new());
             };
             let (addrs, extra) = match i.peers.lock().unwrap().get(&target) {
-                Some(p) => (p.candidate_addrs(), p.candidate_relays()),
+                Some(p) => {
+                    let addrs = if let Some(live) = p
+                        .conn
+                        .as_ref()
+                        .filter(|c| c.close_reason().is_none())
+                        .and_then(net_util::direct_addr)
+                    {
+                        let mut v = vec![live];
+                        if let Some(lan) = p.lan_addr()
+                            && lan != live
+                        {
+                            v.push(lan);
+                        }
+                        v
+                    } else {
+                        p.candidate_addrs()
+                    };
+                    (addrs, p.candidate_relays())
+                }
                 None => (Vec::new(), Vec::new()),
             };
             (addrs, own_map_urls(&i), extra)
+        });
+        let weak_purge = Arc::downgrade(&self.inner);
+        let on_poisoned_addrs: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(i) = weak_purge.upgrade() {
+                purge_cached_addrs(&i, &target);
+            }
         });
         let sess = ActiveSession::start(
             self.inner.secret.clone(),
             target,
             candidates,
+            on_poisoned_addrs,
             fit_w,
             fit_h,
             fps,
@@ -2546,6 +2571,27 @@ fn befriend(inner: &Arc<Inner>, id: EndpointId, tell: bool) {
     inner.guests_wake.notify_one();
 }
 
+/// Clears stale cached direct addresses for `id` (both in memory and persisted
+/// store) after an active QUIC handshake abort from a poisoned IP, while
+/// keeping any fresh live LAN discovery address intact.
+fn purge_cached_addrs(inner: &Inner, id: &EndpointId) -> bool {
+    let mut changed = inner.store.lock().unwrap().clear_addrs(id);
+    if let Some(p) = inner.peers.lock().unwrap().get_mut(id) {
+        if !p.saved_addrs.is_empty() {
+            p.saved_addrs.clear();
+            changed = true;
+        }
+        if !p.code_addrs.is_empty() {
+            p.code_addrs.clear();
+            changed = true;
+        }
+        if p.reached_at.take().is_some() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn reset_peer_for_lan(p: &mut PeerState) {
     p.remembered = false;
     p.tell_remember = false;
@@ -2843,13 +2889,20 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
         };
 
         let own_relays = own_map_urls(&inner);
-        let (addrs, relays, token, existing_conn) = {
+        let (addrs, relays, lan_fallback, token, existing_conn) = {
             let peers = inner.peers.lock().unwrap();
             // Gone, or deleted and added again (that entry has its own loop).
             let Some(p) = peers.get(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake)) else { return };
+            let relays = p.dial_relays(&own_relays);
+            let lan_fallback: Vec<SocketAddr> = if relays.is_empty() {
+                p.lan_addr().into_iter().collect()
+            } else {
+                Vec::new()
+            };
             (
                 p.candidate_addrs(),
-                p.dial_relays(&own_relays),
+                relays,
+                lan_fallback,
                 p.token,
                 p.conn
                     .as_ref()
@@ -2884,17 +2937,32 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 }
                 // The peer's relays may be pinned self-signed ones (`?rc-cert=`).
                 rc_relay::tls::learn_all(&relays);
-                net_util::wait_relay_if_needed(&ep, !addrs.is_empty(), !relays.is_empty()).await;
-                let ea = net_util::endpoint_addr(id, &addrs, &relays);
                 tracing::info!("dialing {} ({} addresses, {} relays)", id.fmt_short(), addrs.len(), relays.len());
-                match tokio::time::timeout(MEET_TIMEOUT, ep.connect(ea, MEET_ALPN)).await {
-                    Ok(Ok(c)) => {
+                let outcome = rc_proto::net::connect_with_fallback(
+                    &ep,
+                    id,
+                    &addrs,
+                    &relays,
+                    &lan_fallback,
+                    MEET_ALPN,
+                    MEET_TIMEOUT,
+                    || None,
+                )
+                .await;
+                if outcome.poisoned_addrs && purge_cached_addrs(&inner, &id) {
+                    tracing::info!(
+                        "{}: purged stale cached direct addresses after handshake abort",
+                        id.fmt_short()
+                    );
+                }
+                match outcome.result {
+                    rc_proto::net::DialResult::Connected(c) => {
                         own = Some(c.stable_id());
                         c
                     }
-                    r => {
-                        match r {
-                            Ok(Err(e)) => tracing::info!("{} not reached: {e:#}", id.fmt_short()),
+                    other => {
+                        match other {
+                            rc_proto::net::DialResult::Failed(e) => tracing::info!("{} not reached: {e:#}", id.fmt_short()),
                             _ => tracing::info!("{} not reached within {} s", id.fmt_short(), MEET_TIMEOUT.as_secs()),
                         }
                         let wait = {

@@ -450,6 +450,9 @@ impl RemoteStateActor {
             RemoteStateMessage::TryDirectAddr(addr) => {
                 self.handle_msg_try_direct_addr(addr);
             }
+            RemoteStateMessage::ClearIpAddrs(tx) => {
+                self.handle_msg_clear_ip_addrs(tx);
+            }
         }
     }
 
@@ -702,6 +705,26 @@ impl RemoteStateActor {
         if self.has_client_without_ip() && self.state.direct_retries_left == 0 {
             self.state.direct_retries_left = INITIAL_DIRECT_RETRIES;
         }
+    }
+
+    /// remote-control patch (see PATCHES.md): handles [`RemoteStateMessage::ClearIpAddrs`].
+    ///
+    /// Drops all non-open IP paths so stale direct addresses cannot keep receiving QUIC
+    /// Initial packets during a relay-only retry on the same endpoint.
+    fn handle_msg_clear_ip_addrs(&mut self, tx: oneshot::Sender<()>) {
+        self.state.paths.clear_inactive_ip_paths();
+        if self
+            .state
+            .selected_path
+            .as_ref()
+            .is_some_and(|p| p.is_ip() && !self.state.paths.is_open(&p.remote()))
+        {
+            self.state.selected_path = None;
+        }
+        self.state
+            .pending_open_paths
+            .retain(|p| !p.is_ip() || self.state.paths.is_open(&p.remote()));
+        let _ = tx.send(());
     }
 
     fn handle_connection_close(&mut self, conn_id: ConnId, closed: Closed) {
@@ -1506,6 +1529,9 @@ pub(crate) enum RemoteStateMessage {
     /// remote-control patch: feeds a newly discovered direct IP address (e.g. from LAN
     /// discovery) into the actor to probe immediately on live connections.
     TryDirectAddr(SocketAddr),
+    /// remote-control patch: drops all non-open cached IP paths (keeping relays and any
+    /// currently open IP path) and acknowledges once applied.
+    ClearIpAddrs(oneshot::Sender<()>),
 }
 
 /// Information about a holepunch attempt.

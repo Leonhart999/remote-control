@@ -159,6 +159,7 @@ impl ActiveSession {
         device_secret: SecretKey,
         target: EndpointId,
         candidates: PeerCandidates,
+        on_poisoned_addrs: Arc<dyn Fn() + Send + Sync>,
         fit_w: u16,
         fit_h: u16,
         fps: u8,
@@ -198,6 +199,7 @@ impl ActiveSession {
                 session_key: SecretKey::generate(),
                 target,
                 candidates,
+                on_poisoned_addrs,
                 view_state: view_state.clone(),
                 lobby,
                 vdisplay,
@@ -344,6 +346,7 @@ struct Peer {
     session_key: SecretKey,
     target: EndpointId,
     candidates: PeerCandidates,
+    on_poisoned_addrs: Arc<dyn Fn() + Send + Sync>,
     view_state: Arc<Mutex<SessionViewState>>,
     lobby: LobbyEndpoint,
     vdisplay: VdisplayHook,
@@ -470,24 +473,31 @@ impl Peer {
         };
 
         let ep = &line.ep;
-        net_util::wait_relay_if_needed(ep, !dial_addrs.is_empty(), !dial_relays.is_empty()).await;
-        let ea = net_util::endpoint_addr(self.target, &dial_addrs, &dial_relays);
-
+        rc_relay::tls::learn_all(&dial_relays);
         // The lobby endpoint defaults to the relaxed lobby keepalive; a
         // session always uses the session transport settings.
-        let opts = iroh::endpoint::ConnectOptions::new()
-            .with_transport_config(net_util::transport_config());
-        let dial = async {
-            ep.connect_with_opts(ea, ALPN, opts)
-                .await
-                .map_err(anyhow::Error::from)?
-                .await
-                .map_err(anyhow::Error::from)
-        };
-        let conn = match tokio::time::timeout(limit, dial).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
-            Err(_) => {
+        let outcome = rc_proto::net::connect_with_fallback(
+            ep,
+            self.target,
+            &dial_addrs,
+            &dial_relays,
+            &[],
+            ALPN,
+            limit,
+            || Some(iroh::endpoint::ConnectOptions::new().with_transport_config(net_util::transport_config())),
+        )
+        .await;
+        if outcome.poisoned_addrs {
+            tracing::info!(
+                "{}: stale cached direct address caused handshake abort; switched to relay and purged cached addresses",
+                self.target.fmt_short()
+            );
+            (self.on_poisoned_addrs)();
+        }
+        let conn = match outcome.result {
+            rc_proto::net::DialResult::Connected(c) => c,
+            rc_proto::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
+            rc_proto::net::DialResult::TimedOut => {
                 return Err(DialErr::Retry(if line.relay_only {
                     "自建中转连接超时，请确认电脑与手机已接入同一中转".into()
                 } else {
@@ -1650,6 +1660,7 @@ mod tests {
             session_key: SecretKey::generate(),
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
+            on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
                 focus_window: None,

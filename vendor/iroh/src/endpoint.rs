@@ -1698,6 +1698,17 @@ impl Endpoint {
         self.inner.try_direct_addr(endpoint_id, addr);
     }
 
+    /// remote-control patch: clears inactive cached direct IP paths for `endpoint_id` while
+    /// preserving relay paths and any currently open IP path, so a stale IP hitting an
+    /// unrelated QUIC service cannot abort a subsequent relay-only handshake on the same
+    /// endpoint. Does nothing if the endpoint is closed or no actor is running.
+    pub async fn clear_ip_addrs(&self, endpoint_id: EndpointId) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.clear_ip_addrs(endpoint_id).await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

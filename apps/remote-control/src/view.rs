@@ -611,16 +611,25 @@ impl Link {
         self.own_with_primary(&primary)
     }
 
-    fn dial_target_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> EndpointAddr {
+    fn dial_parts_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let own = self.own_with_primary(primary);
-        let (ips, via) = match (relay_only, own.is_empty()) {
-            (false, _) => (&self.addrs[..], self.via.clone()),
-            (true, true) if self.from_lobby || !self.relays.public => (&[][..], Vec::new()),
+        match (relay_only, own.is_empty()) {
+            (false, _) => (self.addrs.clone(), self.via.clone()),
+            (true, true) if self.from_lobby || !self.relays.public => (Vec::new(), Vec::new()),
             // --relay-only without a self-hosted relay (tests): the relays it has.
-            (true, true) => (&[][..], self.via.clone()),
-            (true, false) => (&[][..], own),
-        };
-        net::dial_addr(self.id, ips, &via)
+            (true, true) => (Vec::new(), self.via.clone()),
+            (true, false) => (Vec::new(), own),
+        }
+    }
+
+    fn dial_parts(&self, relay_only: bool) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
+        let primary = rc_proto::select::primary();
+        self.dial_parts_with_primary(relay_only, &primary)
+    }
+
+    fn dial_target_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> EndpointAddr {
+        let (ips, via) = self.dial_parts_with_primary(relay_only, primary);
+        net::dial_addr(self.id, &ips, &via)
     }
 
     fn dial_target(&self, relay_only: bool) -> EndpointAddr {
@@ -744,6 +753,28 @@ fn testing_relay() -> bool {
     !rc_proto::select::primary().is_empty()
 }
 
+fn notify_clear_addrs(from_lobby: bool, id: EndpointId) {
+    if !from_lobby {
+        return;
+    }
+    let req = format!("clear-addrs\t{id}");
+    let _ = std::thread::Builder::new().name("clear-addrs".into()).spawn(move || {
+        let _ = crate::node::call_here_with_wait(&req, Duration::from_millis(250));
+    });
+}
+
+async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> net::DialResult {
+    let (addrs, relays) = link.dial_parts(relay_only);
+    rc_relay::tls::learn_all(&relays);
+    let outcome = net::connect_with_fallback(ep, link.id, &addrs, &relays, &[], crate::proto::ALPN, limit, || None).await;
+    if outcome.poisoned_addrs {
+        log!("stale cached direct address caused handshake abort; switched to relay and cleared cached addresses");
+        link.addrs.clear();
+        notify_clear_addrs(link.from_lobby, link.id);
+    }
+    outcome.result
+}
+
 fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let t_start = Instant::now();
@@ -758,38 +789,31 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     });
     let (secret, proof) = session_key(a)?;
     crate::cc::set_pacing_gain(a.floor_pacing);
-    let link = Link::new(a, secret, proof.clone());
+    let mut link = Link::new(a, secret, proof.clone());
     let mut relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
-    let (mut ep, mut target) = rt.block_on(link.open(relay_only))?;
-    let dial = |ep: &Endpoint, target: &EndpointAddr, limit: Duration| {
-        let (ep, target) = (ep.clone(), target.clone());
-        let has_direct = target.ip_addrs().next().is_some();
-        let has_relay = target.relay_urls().next().is_some();
-        async move {
-            net::wait_relay_if_needed(&ep, has_direct, has_relay).await;
-            tokio::time::timeout(limit, ep.connect(target, crate::proto::ALPN)).await
-        }
-    };
-    let mut first = rt.block_on(dial(&ep, &target, if relay_only && !a.relay_only && !testing_relay() { RELAY_TRY } else { Duration::from_secs(15) }));
-    if relay_only && !a.relay_only && !testing_relay() && !matches!(first, Ok(Ok(_))) {
+    let (mut ep, _) = rt.block_on(link.open(relay_only))?;
+    let first_limit = if relay_only && !a.relay_only && !testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
+    let mut first = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
+    if relay_only && !a.relay_only && !testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
         });
         relay_only = false;
-        (ep, target) = rt.block_on(link.open(false))?;
-        first = rt.block_on(dial(&ep, &target, Duration::from_secs(15)));
+        (ep, _) = rt.block_on(link.open(false))?;
+        first = rt.block_on(dial_link(&ep, &mut link, false, Duration::from_secs(15)));
     }
+    let target = link.dial_target(relay_only);
     let no_answer = tr(
         "连不上对方：没有回应（对方没开机、没联网、睡着了，或者找不到通路）",
         "Cannot connect: no response (remote PC is off, offline, asleep, or unreachable)",
     );
     let connected = match first {
-        Ok(Ok(conn)) => Ok(conn),
+        net::DialResult::Connected(conn) => Ok(conn),
         // The handshake gave up: quinn's idle timeout.
-        Ok(Err(e)) if format!("{e:#}").contains("timed out") => Err(anyhow!(no_answer)),
-        Ok(Err(e)) => Err(anyhow!("{}{e:#}", tr("连不上对方：", "Cannot connect: "))),
-        Err(_) => Err(anyhow!(no_answer)),
+        net::DialResult::Failed(e) if format!("{e:#}").contains("timed out") => Err(anyhow!(no_answer)),
+        net::DialResult::Failed(e) => Err(anyhow!("{}{e:#}", tr("连不上对方：", "Cannot connect: "))),
+        net::DialResult::TimedOut => Err(anyhow!(no_answer)),
     };
     let r = connected.and_then(|conn| {
         let caps = match hevc.join() {
@@ -824,6 +848,12 @@ impl Route {
         let (ep, target) = self.link.open(relay_only).await?;
         (self.ep, self.target, self.relay_only) = (ep, target, relay_only);
         Ok(())
+    }
+
+    async fn dial(&mut self, limit: Duration) -> net::DialResult {
+        let res = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
+        self.target = self.link.dial_target(self.relay_only);
+        res
     }
 
     /// Queries the local node for fresh candidate addresses and relays before
@@ -1355,10 +1385,10 @@ fn run_connected(
                     }
                     tokio::time::sleep(Duration::from_secs(1).min(dl - now)).await;
                     route.refresh_from_node().await;
-                    match tokio::time::timeout(Duration::from_secs(5), route.ep.connect(route.target.clone(), crate::proto::ALPN)).await {
-                        Ok(Ok(c)) => return Ok(c),
-                        Ok(Err(e)) => log!("initial handoff reconnect dial failed: {e:#}"),
-                        Err(_) => log!("initial handoff reconnect dial timed out"),
+                    match route.dial(Duration::from_secs(5)).await {
+                        net::DialResult::Connected(c) => return Ok(c),
+                        net::DialResult::Failed(e) => log!("initial handoff reconnect dial failed: {e:#}"),
+                        net::DialResult::TimedOut => log!("initial handoff reconnect dial timed out"),
                     }
                 }
             })?;
@@ -1552,13 +1582,13 @@ fn run_connected(
                         return;
                     }
 
-                    let new_conn = match tokio::time::timeout(Duration::from_secs(5), route.ep.connect(route.target.clone(), crate::proto::ALPN)).await {
-                        Ok(Ok(c)) => c,
-                        Ok(Err(e)) => {
+                    let new_conn = match route.dial(Duration::from_secs(5)).await {
+                        net::DialResult::Connected(c) => c,
+                        net::DialResult::Failed(e) => {
                             log!("reconnect dial failed: {e:#}");
                             continue;
                         }
-                        Err(_) => {
+                        net::DialResult::TimedOut => {
                             log!("reconnect dial timed out");
                             continue;
                         }

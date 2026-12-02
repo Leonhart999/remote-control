@@ -348,10 +348,10 @@ impl Store {
             entry.name = n.to_string();
         }
         if let Some(a) = direct {
-            let s = a.to_string();
-            entry.addrs.retain(|x| x != &s);
-            entry.addrs.insert(0, s);
-            entry.addrs.truncate(4);
+            let mut parsed: Vec<SocketAddr> = entry.addrs.iter().filter_map(|s| s.parse().ok()).collect();
+            if rc_proto::net::remember_direct_addr(&mut parsed, a) {
+                entry.addrs = parsed.into_iter().map(|x| x.to_string()).collect();
+            }
         }
         if !home.is_empty() {
             entry.home_relays = home.iter().map(ToString::to_string).collect();
@@ -374,6 +374,21 @@ impl Store {
         if changed || self.data.forgotten.len() != forgotten_before {
             self.save();
         }
+    }
+
+    /// Drops persisted direct addresses for `id` (e.g. after an active QUIC
+    /// handshake abort from a stale IP hitting an unrelated QUIC service).
+    pub fn clear_addrs(&mut self, id: &EndpointId) -> bool {
+        let id_str = id.to_string();
+        let Some(entry) = self.data.devices.iter_mut().find(|d| d.id == id_str) else {
+            return false;
+        };
+        if entry.addrs.is_empty() {
+            return false;
+        }
+        entry.addrs.clear();
+        self.save();
+        true
     }
 
     pub fn alias_for(&self, id: &str) -> Option<&str> {
@@ -598,6 +613,26 @@ mod tests {
         assert_eq!(reloaded.alias_for(&id_str), Some("客厅笔记本"));
         assert!(reloaded.set_alias(&id_str, "   "));
         assert_eq!(reloaded.alias_for(&id_str), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_addrs_and_bucket_replacement_work() {
+        let dir = std::env::temp_dir().join(format!("rc_android_clear_addrs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = SecretKey::generate().public();
+        {
+            let (_, mut store) = Store::load(&dir).unwrap();
+            store.upsert_device(&id, Some("PC"), Some("203.0.113.5:36968".parse().unwrap()), &[], Some(true), 0);
+            store.upsert_device(&id, None, Some("203.0.113.5:52004".parse().unwrap()), &[], None, 0);
+            store.upsert_device(&id, None, Some("[2001:db8::1]:63529".parse().unwrap()), &[], None, 0);
+            assert_eq!(store.data.devices[0].addrs, vec!["[2001:db8::1]:63529", "203.0.113.5:52004"]);
+            assert!(store.clear_addrs(&id));
+            assert!(!store.clear_addrs(&id));
+            assert!(store.data.devices[0].addrs.is_empty());
+        }
+        let (_, reloaded) = Store::load(&dir).unwrap();
+        assert!(reloaded.data.devices[0].addrs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

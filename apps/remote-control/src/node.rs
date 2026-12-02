@@ -1138,16 +1138,40 @@ impl Shared {
         if direct.is_some() {
             p.reached_at = direct;
         }
-        // A listed device: remember where it was reached directly.
+        // A listed device: remember where it was reached directly (at most one
+        // latest entry per bucket: LAN IPv4, WAN IPv4, IPv6).
         if let Some(a) = direct
             && let Some(d) = st.store.get_mut(id)
-            && d.addrs.first() != Some(&a)
+            && net::remember_direct_addr(&mut d.addrs, a)
         {
-            d.addrs.retain(|x| *x != a);
-            d.addrs.insert(0, a);
-            d.addrs.truncate(4);
             self.save(st);
         }
+    }
+
+    /// Drops stale cached direct addresses for `id` after an active QUIC
+    /// handshake abort (e.g. `CRYPTO_ERROR 120` from an unrelated QUIC service
+    /// on an expired IP) while preserving any fresh live LAN discovery address.
+    fn purge_cached_addrs(&self, st: &mut St, id: &EndpointId) -> bool {
+        let mut changed = false;
+        if let Some(d) = st.store.get_mut(id)
+            && !d.addrs.is_empty()
+        {
+            d.addrs.clear();
+            changed = true;
+        }
+        if let Some(p) = st.peers.get_mut(id) {
+            if p.reached_at.take().is_some() {
+                changed = true;
+            }
+            if !p.code_addrs.is_empty() {
+                p.code_addrs.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(st);
+        }
+        changed
     }
 
     /// `event`: where this computer stands in its list (see `heard`).
@@ -1861,6 +1885,7 @@ impl Node {
             "retry" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.retry(i)),
             "proof" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| ident::issue(&self.sh.secret, i)),
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
+            "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
                 let key = f.get(1).copied().unwrap_or("");
                 let on = f.get(2) == Some(&"1");
@@ -2391,21 +2416,45 @@ impl Node {
         String::new()
     }
 
+    /// Clears stale cached direct addresses for `id` (both on disk and in the
+    /// running endpoint's remote state) when a viewer/terminal detects an active
+    /// QUIC handshake abort from a poisoned IP.
+    fn clear_addrs(&self, id: EndpointId) -> String {
+        let purged = {
+            let mut st = self.sh.st.lock().unwrap();
+            self.sh.purge_cached_addrs(&mut st, &id)
+        };
+        let ep = self.sh.ep();
+        self.sh.rt.spawn(async move {
+            ep.clear_ip_addrs(id).await;
+        });
+        if purged {
+            log!("{}: purged stale cached direct addresses on session request", id.fmt_short());
+        }
+        String::new()
+    }
+
     /// How a session window reaches `id`: addresses, relays to try, this
     /// computer's own relay, whether public relays are on.
     fn dial(&self, id: EndpointId) -> String {
         let st = self.sh.st.lock().unwrap();
-        let (addrs, relays) = self.sh.dial_plan(&st, &id, 0);
-        let mut addrs = addrs;
-        if let Some(a) = st.peers.get(&id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr)
-            && !addrs.contains(&a)
-        {
-            addrs.insert(0, a);
+        let (mut addrs, mut relays) = self.sh.dial_plan(&st, &id, 0);
+        // When the lobby already holds a verified live direct path, prefer it
+        // (plus any distinct live LAN address) rather than appending historical
+        // cached addresses that may have expired.
+        if let Some(live) = st.peers.get(&id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr) {
+            let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+            addrs.clear();
+            addrs.push(live);
+            if let Some(lan) = lan
+                && lan != live
+            {
+                addrs.push(lan);
+            }
         }
         let list = |v: Vec<String>| v.join(",");
         // Video never goes through a public relay: when the other side is at
         // a self-hosted relay, a session has no use for them.
-        let mut relays = relays;
         let home = st.peers.get(&id).map(|p| p.home.clone()).filter(|h| !h.is_empty());
         let home = home.or_else(|| st.store.get(&id).map(|d| d.relays.clone())).unwrap_or_default();
         if home.iter().any(|r| net::public_index(r).is_none()) {
@@ -2561,7 +2610,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     // Failed tries in a row (`redial_wait`); any wake-up starts over.
     let mut round = 0u32;
     loop {
-        let (addrs, relays, invite, redial) = {
+        let (addrs, relays, lan_fallback, invite, redial) = {
             let mut st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) {
                 if let Some(p) = st.peers.get_mut(&id) {
@@ -2579,9 +2628,19 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 return;
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
+            let lan_fallback = if relays.is_empty() {
+                st.peers
+                    .get(&id)
+                    .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 addrs,
                 relays,
+                lan_fallback,
                 st.peers.get(&id).and_then(|p| Some((p.invite.clone()?, p.token?))),
                 st.peers.get(&id).map_or(0, |p| p.redial),
             )
@@ -2590,21 +2649,21 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             sh.bring_code(id, &relay, token, round).await;
         }
         round += 1;
-        let target = net::dial_addr(id, &addrs, &relays);
+        rc_relay::tls::learn_all(&relays);
         #[cfg(test)]
         let blocked = live::NO_DIAL.lock().unwrap().contains(&sh.me);
         #[cfg(not(test))]
         let blocked = false;
-        let mut dial = std::pin::pin!(tokio::time::timeout(CONNECT_WAIT, async {
+        let mut dial = std::pin::pin!(async {
             if blocked {
-                std::future::pending().await
+                tokio::time::sleep(CONNECT_WAIT).await;
+                net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false }
             } else {
                 let ep = sh.ep();
-                net::wait_relay_if_needed(&ep, !addrs.is_empty(), !relays.is_empty()).await;
-                ep.connect(target, meet::ALPN).await
+                net::connect_with_fallback(&ep, id, &addrs, &relays, &lan_fallback, meet::ALPN, CONNECT_WAIT, || None).await
             }
-        }));
-        let r = loop {
+        });
+        let outcome = loop {
             tokio::select! {
                 res = &mut dial => break Some(res),
                 _ = wake.notified() => {
@@ -2616,15 +2675,24 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 }
             }
         };
-        let Some(r) = r else {
+        let Some(outcome) = outcome else {
             round = 0;
             continue;
         };
-        let conn = match r {
-            Ok(Ok(c)) => c,
+        if outcome.poisoned_addrs {
+            let mut st = sh.st.lock().unwrap();
+            if sh.purge_cached_addrs(&mut st, &id) {
+                log!(
+                    "{}: purged stale cached direct addresses after handshake abort (falling back without cached IPs)",
+                    id.fmt_short()
+                );
+            }
+        }
+        let conn = match outcome.result {
+            net::DialResult::Connected(c) => c,
             other => {
                 let why = match other {
-                    Ok(Err(e)) => format!("{e:#}"),
+                    net::DialResult::Failed(e) => format!("{e:#}"),
                     _ => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
                 };
                 if sh.is_stopped() {
@@ -5250,5 +5318,120 @@ mod handoff_tests {
         assert!(!should_upgrade_public_relay(PathKind::Relay, false, s3, true, true));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, false, true));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, true, false));
+    }
+
+    #[test]
+    fn stale_quic_decoy_error_120_recovers_via_clear_ip_addrs_and_fallback() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let bind_local = |alpns: Vec<Vec<u8>>| async move {
+                iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .alpns(alpns)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind_addr("127.0.0.1:0")
+                    .unwrap()
+                    .bind()
+                    .await
+                    .unwrap()
+            };
+            // Simulates a Hysteria2 / HTTP/3 server listening on an expired IP:port.
+            let decoy = bind_local(vec![b"h3".to_vec()]).await;
+            let decoy_addr = decoy.bound_sockets()[0];
+            let decoy_task = tokio::spawn({
+                let decoy = decoy.clone();
+                async move {
+                    while let Some(inc) = decoy.accept().await {
+                        tokio::spawn(async move {
+                            let _ = inc.await;
+                        });
+                    }
+                }
+            });
+
+            // Real target peer speaking `meet::ALPN`.
+            let peer = bind_local(vec![meet::ALPN.to_vec()]).await;
+            let peer_addr = peer.bound_sockets()[0];
+            let peer_task = tokio::spawn({
+                let peer = peer.clone();
+                async move {
+                    if let Some(inc) = peer.accept().await {
+                        let _ = inc.await;
+                    }
+                }
+            });
+
+            let client = bind_local(vec![meet::ALPN.to_vec()]).await;
+
+            // 1. Reproduce Issue #7 directly: hitting the decoy aborts with CRYPTO_ERROR(120).
+            let raw = client
+                .connect(net::dial_addr(peer.id(), &[decoy_addr], &[]), meet::ALPN)
+                .await
+                .unwrap_err();
+            assert!(
+                net::is_handshake_abort(&raw),
+                "expected active handshake abort for error 120, got: {raw:#}"
+            );
+            assert!(
+                format!("{raw:#}").contains("120"),
+                "expected TLS alert 120 from h3 decoy, got: {raw:#}"
+            );
+
+            // 2. On the SAME client endpoint (which now caches `decoy_addr` inside
+            // RemoteStateActor), connect_with_fallback clears inactive IP paths and
+            // immediately recovers via the fallback path while flagging `poisoned_addrs`.
+            let outcome = net::connect_with_fallback(
+                &client,
+                peer.id(),
+                &[decoy_addr],
+                &[],
+                &[peer_addr],
+                meet::ALPN,
+                Duration::from_secs(5),
+                || None,
+            )
+            .await;
+            assert!(outcome.poisoned_addrs, "expected poisoned_addrs=true after decoy abort");
+            match outcome.result {
+                net::DialResult::Connected(conn) => {
+                    assert_eq!(conn.remote_id(), peer.id());
+                    conn.close(0u32.into(), b"done");
+                }
+                net::DialResult::Failed(e) => panic!("fallback dial should succeed, got error: {e:#}"),
+                net::DialResult::TimedOut => panic!("fallback dial should succeed, timed out"),
+            }
+
+            // 3. When the fallback target itself also rejects ALPN, poisoned_addrs stays false.
+            let decoy2 = bind_local(vec![b"h3".to_vec()]).await;
+            let decoy2_addr = decoy2.bound_sockets()[0];
+            let decoy2_task = tokio::spawn({
+                let decoy2 = decoy2.clone();
+                async move {
+                    if let Some(inc) = decoy2.accept().await {
+                        let _ = inc.await;
+                    }
+                }
+            });
+            let both_reject = net::connect_with_fallback(
+                &client,
+                decoy2.id(),
+                &[decoy_addr],
+                &[],
+                &[decoy2_addr],
+                meet::ALPN,
+                Duration::from_secs(5),
+                || None,
+            )
+            .await;
+            assert!(!both_reject.poisoned_addrs, "must not blame cached addrs when fallback also rejects handshake");
+            assert!(matches!(both_reject.result, net::DialResult::Failed(ref e) if net::is_handshake_abort(e)));
+
+            client.close().await;
+            peer.close().await;
+            decoy.close().await;
+            decoy2.close().await;
+            peer_task.abort();
+            decoy_task.abort();
+            decoy2_task.abort();
+        });
     }
 }
