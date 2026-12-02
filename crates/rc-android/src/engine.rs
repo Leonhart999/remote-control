@@ -63,6 +63,9 @@ const BACKGROUND_LIMIT: Duration = Duration::from_secs(180);
 /// Stuck on a public relay without a direct path for this long: `Unreachable`
 /// (matching Windows `node::UNREACHABLE_AFTER`).
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
+/// Connected only through a public relay while the peer has a self-hosted relay:
+/// give direct hole-punching this long before redialing over the peer's relay.
+const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
 /// Cooldown before closing a public-only lobby connection to redial over a
 /// newly available self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
@@ -70,6 +73,32 @@ const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 const FALLBACK_AFTER: Duration = Duration::from_secs(10);
 const FALLBACK_EVERY: Duration = Duration::from_secs(5);
 const GUESTS_RETRY: Duration = Duration::from_secs(30);
+
+/// Decides whether a lobby connection stuck on a public relay without a direct
+/// path should be closed and redialed over a self-hosted relay:
+/// - when the peer itself advertises a self-hosted relay, wait `RELAY_UPGRADE_AFTER`
+///   (3 s) for direct hole-punching before switching;
+/// - when only this phone has a self-hosted relay, wait `UNREACHABLE_AFTER` (10 s)
+///   so the peer's `keep_loop` has time to attach to it.
+fn should_upgrade_public_relay(
+    kind: PathKind,
+    has_direct: bool,
+    elapsed: Duration,
+    peer_has_self_hosted: bool,
+    own_has_self_hosted: bool,
+    cooldown_ok: bool,
+) -> bool {
+    if kind != PathKind::Public || has_direct || !cooldown_ok {
+        return false;
+    }
+    if peer_has_self_hosted {
+        elapsed >= RELAY_UPGRADE_AFTER
+    } else if own_has_self_hosted {
+        elapsed >= UNREACHABLE_AFTER
+    } else {
+        false
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
@@ -2224,6 +2253,7 @@ async fn scan_once(inner: &Arc<Inner>) {
     };
     let now = Instant::now();
     let mut new_ids = Vec::new();
+    let mut try_direct = Vec::new();
     let mut changed = false;
     {
         let mut st = inner.store.lock().unwrap();
@@ -2252,8 +2282,14 @@ async fn scan_once(inner: &Arc<Inner>) {
                     st.upsert_device(&f.id, None, None, &[], None, f.form);
                 }
             }
+            let was_seen = p.lan.is_some();
             let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
             p.lan = Some((f.addr, now));
+            if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
+                && (!was_seen || addr_changed || !net_util::has_direct_path(conn))
+            {
+                try_direct.push((f.id, f.addr));
+            }
             if addr_changed || matches!(p.status, PeerStatus::Offline) || forgotten {
                 if addr_changed && !forgotten {
                     changed = true;
@@ -2289,6 +2325,13 @@ async fn scan_once(inner: &Arc<Inner>) {
             }
             !gone
         });
+    }
+    if !try_direct.is_empty()
+        && let Some(ep) = inner.endpoint.lock().unwrap().clone()
+    {
+        for (id, addr) in try_direct {
+            ep.try_direct_addr(id, addr);
+        }
     }
     for id in new_ids {
         let inner_clone = inner.clone();
@@ -3070,14 +3113,25 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                                         save_direct = Some(a);
                                     }
                                 }
+                                let elapsed = p.conn_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
                                 let stuck = kind == PathKind::Public
                                     && !has_direct
-                                    && p.conn_since.is_some_and(|t| t.elapsed() >= UNREACHABLE_AFTER);
-                                if stuck
-                                    && net_util::has_self_hosted_relay(&own_now, &p.candidate_relays())
-                                    && p.last_relay_upgrade
-                                        .is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN)
-                                {
+                                    && elapsed >= UNREACHABLE_AFTER;
+                                let peer_has_self_hosted =
+                                    net_util::has_self_hosted_relay(&[], &p.candidate_relays());
+                                let own_has_self_hosted =
+                                    net_util::has_self_hosted_relay(&own_now, &[]);
+                                let cooldown_ok = p
+                                    .last_relay_upgrade
+                                    .is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
+                                if should_upgrade_public_relay(
+                                    kind,
+                                    has_direct,
+                                    elapsed,
+                                    peer_has_self_hosted,
+                                    own_has_self_hosted,
+                                    cooldown_ok,
+                                ) {
                                     p.last_relay_upgrade = Some(Instant::now());
                                     p.conn = None;
                                     p.conn_since = None;
@@ -3555,5 +3609,27 @@ mod keep_tests {
             sleep_while_foreground(Duration::from_secs(60), &mut rx).await,
             None
         );
+    }
+
+    #[test]
+    fn public_relay_upgrade_waits_3s_for_peer_relay_and_10s_for_own_only() {
+        let s2 = Duration::from_secs(2);
+        let s3 = Duration::from_secs(3);
+        let s9 = Duration::from_secs(9);
+        let s10 = Duration::from_secs(10);
+
+        // Peer advertises self-hosted relay: upgrades at 3 s (not before).
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s2, true, false, true));
+        assert!(should_upgrade_public_relay(PathKind::Public, false, s3, true, false, true));
+
+        // Only this phone has self-hosted relay: waits 10 s for peer's keep_loop.
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s9, false, true, true));
+        assert!(should_upgrade_public_relay(PathKind::Public, false, s10, false, true, true));
+
+        // Never upgrades when direct, not on public relay, in cooldown, or no self-hosted relay.
+        assert!(!should_upgrade_public_relay(PathKind::Public, true, s10, true, true, true));
+        assert!(!should_upgrade_public_relay(PathKind::Relay, false, s10, true, true, true));
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, true, true, false));
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, false, false, true));
     }
 }

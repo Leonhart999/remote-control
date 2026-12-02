@@ -140,6 +140,9 @@ struct Peer {
     /// one later than the last answer on this computer's connection means it
     /// may have given that one up (`talk`).
     called: Option<Instant>,
+    /// Last time we redialed a public-only lobby connection to move onto the
+    /// peer's self-hosted relay.
+    last_relay_upgrade: Option<Instant>,
 }
 
 /// A meet connection that only holds a path through a device's self-hosted
@@ -179,6 +182,7 @@ impl Peer {
             phone: false,
             form: proto::FORM_UNKNOWN,
             called: None,
+            last_relay_upgrade: None,
         }
     }
 
@@ -346,6 +350,12 @@ const HANDOFF_CLOSE_WAIT: Duration = Duration::from_secs(3);
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
+/// Connected only through a public relay while the peer has a self-hosted relay:
+/// give direct hole-punching this long before redialing over the peer's relay.
+const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
+/// Cooldown before upgrading a public-only lobby connection to the peer's
+/// self-hosted relay.
+const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Expired codes are kept this long to tell their users so.
 const CODE_KEEP: Duration = Duration::from_secs(24 * 3600);
@@ -367,6 +377,23 @@ const KEEP_OPEN: Duration = Duration::from_secs(10);
 /// twice as long after each one more, up to `KEEP_WAIT_MAX`.
 const KEEP_WAIT: Duration = Duration::from_secs(15);
 const KEEP_WAIT_MAX: Duration = Duration::from_secs(300);
+
+/// Whether a lobby connection stuck on a public relay without a direct path
+/// should upgrade onto the peer's self-hosted relay (after giving direct
+/// hole-punching `RELAY_UPGRADE_AFTER` = 3 s).
+fn should_upgrade_public_relay(
+    kind: PathKind,
+    has_direct: bool,
+    elapsed: Duration,
+    peer_has_self_hosted: bool,
+    cooldown_ok: bool,
+) -> bool {
+    kind == PathKind::Public
+        && !has_direct
+        && peer_has_self_hosted
+        && cooldown_ok
+        && elapsed >= RELAY_UPGRADE_AFTER
+}
 
 /// Wait before the next try after `fails` failed tries in a row: 4, 8, 16,
 /// 32, 64, then 120 s.
@@ -2788,7 +2815,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             };
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
-                    let (_, rtt) = net::selected_path_kind_rtt(conn);
+                    let (kind, rtt) = net::selected_path_kind_rtt(conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
                         spawn_rtt_settle(conn.clone());
@@ -2798,6 +2825,26 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                         return false;
                     }
                     sh.path_status(&mut st, &id);
+                    let peer_has_self_hosted = st
+                        .peers
+                        .get(&id)
+                        .is_some_and(|p| their_relay(p, st.store.get(&id)).is_some());
+                    let upgrade_relay = st.peers.get_mut(&id).is_some_and(|p| {
+                        let elapsed = p.since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                        let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
+                        if should_upgrade_public_relay(kind, net::has_direct_path(conn), elapsed, peer_has_self_hosted, cooldown_ok) {
+                            p.last_relay_upgrade = Some(Instant::now());
+                            p.redial = p.redial.wrapping_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if upgrade_relay {
+                        drop(st);
+                        log!("{} stuck on public relay while self-hosted relay exists: redialing", id.fmt_short());
+                        return false;
+                    }
                     let every = if is_lan_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN };
                     drop(st);
                     sh.changed();
@@ -3018,12 +3065,26 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                     }
                 }
                 if mine(p) {
-                    let (_, rtt) = net::selected_path_kind_rtt(&conn);
+                    let (kind, rtt) = net::selected_path_kind_rtt(&conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
                         spawn_rtt_settle(conn.clone());
                     }
                     sh.path_status(&mut st, &from);
+                    let peer_has_self_hosted = st
+                        .peers
+                        .get(&from)
+                        .is_some_and(|p| their_relay(p, st.store.get(&from)).is_some());
+                    if let Some(p) = st.peers.get_mut(&from) {
+                        let elapsed = p.since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                        let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
+                        if should_upgrade_public_relay(kind, net::has_direct_path(&conn), elapsed, peer_has_self_hosted, cooldown_ok) {
+                            p.last_relay_upgrade = Some(Instant::now());
+                            p.redial = p.redial.wrapping_add(1);
+                            p.wake.notify_one();
+                            log!("{} incoming on public relay while self-hosted relay exists: dialing over its relay", from.fmt_short());
+                        }
+                    }
                     drop(st);
                     sh.changed();
                 }
@@ -3355,6 +3416,7 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 Vec::new()
             }
         };
+        let mut try_direct = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
             for f in found {
@@ -3375,11 +3437,22 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
+                if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
+                    && (!was_seen || addr_changed || !net::has_direct_path(conn))
+                {
+                    try_direct.push((f.id, f.addr));
+                }
                 // Just appeared or moved to a new port: try it now rather than at the next round.
                 let kick = ((!was_seen || addr_changed) && !matches!(p.status, Status::Online { .. })) || !p.running;
                 if kick {
                     sh.ensure(&mut st, f.id);
                 }
+            }
+        }
+        if !try_direct.is_empty() {
+            let ep = sh.ep();
+            for (id, addr) in try_direct {
+                ep.try_direct_addr(id, addr);
             }
         }
         sh.changed();
@@ -5163,5 +5236,19 @@ mod handoff_tests {
             nb.goodbye(0).await;
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_relay_upgrade_triggers_after_3s_only_when_peer_has_self_hosted() {
+        let s2 = Duration::from_secs(2);
+        let s3 = Duration::from_secs(3);
+
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s2, true, true));
+        assert!(should_upgrade_public_relay(PathKind::Public, false, s3, true, true));
+
+        assert!(!should_upgrade_public_relay(PathKind::Public, true, s3, true, true));
+        assert!(!should_upgrade_public_relay(PathKind::Relay, false, s3, true, true));
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, false, true));
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, true, false));
     }
 }

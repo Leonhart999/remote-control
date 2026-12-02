@@ -509,6 +509,15 @@ impl Socket {
         sender.try_send(message).map_err(|err| err.into_inner())
     }
 
+    /// remote-control patch: feeds a newly discovered direct IP address (e.g. from LAN
+    /// discovery) into an existing `RemoteStateActor` so live connections probe it at once.
+    /// Does nothing if no actor is running for `id`.
+    pub(crate) fn try_direct_addr(&self, id: EndpointId, addr: SocketAddr) {
+        if let Some(tx) = self.remote_actors.get(&id) {
+            let _ = tx.try_send(RemoteStateMessage::TryDirectAddr(addr));
+        }
+    }
+
     /// Returns a [`Watcher`] for this socket's direct addresses.
     ///
     /// The [`Socket`] continuously monitors the direct addresses, the network addresses

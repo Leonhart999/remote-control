@@ -2092,8 +2092,9 @@ impl UdpFastPath {
     const PROBE_MAX: Duration = Duration::from_secs(5);
     /// How often standby families are probed while one family is active.
     const STANDBY_PROBE_INTERVAL: Duration = Duration::from_secs(10);
-    /// A standby that answered within this window may take over without a new probe.
-    const STANDBY_FRESH: Duration = Duration::from_secs(12);
+    /// A standby that answered within this window may take over without a new probe
+    /// (allows one missed 10 s standby probe before expiring the standby family).
+    const STANDBY_FRESH: Duration = Duration::from_secs(25);
     /// At most one fallback warning per this interval.
     const WARN_INTERVAL: Duration = Duration::from_secs(30);
     const EMPTY_SLOT: UdpSentSlot = ([0u8; iroh_relay::udp_relay::NONCE_LEN], 0, None);

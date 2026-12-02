@@ -1688,6 +1688,16 @@ impl Endpoint {
         self.inner.check_relays().await;
     }
 
+    /// remote-control patch: feeds a newly discovered direct IP address (e.g. from LAN
+    /// discovery) into an existing remote actor so live connections immediately probe it.
+    /// Does nothing if the endpoint is closed or no actor is running for `endpoint_id`.
+    pub fn try_direct_addr(&self, endpoint_id: EndpointId, addr: SocketAddr) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.try_direct_addr(endpoint_id, addr);
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.

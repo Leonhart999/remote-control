@@ -51,6 +51,11 @@ mod remote_info;
 /// attempted more frequently than at this interval.
 const HOLEPUNCH_ATTEMPTS_INTERVAL: Duration = Duration::from_secs(5);
 
+/// remote-control patch (see PATCHES.md): bounded fast holepunch retries for connections
+/// without a direct IP path (e.g. lobby connections with `fast_failover == false`), spaced
+/// by [`HOLEPUNCH_ATTEMPTS_INTERVAL`] before falling back to [`UPGRADE_INTERVAL`].
+const INITIAL_DIRECT_RETRIES: u8 = 3;
+
 /// The latency at or under which we don't try to upgrade to a better path.
 const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 
@@ -200,6 +205,9 @@ struct State {
     selected_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
+    /// remote-control patch (see PATCHES.md): remaining bounded initial fast holepunch
+    /// retries while a client connection has no direct IP path.
+    direct_retries_left: u8,
     /// When to next attempt opening paths in [`Self::pending_open_paths`].
     scheduled_open_path: Option<Instant>,
     /// Paths which we still need to open.
@@ -241,6 +249,7 @@ impl RemoteStateActor {
                 last_holepunch: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
+                direct_retries_left: 0,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
@@ -438,7 +447,19 @@ impl RemoteStateActor {
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
+            RemoteStateMessage::TryDirectAddr(addr) => {
+                self.handle_msg_try_direct_addr(addr);
+            }
         }
+    }
+
+    /// remote-control patch (see PATCHES.md): returns whether any active client connection
+    /// managed by this actor currently lacks a direct IP path.
+    fn has_client_without_ip(&self) -> bool {
+        self.connections.values().any(|c| {
+            c.handle.upgrade().is_some_and(|conn| conn.side().is_client())
+                && !c.paths.values().any(|a| a.is_ip())
+        })
     }
 
     /// Handles [`RemoteStateMessage::AddConnection`].
@@ -511,6 +532,9 @@ impl RemoteStateActor {
                         .open_path_on_conn(conn_id, conn_state, &conn, &open_addr);
                 }
             }
+        }
+        if conn.side().is_client() && !conn_state.paths.values().any(|a| a.is_ip()) {
+            self.state.direct_retries_left = INITIAL_DIRECT_RETRIES;
         }
         self.trigger_holepunching();
         self.select_path();
@@ -657,7 +681,26 @@ impl RemoteStateActor {
         }
 
         if is_major {
+            if self.has_client_without_ip() {
+                self.state.direct_retries_left = INITIAL_DIRECT_RETRIES;
+            }
             self.trigger_holepunching();
+        }
+    }
+
+    /// remote-control patch (see PATCHES.md): handles [`RemoteStateMessage::TryDirectAddr`].
+    ///
+    /// Records a newly discovered direct IP address (e.g. from LAN discovery) and opens a
+    /// path to it on all live client connections immediately.
+    fn handle_msg_try_direct_addr(&mut self, addr: SocketAddr) {
+        let transport_addr = transports::Addr::Ip(addr);
+        self.state
+            .paths
+            .insert_multiple(std::iter::once(transport_addr.clone()), Source::App);
+        let open_addr = transports::FourTuple::from_remote(transport_addr);
+        self.open_path_on_all_conns(&open_addr);
+        if self.has_client_without_ip() && self.state.direct_retries_left == 0 {
+            self.state.direct_retries_left = INITIAL_DIRECT_RETRIES;
         }
     }
 
@@ -677,6 +720,7 @@ impl RemoteStateActor {
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
+            self.state.direct_retries_left = 0;
         }
     }
 
@@ -755,7 +799,21 @@ impl RemoteStateActor {
             }
         }
 
-        self.state.do_holepunching(conn);
+        if self.state.do_holepunching(conn) {
+            let has_client_without_ip = self.has_client_without_ip();
+            let when = self
+                .state
+                .last_holepunch
+                .as_ref()
+                .map(|h| h.when)
+                .unwrap_or_else(Instant::now);
+            schedule_next_direct_retry(
+                &mut self.state.direct_retries_left,
+                &mut self.state.scheduled_holepunch,
+                has_client_without_ip,
+                when,
+            );
+        }
     }
 
     #[instrument(skip(self))]
@@ -1151,8 +1209,10 @@ impl State {
     }
 
     /// Unconditionally perform holepunching.
+    ///
+    /// Returns `true` if a NAT traversal round was initiated.
     #[instrument(skip_all)]
-    fn do_holepunching(&mut self, conn: noq::Connection) {
+    fn do_holepunching(&mut self, conn: noq::Connection) -> bool {
         self.metrics.holepunch_attempts.inc();
         let local_candidates = self.local_candidates();
         match conn.initiate_nat_traversal_round() {
@@ -1173,6 +1233,7 @@ impl State {
                     local_candidates,
                     remote_candidates,
                 });
+                true
             }
             Err(err) => {
                 debug!("failed to initiate NAT traversal: {err:#}");
@@ -1192,6 +1253,7 @@ impl State {
                         self.scheduled_holepunch = Some(next_hp);
                     }
                 }
+                false
             }
         }
     }
@@ -1232,6 +1294,10 @@ impl State {
             && let Err(e) = path.set_max_idle_timeout(Some(DIRECT_PATH_MAX_IDLE_TIMEOUT))
         {
             debug!(?e, "failed to set direct path idle timeout");
+        }
+        if network_path.is_ip() && self.direct_retries_left > 0 {
+            self.direct_retries_left = 0;
+            self.scheduled_holepunch = None;
         }
 
         self.set_path_status(conn_id, path, &network_path);
@@ -1437,6 +1503,9 @@ pub(crate) enum RemoteStateMessage {
     RemoteInfo(oneshot::Sender<RemoteInfo>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
+    /// remote-control patch: feeds a newly discovered direct IP address (e.g. from LAN
+    /// discovery) into the actor to probe immediately on live connections.
+    TryDirectAddr(SocketAddr),
 }
 
 /// Information about a holepunch attempt.
@@ -1604,6 +1673,20 @@ fn should_close_ip_path(
     keep_ip_id: Option<PathId>,
 ) -> bool {
     path_fourtuple.is_ip() && Some(path_id) != keep_ip_id && path_fourtuple != selected
+}
+
+/// remote-control patch: consumes one bounded initial direct-upgrade retry and schedules
+/// the next holepunch attempt after [`HOLEPUNCH_ATTEMPTS_INTERVAL`].
+fn schedule_next_direct_retry(
+    direct_retries_left: &mut u8,
+    scheduled_holepunch: &mut Option<Instant>,
+    has_client_without_ip: bool,
+    when: Instant,
+) {
+    if *direct_retries_left > 0 && has_client_without_ip {
+        *direct_retries_left -= 1;
+        *scheduled_holepunch = Some(when + HOLEPUNCH_ATTEMPTS_INTERVAL);
+    }
 }
 
 /// State of the endpoint relevant for path selection.
@@ -2072,5 +2155,33 @@ mod tests {
             }),
             Some(p_b)
         );
+    }
+
+    #[test]
+    fn initial_direct_retries_bound_and_cancel() {
+        let mut retries_left = INITIAL_DIRECT_RETRIES;
+        let t0 = Instant::now();
+
+        // Three bounded retries spaced by HOLEPUNCH_ATTEMPTS_INTERVAL.
+        for i in 0..INITIAL_DIRECT_RETRIES {
+            let now = t0 + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(i);
+            let mut scheduled = None;
+            schedule_next_direct_retry(&mut retries_left, &mut scheduled, true, now);
+            assert_eq!(retries_left, INITIAL_DIRECT_RETRIES - 1 - i);
+            assert_eq!(scheduled, Some(now + HOLEPUNCH_ATTEMPTS_INTERVAL));
+        }
+
+        // Once exhausted, no further fast retries are scheduled.
+        let mut scheduled = None;
+        let t_final = t0 + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(INITIAL_DIRECT_RETRIES);
+        schedule_next_direct_retry(&mut retries_left, &mut scheduled, true, t_final);
+        assert_eq!(retries_left, 0);
+        assert_eq!(scheduled, None);
+
+        // If every client connection already has an IP path, retries are not consumed or scheduled.
+        retries_left = INITIAL_DIRECT_RETRIES;
+        schedule_next_direct_retry(&mut retries_left, &mut scheduled, false, t0);
+        assert_eq!(retries_left, INITIAL_DIRECT_RETRIES);
+        assert_eq!(scheduled, None);
     }
 }
