@@ -1078,7 +1078,7 @@ impl Shared {
     fn path_status(&self, st: &mut St, id: &EndpointId) {
         let Some(p) = st.peers.get_mut(id) else { return };
         let Some(conn) = &p.conn else { return };
-        let (kind, _, rtt) = net::selected_path(conn);
+        let (kind, rtt) = net::selected_path_kind_rtt(conn);
         let stuck = kind == PathKind::Public
             && !net::has_direct_path(conn)
             && p.since.is_some_and(|t| t.elapsed() > UNREACHABLE_AFTER);
@@ -2758,7 +2758,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             };
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
-                    let (_, _, rtt) = net::selected_path(conn);
+                    let (_, rtt) = net::selected_path_kind_rtt(conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
                         spawn_rtt_settle(conn.clone());
@@ -2789,16 +2789,30 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
 async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
     while let Some(incoming) = ep.accept().await {
         let sh = sh.clone();
+        let ep = ep.clone();
         tokio::spawn(async move {
             let from = sh.incoming_from(&incoming.remote_addr());
-            let conn = match incoming.await {
+            let floor = crate::cc::Floor::new();
+            let server_cfg = ep
+                .create_server_config_builder(vec![
+                    proto::ALPN.to_vec(),
+                    meet::ALPN.to_vec(),
+                    term::ALPN.to_vec(),
+                ])
+                .set_transport_config(net::meet_transport_config_with_floor(floor.clone()))
+                .build();
+            let accepting = match incoming.accept_with(Arc::new(server_cfg)) {
+                Ok(a) => a,
+                Err(e) => return log!("incoming connection from {from} failed: {e:#}"),
+            };
+            let conn = match accepting.await {
                 Ok(c) => c,
                 Err(e) => return log!("incoming connection from {from} failed: {e:#}"),
             };
             if conn.alpn() == meet::ALPN {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
-                serve_desktop(sh, conn).await;
+                serve_desktop(sh, conn, floor).await;
             } else if conn.alpn() == term::ALPN {
                 serve_term(sh, conn).await;
             } else {
@@ -2820,7 +2834,7 @@ fn departed(conn: &Connection) -> bool {
 /// elevated, so `noq`'s RFC 6298 smoothed RTT decays within ~1.5 s instead of ~25 s.
 fn spawn_rtt_settle(conn: Connection) {
     tokio::spawn(async move {
-        let (_, _, start_rtt) = net::selected_path(&conn);
+        let (_, start_rtt) = net::selected_path_kind_rtt(&conn);
         for step in 0..16u8 {
             if conn.close_reason().is_some() {
                 break;
@@ -2831,7 +2845,7 @@ fn spawn_rtt_settle(conn: Connection) {
             tokio::time::sleep(Duration::from_millis(2)).await;
             let _ = conn.send_datagram(bytes::Bytes::from_static(&[0]));
             tokio::time::sleep(Duration::from_millis(120)).await;
-            let (_, _, rtt) = net::selected_path(&conn);
+            let (_, rtt) = net::selected_path_kind_rtt(&conn);
             if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
                 break;
             }
@@ -2954,7 +2968,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                     }
                 }
                 if mine(p) {
-                    let (_, _, rtt) = net::selected_path(&conn);
+                    let (_, rtt) = net::selected_path_kind_rtt(&conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
                         spawn_rtt_settle(conn.clone());
@@ -2999,7 +3013,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
 }
 
 /// A desktop session request: who it is (its proof), whether it may, then the session.
-async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
+async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
     let remote = conn.remote_id();
     let streams = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
     let Ok(Ok((mut send, mut recv))) = streams else {
@@ -3040,6 +3054,7 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         device.to_string(),
         name.clone(),
         sh.vdisplay.clone(),
+        floor,
     )
     .await;
     match r {
@@ -4058,7 +4073,11 @@ pub fn call(req: &str) -> Result<String> {
 /// One request to the node whose settings are this user's: the service's,
 /// else the one in this Windows session, never another session's.
 pub fn call_here(req: &str) -> Result<String> {
-    let wait = Duration::from_secs(2);
+    call_here_with_wait(req, Duration::from_secs(2))
+}
+
+/// Like [`call_here`], with a custom pipe connect/reply timeout.
+pub fn call_here_with_wait(req: &str, wait: Duration) -> Result<String> {
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);
     }
@@ -4285,7 +4304,7 @@ mod live {
             let r = rt.block_on(async move { tokio::time::timeout(CONNECT_WAIT, ep.connect(target, meet::ALPN)).await });
             let ok = matches!(r, Ok(Ok(_)));
             println!("relay-only dial: {}", match r {
-                Ok(Ok(c)) => format!("connected via {:?}", net::selected_path(&c).0),
+                Ok(Ok(c)) => format!("connected via {:?}", net::selected_path_kind_rtt(&c).0),
                 Ok(Err(e)) => format!("{e:#}"),
                 Err(_) => "timed out".into(),
             });

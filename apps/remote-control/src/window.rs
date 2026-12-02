@@ -21,7 +21,6 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -48,11 +47,12 @@ use crate::{
     log,
     proto::{MonitorDesc, Msg, VDRIVER_NOT_INSTALLED, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc},
     theme,
+    view::CtrlTx,
     vp::letterbox,
 };
 
 pub struct WindowState {
-    pub ctrl: UnboundedSender<Msg>,
+    pub ctrl: CtrlTx,
     /// Size of the streamed picture, for mapping the pointer.
     pub stream: Mutex<(u32, u32)>,
     pub closed: AtomicBool,
@@ -69,7 +69,7 @@ pub struct WindowState {
 pub const HOOK_TEST_MARK: usize = 0x5243_4B54;
 
 impl WindowState {
-    pub fn new(ctrl: UnboundedSender<Msg>, stream: (u32, u32), input: bool, hook_test: bool) -> Arc<WindowState> {
+    pub fn new(ctrl: CtrlTx, stream: (u32, u32), input: bool, hook_test: bool) -> Arc<WindowState> {
         Arc::new(WindowState {
             ctrl,
             stream: Mutex::new(stream),

@@ -132,6 +132,19 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     if pool.is_empty() {
         pool = (0..c.len()).collect();
     }
+    // When a healthy, settled (or current) primary relay is available, only it
+    // competes as an own-relay candidate so a faster backup relay cannot beat
+    // a direct path only to be replaced post-hoc by the slower primary.
+    let is_usable_primary = |i: usize| {
+        c[i].way == Way::OwnRelay
+            && c[i].primary
+            && c[i].healthy
+            && !c[i].stale
+            && (c[i].current || c[i].settled)
+    };
+    if pool.iter().copied().any(is_usable_primary) {
+        pool.retain(|&i| c[i].way != Way::OwnRelay || is_usable_primary(i));
+    }
     let lowest = |ix: &mut dyn Iterator<Item = usize>| ix.min_by(|&a, &b| c[a].score.total_cmp(&c[b].score));
     let mut pick = lowest(&mut pool.iter().copied())?;
     if c[pick].way != Way::Direct
@@ -150,12 +163,6 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
         if !better && !to_direct {
             pick = cur;
         }
-    }
-    // A relay carries the data: the primary one while it works.
-    if c[pick].way == Way::OwnRelay
-        && let Some(p) = pool.iter().copied().find(|&i| c[i].primary && c[i].healthy && (c[i].current || c[i].settled))
-    {
-        pick = p;
     }
     Some(pick)
 }
@@ -489,5 +496,28 @@ mod tests {
         assert!((merged.score - 0.160).abs() < 1e-6);
         assert!(!merged.healthy);
         assert!(merged.current);
+    }
+
+    #[test]
+    fn fast_backup_relay_does_not_beat_direct_on_behalf_of_slow_primary() {
+        // 1. Primary 200 ms (healthy, settled), Backup 2 ms, Direct 30 ms -> Direct (30 ms).
+        let v = [p(200.0, false, true, true), c(Way::OwnRelay, 2.0, false), c(Way::Direct, 30.0, false)];
+        assert_eq!(choose(&v), Some(2), "Direct 30 ms beats Primary 200 ms despite 2 ms backup");
+
+        // 2. Direct 40 ms (current), Backup 2 ms, Primary 200 ms (settled) -> stays on Direct (40 ms).
+        let v = [c(Way::Direct, 40.0, true), c(Way::OwnRelay, 2.0, false), p(200.0, false, true, true)];
+        assert_eq!(choose(&v), Some(0), "live Direct 40 ms must not be kicked onto Primary 200 ms");
+
+        // 3. Primary 200 ms (current), Direct 10 ms, Backup 2 ms -> switches to Direct (10 ms).
+        let v = [p(200.0, true, true, true), c(Way::Direct, 10.0, false), c(Way::OwnRelay, 2.0, false)];
+        assert_eq!(choose(&v), Some(1), "switches from Primary 200 ms to Direct 10 ms");
+
+        // 4. Backup 40 ms (current), Primary 200 ms (settled), Direct 60 ms -> switches to Direct (60 ms).
+        let v = [c(Way::OwnRelay, 40.0, true), p(200.0, false, true, true), c(Way::Direct, 60.0, false)];
+        assert_eq!(choose(&v), Some(2), "Direct 60 ms beats newly-settled Primary 200 ms");
+
+        // 5. Primary 20 ms (settled), Backup 2 ms, Direct 80 ms -> selects Primary (20 ms).
+        let v = [p(20.0, false, true, true), c(Way::OwnRelay, 2.0, false), c(Way::Direct, 80.0, false)];
+        assert_eq!(choose(&v), Some(0), "fast Primary 20 ms beats Direct 80 ms without falling to Backup 2 ms");
     }
 }

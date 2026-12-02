@@ -231,6 +231,14 @@ impl Capture {
         }
     }
 
+    /// Pauses or resumes the console-user WGC capture agent when active;
+    /// no-op for in-process WGC or DXGI duplication.
+    pub fn set_paused(&mut self, paused: bool) {
+        if let Source::Agent(a) = &mut self.src {
+            a.set_paused(paused);
+        }
+    }
+
     /// Whether the image comes from WGC (without the pointer).
     pub fn is_wgc(&self) -> bool {
         !matches!(self.src, Source::Dxgi(_))

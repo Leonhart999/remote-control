@@ -86,19 +86,24 @@ const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
 /// get fast direct-path failover, so a dead direct path hands over to the
 /// relay in about 2 s (see `vendor/iroh/PATCHES.md`).
 pub fn transport_config() -> QuicTransportConfig {
-    transport(IDLE_TIMEOUT, KEEP_ALIVE)
+    transport(IDLE_TIMEOUT, KEEP_ALIVE, crate::cc::Floor::new())
 }
 
 /// For the lobby endpoint, see [`MEET_IDLE_TIMEOUT`].
 pub fn meet_transport_config() -> QuicTransportConfig {
-    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE)
+    meet_transport_config_with_floor(crate::cc::Floor::new())
 }
 
-fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
+/// For the lobby endpoint, sharing an explicit per-endpoint congestion floor handle.
+pub fn meet_transport_config_with_floor(floor: crate::cc::Floor) -> QuicTransportConfig {
+    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE, floor)
+}
+
+fn transport(idle: Duration, keep_alive: Duration, floor: crate::cc::Floor) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(crate::cc::factory())
+        .congestion_controller_factory(crate::cc::factory_with_floor(floor))
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
         .keep_alive_interval(keep_alive)
@@ -290,5 +295,15 @@ mod tests {
         let recovered = r.push(160.0);
         assert!(recovered <= steady);
         assert_eq!(r.get_i32(), Some(recovered.round() as i32));
+    }
+
+    #[test]
+    fn transport_configs_build_with_explicit_and_default_floors() {
+        let _ = transport_config();
+        let _ = meet_transport_config();
+        let floor = crate::cc::Floor::new();
+        floor.set(12e6, 20);
+        let _ = meet_transport_config_with_floor(floor.clone());
+        floor.clear();
     }
 }

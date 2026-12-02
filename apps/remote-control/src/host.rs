@@ -186,6 +186,7 @@ pub async fn session(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    floor: crate::cc::Floor,
 ) -> Result<()> {
     for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
         log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
@@ -193,7 +194,7 @@ pub async fn session(
     }
     let id = conn.stable_id();
     ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
-    let r = stream(&conn, send, &mut recv, hello, cfg, service, peer_id.clone(), peer_name, vdisplay.clone()).await;
+    let r = stream(&conn, send, &mut recv, hello, cfg, service, peer_id.clone(), peer_name, vdisplay.clone(), floor).await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
     let still_active = {
         let mut peers = ACTIVE_PEERS.lock().unwrap();
@@ -240,6 +241,7 @@ async fn stream(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    floor: crate::cc::Floor,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
@@ -305,7 +307,7 @@ async fn stream(
     }
 
     // The capture loop sets the real rate and highest bitrate before the first frame.
-    let tx = VideoTx::start(conn.clone(), 60, 20e6, sh.want_key.clone());
+    let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone());
     let _ = send.set_priority(100);
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
     {

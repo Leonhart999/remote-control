@@ -18,7 +18,7 @@ use n0_future::{
 use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
 use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -477,6 +477,7 @@ impl RemoteStateActor {
                 handle: conn.weak_handle(),
                 path_state: path_state_sender,
                 paths: Default::default(),
+                closing_paths: Default::default(),
                 has_been_direct: false,
                 heard: Default::default(),
                 fast_failover: fast,
@@ -588,6 +589,9 @@ impl RemoteStateActor {
             let mut dead = Vec::new();
             let mut alive = 0usize;
             for path_id in conn_state.paths.keys() {
+                if conn_state.closing_paths.contains(path_id) {
+                    continue;
+                }
                 let Some(stats) = conn.path_stats(*path_id) else {
                     continue;
                 };
@@ -610,7 +614,12 @@ impl RemoteStateActor {
             for path_id in dead {
                 if let Some(path) = conn.path(path_id) {
                     debug!(%path_id, network_path = ?conn_state.paths.get(&path_id), "closing a dead path");
-                    path.close().ok();
+                    if matches!(
+                        path.close(),
+                        Ok(()) | Err(noq_proto::ClosePathError::ClosedPath)
+                    ) {
+                        conn_state.closing_paths.insert(path_id);
+                    }
                 }
             }
         }
@@ -870,7 +879,7 @@ impl RemoteStateActor {
             return;
         };
 
-        for (conn_id, conn_state) in self.connections.iter() {
+        for (conn_id, conn_state) in self.connections.iter_mut() {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
@@ -879,7 +888,28 @@ impl RemoteStateActor {
             self.state
                 .open_path_on_conn(*conn_id, conn_state, &conn, &selected);
 
-            for (path_id, path_fourtuple) in conn_state.paths.iter() {
+            // remote-control patch (see PATCHES.md): pick the single live (non-closing)
+            // IP path to keep before closing redundant IP paths. Otherwise closing paths
+            // in a loop while checking `paths.len() > 1` (which only shrinks on async
+            // `NoqPathEvent::Abandoned`) closes every direct IP path when relay is selected.
+            let is_client = conn.side().is_client();
+            let keep_ip_id = if is_client {
+                select_ip_path_to_keep(
+                    &conn_state.paths,
+                    &conn_state.closing_paths,
+                    &selected,
+                    |path_id| conn.path_stats(path_id).map(|stats| stats.rtt),
+                )
+            } else {
+                None
+            };
+
+            let paths = &conn_state.paths;
+            let closing_paths = &mut conn_state.closing_paths;
+            for (path_id, path_fourtuple) in paths.iter() {
+                if closing_paths.contains(path_id) {
+                    continue;
+                }
                 let Some(path) = conn.path(*path_id) else {
                     continue;
                 };
@@ -889,10 +919,8 @@ impl RemoteStateActor {
                 // Relay and custom paths are kept open. Only the client closes paths,
                 // to avoid the client and server independently closing different paths
                 // and racing to abandon the last one.
-                if conn.side().is_client()
-                    && path_fourtuple.is_ip()
-                    && path_fourtuple != &selected
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
+                if is_client
+                    && should_close_ip_path(*path_id, path_fourtuple, &selected, keep_ip_id)
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
                     match path.close() {
@@ -904,8 +932,11 @@ impl RemoteStateActor {
                         }
                         Err(noq_proto::ClosePathError::ClosedPath) => {
                             // We already closed this.
+                            closing_paths.insert(*path_id);
                         }
-                        Ok(()) => {}
+                        Ok(()) => {
+                            closing_paths.insert(*path_id);
+                        }
                     }
                     continue;
                 }
@@ -1461,6 +1492,9 @@ struct ConnectionState {
     /// event. The noq established event is only emitted once at least one datagram is
     /// received from the peer on the path.
     paths: FxHashMap<PathId, transports::FourTuple>,
+    /// remote-control patch: paths for which `path.close()` has already been requested
+    /// (or returned `ClosedPath`), awaiting async [`NoqPathEvent::Abandoned`].
+    closing_paths: FxHashSet<PathId>,
     /// Whether this connection has ever had a direct path.
     ///
     /// Used for recording metrics.
@@ -1502,6 +1536,7 @@ impl ConnectionState {
             metrics.num_conns_direct.inc();
         }
 
+        self.closing_paths.remove(&path_id);
         self.paths.insert(path_id, network_path.clone());
         if let Some(conn) = self.handle.upgrade()
             && let Some(path) = conn.path(path_id)
@@ -1517,10 +1552,58 @@ impl ConnectionState {
         path_id: &PathId,
         conn: &noq::Connection,
     ) -> Option<transports::FourTuple> {
+        self.closing_paths.remove(path_id);
         let addr = self.paths.remove(path_id)?;
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
     }
+}
+
+/// remote-control patch: picks the single live (non-closing) IP path to keep open on a
+/// client connection.
+///
+/// When `selected` is an IP path and exists among live paths, that path is kept
+/// (preferring lowest RTT, tie-broken by lowest [`PathId`]). Otherwise — including when
+/// a relay or custom path is selected, or when a newly selected IP path has not finished
+/// opening yet — the best live IP path (lowest RTT, treating `None` as [`Duration::MAX`],
+/// tie-broken by lowest [`PathId`]) is kept as a hot standby.
+fn select_ip_path_to_keep(
+    paths: &FxHashMap<PathId, transports::FourTuple>,
+    closing_paths: &FxHashSet<PathId>,
+    selected: &transports::FourTuple,
+    mut rtt_of: impl FnMut(PathId) -> Option<Duration>,
+) -> Option<PathId> {
+    let mut best_selected: Option<(Duration, PathId)> = None;
+    let mut best_any: Option<(Duration, PathId)> = None;
+
+    for (&path_id, addr) in paths {
+        if !addr.is_ip() || closing_paths.contains(&path_id) {
+            continue;
+        }
+        let key = (rtt_of(path_id).unwrap_or(Duration::MAX), path_id);
+        if selected.is_ip()
+            && addr == selected
+            && best_selected.is_none_or(|best| key < best)
+        {
+            best_selected = Some(key);
+        }
+        if best_any.is_none_or(|best| key < best) {
+            best_any = Some(key);
+        }
+    }
+
+    best_selected.or(best_any).map(|(_, id)| id)
+}
+
+/// Returns whether a live path on a client connection is a redundant IP path that
+/// [`RemoteStateActor::apply_selected_path`] should close.
+fn should_close_ip_path(
+    path_id: PathId,
+    path_fourtuple: &transports::FourTuple,
+    selected: &transports::FourTuple,
+    keep_ip_id: Option<PathId>,
+) -> bool {
+    path_fourtuple.is_ip() && Some(path_id) != keep_ip_id && path_fourtuple != selected
 }
 
 /// State of the endpoint relevant for path selection.
@@ -1853,5 +1936,141 @@ mod tests {
                 assert_eq!(&buf[..len], b"initial");
             }
         }
+    }
+
+    fn simulate_apply_client_ip_pruning(
+        paths: &FxHashMap<PathId, transports::FourTuple>,
+        closing_paths: &mut FxHashSet<PathId>,
+        selected: &transports::FourTuple,
+        rtts: &FxHashMap<PathId, Duration>,
+    ) -> Vec<PathId> {
+        let keep_ip_id =
+            select_ip_path_to_keep(paths, closing_paths, selected, |id| rtts.get(&id).copied());
+        let mut closed_now = Vec::new();
+        for (&path_id, path_fourtuple) in paths {
+            if closing_paths.contains(&path_id) {
+                continue;
+            }
+            if should_close_ip_path(path_id, path_fourtuple, selected, keep_ip_id) {
+                closing_paths.insert(path_id);
+                closed_now.push(path_id);
+            }
+        }
+        closed_now
+    }
+
+    #[test]
+    fn relay_selected_keeps_best_ip_hot_standby_across_repeated_apply() {
+        let relay = transports::FourTuple::Relay {
+            url: "https://relay.example.invalid".parse().unwrap(),
+            endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+        };
+        let ip_slow = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "198.51.100.1:4000".parse().unwrap(),
+        ));
+        let ip_fast = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "198.51.100.2:4000".parse().unwrap(),
+        ));
+
+        let p_relay = PathId::from(0u32);
+        let p_slow = PathId::from(1u32);
+        let p_fast = PathId::from(2u32);
+
+        let mut paths = FxHashMap::default();
+        paths.insert(p_relay, relay.clone());
+        paths.insert(p_slow, ip_slow);
+        paths.insert(p_fast, ip_fast);
+
+        let mut rtts = FxHashMap::default();
+        rtts.insert(p_slow, Duration::from_millis(60));
+        rtts.insert(p_fast, Duration::from_millis(15));
+
+        let mut closing_paths = FxHashSet::default();
+
+        // First apply: relay is selected, so the slower IP path is closed and the
+        // lower-RTT IP path stays open as a hot standby.
+        let closed_first =
+            simulate_apply_client_ip_pruning(&paths, &mut closing_paths, &relay, &rtts);
+        assert_eq!(closed_first, vec![p_slow]);
+        assert!(closing_paths.contains(&p_slow));
+        assert!(!closing_paths.contains(&p_fast));
+        assert!(!closing_paths.contains(&p_relay));
+
+        // Second back-to-back apply BEFORE async `NoqPathEvent::Abandoned` removes
+        // `p_slow` from `paths`: must NOT close `p_fast`.
+        let closed_second =
+            simulate_apply_client_ip_pruning(&paths, &mut closing_paths, &relay, &rtts);
+        assert!(
+            closed_second.is_empty(),
+            "back-to-back apply must keep the standby IP path open before Abandoned arrives"
+        );
+        assert!(!closing_paths.contains(&p_fast));
+
+        // Once Abandoned arrives, `p_slow` is removed from both maps.
+        paths.remove(&p_slow);
+        closing_paths.remove(&p_slow);
+        assert!(
+            simulate_apply_client_ip_pruning(&paths, &mut closing_paths, &relay, &rtts).is_empty()
+        );
+        assert!(closing_paths.is_empty());
+    }
+
+    #[test]
+    fn closing_dead_ip_path_preserves_remaining_live_ip_and_tie_breaks() {
+        let relay = transports::FourTuple::Relay {
+            url: "https://relay.example.invalid".parse().unwrap(),
+            endpoint_id: iroh_base::SecretKey::from_bytes(&[1; 32]).public(),
+        };
+        let ip_a = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "198.51.100.1:4000".parse().unwrap(),
+        ));
+        let ip_b = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "198.51.100.2:4000".parse().unwrap(),
+        ));
+        let ip_unopened = transports::FourTuple::from_remote(transports::Addr::Ip(
+            "198.51.100.3:4000".parse().unwrap(),
+        ));
+
+        let p_relay = PathId::from(0u32);
+        let p_a = PathId::from(1u32);
+        let p_b = PathId::from(5u32);
+
+        let mut paths = FxHashMap::default();
+        paths.insert(p_relay, relay.clone());
+        paths.insert(p_a, ip_a.clone());
+        paths.insert(p_b, ip_b.clone());
+
+        let mut rtts = FxHashMap::default();
+        rtts.insert(p_a, Duration::from_millis(60));
+        rtts.insert(p_b, Duration::from_millis(15));
+
+        // If `close_dead_paths()` already closed `p_b` before `apply_selected_path()`
+        // runs in `reselect()`, the remaining live IP path `p_a` must be preserved.
+        let mut closing_paths = FxHashSet::default();
+        closing_paths.insert(p_b);
+        let closed = simulate_apply_client_ip_pruning(&paths, &mut closing_paths, &relay, &rtts);
+        assert!(closed.is_empty());
+        assert!(!closing_paths.contains(&p_a));
+
+        // With no RTT stats on either IP path, lowest PathId wins deterministically.
+        let empty_closing = FxHashSet::default();
+        assert_eq!(
+            select_ip_path_to_keep(&paths, &empty_closing, &relay, |_| None),
+            Some(p_a)
+        );
+
+        // When an open IP path is selected, it is kept even if another IP has lower RTT.
+        assert_eq!(
+            select_ip_path_to_keep(&paths, &empty_closing, &ip_a, |id| rtts.get(&id).copied()),
+            Some(p_a)
+        );
+
+        // When a newly selected IP path is not yet open, fall back to the best live IP.
+        assert_eq!(
+            select_ip_path_to_keep(&paths, &empty_closing, &ip_unopened, |id| {
+                rtts.get(&id).copied()
+            }),
+            Some(p_b)
+        );
     }
 }

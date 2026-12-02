@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use tokio::{sync::mpsc, task::AbortHandle};
@@ -126,8 +126,58 @@ struct RenderSecond {
     max_gap_ms: f64,
 }
 
+/// Input events gated by the host's `InputGuard` (`host.rs`).
+pub fn is_input_msg(m: &Msg) -> bool {
+    matches!(
+        m,
+        Msg::MouseMove { .. }
+            | Msg::MouseDelta { .. }
+            | Msg::MouseButton { .. }
+            | Msg::Pen { .. }
+            | Msg::Wheel { .. }
+            | Msg::Key { .. }
+            | Msg::TextInput { .. }
+    )
+}
+
+/// Control message paired with its enqueue-time `InputTick` timestamp (if input).
+#[derive(Debug)]
+pub struct StampedMsg {
+    pub msg: Msg,
+    pub tick_ms: Option<u32>,
+}
+
+impl StampedMsg {
+    pub fn plain(msg: Msg) -> Self {
+        Self { msg, tick_ms: None }
+    }
+
+    pub fn stamp(msg: Msg, epoch: Instant) -> Self {
+        let tick_ms = is_input_msg(&msg).then(|| epoch.elapsed().as_millis() as u32);
+        Self { msg, tick_ms }
+    }
+}
+
+/// Cloneable control-stream sender that stamps input events at enqueue time so
+/// QUIC write backpressure during stalls cannot disguise stale buffered input.
+#[derive(Clone)]
+pub struct CtrlTx {
+    tx: mpsc::UnboundedSender<StampedMsg>,
+    epoch: Instant,
+}
+
+impl CtrlTx {
+    pub fn new(tx: mpsc::UnboundedSender<StampedMsg>, epoch: Instant) -> Self {
+        Self { tx, epoch }
+    }
+
+    pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+        self.tx.send(StampedMsg::stamp(msg, self.epoch))
+    }
+}
+
 struct Shared {
-    ctrl: mpsc::UnboundedSender<Msg>,
+    ctrl: CtrlTx,
     active_conn: Mutex<Connection>,
     /// Its endpoint (another one after a 线路 change).
     active_ep: Mutex<Endpoint>,
@@ -268,16 +318,25 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::theme::init_from_key(&key);
     window::set_preview_mode();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-    let state = window::WindowState::new(tx.clone(), (1920, 1080), true, false);
+    let (stamped_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StampedMsg>();
+    let ctrl_tx = CtrlTx::new(stamped_tx.clone(), Instant::now());
+    let (plain_tx, mut plain_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+    std::thread::Builder::new().name("preview-plain-fwd".into()).spawn(move || {
+        while let Some(m) = plain_rx.blocking_recv() {
+            if stamped_tx.send(StampedMsg::plain(m)).is_err() {
+                break;
+            }
+        }
+    })?;
+    let state = window::WindowState::new(ctrl_tx, (1920, 1080), true, false);
     crate::quality::start("preview-device", None, None);
-    crate::quality::connect(tx.clone());
+    crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
         crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false },
     );
     let _ = crate::audio::config::start("preview-device");
-    crate::audio::config::connect(tx.clone());
+    crate::audio::config::connect(plain_tx);
     crate::audio::config::on_host_audio_state(70, false);
 
     let initial_monitors = if no_display {
@@ -380,8 +439,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
         let mut wins = initial_windows;
         let mut idx = 0usize;
         let mut next_id = 2u32;
-        while let Some(msg) = rx.blocking_recv() {
-            match msg {
+        while let Some(stamped) = rx.blocking_recv() {
+            match stamped.msg {
                 Msg::SelectMonitor { index } => {
                     if (index as usize) < mons.len() {
                         idx = index as usize;
@@ -460,6 +519,44 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     Ok(())
 }
 
+/// Parsed `"ok\t{addrs}\t{via}\t{own}\t{public}[\t{name}]"` reply from the local node's `dial` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DialPlan {
+    addrs: Vec<SocketAddr>,
+    via: Vec<RelayUrl>,
+    own: Vec<RelayUrl>,
+    public: bool,
+}
+
+fn parse_dial_reply(reply: &str) -> Option<DialPlan> {
+    let body = reply.strip_prefix("ok\t")?;
+    let mut parts = body.split('\t');
+    let addrs_s = parts.next()?;
+    let via_s = parts.next()?;
+    let own_s = parts.next()?;
+    let public_s = parts.next()?;
+    let addrs = addrs_s
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<SocketAddr>().ok())
+        .collect();
+    let via = via_s
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<RelayUrl>().ok())
+        .collect();
+    let own = own_s
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<RelayUrl>().ok())
+        .collect();
+    let public = public_s.trim() != "0";
+    Some(DialPlan { addrs, via, own, public })
+}
+
 /// How this window reaches the host, on either 线路.
 struct Link {
     id: EndpointId,
@@ -467,6 +564,11 @@ struct Link {
     relays: net::Relays,
     addrs: Vec<SocketAddr>,
     via: Vec<RelayUrl>,
+    /// Initial `--no-public` flag; node refreshes may never re-enable public relays.
+    no_public: bool,
+    /// True only when lobby-launched (`--proof-stdin`); manual CLI invocations never
+    /// query or clobber their explicit `--addr`/`--no-public` from another local node.
+    from_lobby: bool,
 }
 
 impl Link {
@@ -484,17 +586,134 @@ impl Link {
         if settings.primary {
             net::set_primary(settings.relays.first().cloned().unwrap_or_default());
         }
-        Link { id: a.id, secret, relays, addrs: a.addr.clone(), via }
+        Link {
+            id: a.id,
+            secret,
+            relays,
+            addrs: a.addr.clone(),
+            via,
+            no_public: a.no_public,
+            from_lobby: a.proof_stdin,
+        }
+    }
+
+    fn own_with_primary(&self, primary: &[RelayUrl]) -> Vec<RelayUrl> {
+        let own: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
+        let only: Vec<RelayUrl> = own.iter().filter(|u| primary.iter().any(|p| rc_proto::select::same_relay(p, u))).cloned().collect();
+        if only.is_empty() { own } else { only }
     }
 
     /// The self-hosted relays to the host: what 只走中转 goes through (a
     /// public relay carries no session, see `rc_proto::select`). With a
     /// primary relay set and offered by the host, only that one.
     fn own(&self) -> Vec<RelayUrl> {
-        let own: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
         let primary = rc_proto::select::primary();
-        let only: Vec<RelayUrl> = own.iter().filter(|u| primary.iter().any(|p| rc_proto::select::same_relay(p, u))).cloned().collect();
-        if only.is_empty() { own } else { only }
+        self.own_with_primary(&primary)
+    }
+
+    fn dial_target_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> EndpointAddr {
+        let own = self.own_with_primary(primary);
+        let (ips, via) = match (relay_only, own.is_empty()) {
+            (false, _) => (&self.addrs[..], self.via.clone()),
+            (true, true) if self.from_lobby || !self.relays.public => (&[][..], Vec::new()),
+            // --relay-only without a self-hosted relay (tests): the relays it has.
+            (true, true) => (&[][..], self.via.clone()),
+            (true, false) => (&[][..], own),
+        };
+        net::dial_addr(self.id, ips, &via)
+    }
+
+    fn dial_target(&self, relay_only: bool) -> EndpointAddr {
+        let primary = rc_proto::select::primary();
+        self.dial_target_with_primary(relay_only, &primary)
+    }
+
+    /// Merges a refreshed local-node dial plan into this `Link` while honoring
+    /// `--no-public` and keeping fallback addresses if the node momentarily has
+    /// none (e.g. during a host restart). Returns any newly discovered
+    /// self-hosted relay URLs that must be learned + registered on the live
+    /// endpoint with our device-proof `auth_token`.
+    fn merge_dial(&mut self, plan: DialPlan) -> Vec<RelayUrl> {
+        let mut old_known: Vec<RelayUrl> = Vec::new();
+        for u in self.relays.own.iter().chain(&self.relays.theirs) {
+            if net::public_index(u).is_none() && !old_known.contains(u) {
+                old_known.push(u.clone());
+            }
+        }
+
+        let allow_public = plan.public && !self.no_public;
+        self.relays.public = allow_public;
+
+        if !plan.addrs.is_empty() {
+            let max_addrs = 8usize.max(plan.addrs.len());
+            let mut merged = Vec::with_capacity(plan.addrs.len() + self.addrs.len());
+            for a in plan.addrs {
+                if !merged.contains(&a) {
+                    merged.push(a);
+                }
+            }
+            for &old in &self.addrs {
+                if merged.len() >= max_addrs {
+                    break;
+                }
+                if !merged.contains(&old) {
+                    merged.push(old);
+                }
+            }
+            self.addrs = merged;
+        }
+
+        let mut new_own: Vec<RelayUrl> = Vec::new();
+        for u in plan.own {
+            if net::public_index(&u).is_none() && !new_own.contains(&u) {
+                new_own.push(u);
+            }
+        }
+        if !new_own.is_empty() {
+            self.relays.own = new_own;
+        }
+
+        let mut new_via: Vec<RelayUrl> = Vec::new();
+        for u in plan.via {
+            if (!allow_public && net::public_index(&u).is_some()) || new_via.contains(&u) {
+                continue;
+            }
+            new_via.push(u);
+        }
+        if !new_via.is_empty() {
+            // If the node temporarily lost the host's self-hosted relay and only
+            // returned public relays, keep previously known self-hosted relays so
+            // `relay_only` stays functional.
+            if !new_via.iter().any(|u| net::public_index(u).is_none()) {
+                for u in &self.via {
+                    if net::public_index(u).is_none() && !new_via.contains(u) {
+                        new_via.push(u.clone());
+                    }
+                }
+            }
+            self.via = new_via.clone();
+            self.relays.theirs = new_via;
+        } else {
+            if !allow_public {
+                self.via.retain(|u| net::public_index(u).is_none());
+                self.relays.theirs.retain(|u| net::public_index(u).is_none());
+            }
+            if self.via.is_empty() {
+                if !self.relays.own.is_empty() {
+                    self.via = self.relays.own.clone();
+                } else if allow_public {
+                    self.via = net::public_relays();
+                }
+            }
+        }
+
+        let mut newly_discovered = Vec::new();
+        for u in self.relays.own.iter().chain(&self.relays.theirs) {
+            if net::public_index(u).is_none() && !old_known.contains(u) && !newly_discovered.contains(u) {
+                newly_discovered.push(u.clone());
+            }
+        }
+        newly_discovered
     }
 
     /// A new endpoint and the host's address. An endpoint with IP transports
@@ -502,14 +721,17 @@ impl Link {
     /// 线路 is another endpoint.
     async fn open(&self, relay_only: bool) -> Result<(Endpoint, EndpointAddr)> {
         let own = self.own();
-        let (relays, ips, via) = match (relay_only, own.is_empty()) {
-            (false, _) => (self.relays.clone(), &self.addrs[..], self.via.clone()),
+        let relays = match (relay_only, own.is_empty()) {
+            (false, _) => self.relays.clone(),
+            (true, true) if self.from_lobby || !self.relays.public => {
+                net::Relays { public: false, theirs: Vec::new(), ..self.relays.clone() }
+            }
             // --relay-only without a self-hosted relay (tests): the relays it has.
-            (true, true) => (self.relays.clone(), &[][..], self.via.clone()),
-            (true, false) => (net::Relays { public: false, theirs: own.clone(), ..self.relays.clone() }, &[][..], own),
+            (true, true) => self.relays.clone(),
+            (true, false) => net::Relays { public: false, theirs: own, ..self.relays.clone() },
         };
         let ep = net::endpoint(self.secret.clone(), &relays, !relay_only).await?;
-        Ok((ep, net::dial_addr(self.id, ips, &via)))
+        Ok((ep, self.dial_target(relay_only)))
     }
 }
 
@@ -536,7 +758,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     });
     let (secret, proof) = session_key(a)?;
     crate::cc::set_pacing_gain(a.floor_pacing);
-    let link = Arc::new(Link::new(a, secret, proof.clone()));
+    let link = Link::new(a, secret, proof.clone());
     let mut relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
     let (mut ep, mut target) = rt.block_on(link.open(relay_only))?;
     let dial = |ep: &Endpoint, target: &EndpointAddr, limit: Duration| {
@@ -588,7 +810,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
 
 /// The connection's endpoint and 线路, replaced when 线路 changes.
 struct Route {
-    link: Arc<Link>,
+    link: Link,
     ep: Endpoint,
     target: EndpointAddr,
     relay_only: bool,
@@ -602,6 +824,47 @@ impl Route {
         let (ep, target) = self.link.open(relay_only).await?;
         (self.ep, self.target, self.relay_only) = (ep, target, relay_only);
         Ok(())
+    }
+
+    /// Queries the local node for fresh candidate addresses and relays before
+    /// reconnecting. No-op for manual CLI invocations (`!from_lobby`) and
+    /// bounded so a stalled/absent pipe never blocks reconnect.
+    async fn refresh_from_node(&mut self) {
+        if !self.link.from_lobby {
+            return;
+        }
+        let req = format!("dial\t{}", self.link.id);
+        let reply = tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                crate::node::call_here_with_wait(&req, Duration::from_millis(250))
+            }),
+        )
+        .await;
+        let Ok(Ok(Ok(raw))) = reply else { return };
+        let Some(plan) = parse_dial_reply(&raw) else { return };
+        let old_addrs = self.link.addrs.clone();
+        let old_via = self.link.via.clone();
+        let new_relays = self.link.merge_dial(plan);
+        if !new_relays.is_empty() {
+            rc_relay::tls::learn_all(&new_relays);
+            for url in &new_relays {
+                let mut cfg = RelayConfig::from(url.clone());
+                if let Some(ref token) = self.link.relays.token {
+                    cfg = cfg.with_auth_token(token.clone());
+                }
+                self.ep.insert_relay(url.clone(), Arc::new(cfg)).await;
+            }
+        }
+        self.target = self.link.dial_target(self.relay_only);
+        if self.link.addrs != old_addrs || self.link.via != old_via || !new_relays.is_empty() {
+            log!(
+                "refreshed dial candidates from local node: {} direct, {} relay ({} new self-hosted)",
+                self.target.ip_addrs().count(),
+                self.target.relay_urls().count(),
+                new_relays.len()
+            );
+        }
     }
 }
 
@@ -796,7 +1059,17 @@ fn run_connected(
     let (k, addr, rtt) = net::selected_path(&conn);
     log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", t_start.elapsed().as_millis(), k.label());
 
-    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Msg>();
+    let input_epoch = Instant::now();
+    let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
+    let ctrl_tx = CtrlTx::new(stamped_tx.clone(), input_epoch);
+    let (plain_tx, mut plain_rx) = mpsc::unbounded_channel::<Msg>();
+    rt.spawn(async move {
+        while let Some(m) = plain_rx.recv().await {
+            if stamped_tx.send(StampedMsg::plain(m)).is_err() {
+                break;
+            }
+        }
+    });
     let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<SendStream>>();
     rt.spawn(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
@@ -805,25 +1078,39 @@ fn run_connected(
         // before clicks, keys, or wheels. Prevents both half-duplex Wi-Fi
         // uplink floods and Windows 11 Explorer/WebView2 drag stutter.
         const MOUSE_PACE: Duration = Duration::from_millis(8);
-        let input_epoch = Instant::now();
-        let is_input = |m: &Msg| {
-            matches!(m, Msg::MouseMove { .. } | Msg::MouseButton { .. } | Msg::Wheel { .. } | Msg::Key { .. })
-        };
         let mut current: Option<SendStream> = None;
-        let mut batch: Vec<Msg> = Vec::with_capacity(16);
+        let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
         let mut wire: Vec<u8> = Vec::with_capacity(256);
-        let mut pending_move: Option<(u16, u16)> = None;
+        let mut pending_move: Option<(u16, u16, Option<u32>)> = None;
         let mut last_move_sent: Option<Instant> = None;
         loop {
             tokio::select! {
                 biased;
                 w = writer_rx.recv() => match w {
-                    Some(s) => {
-                        if let Some(ref stream) = s {
-                            // Prioritize input/control ahead of audio and clipboard streams.
-                            let _ = stream.set_priority(100);
+                    Some(Some(mut stream)) => {
+                        pending_move = None;
+                        last_move_sent = None;
+                        // Prioritize input/control ahead of audio and clipboard streams.
+                        let _ = stream.set_priority(100);
+                        // Drop queued pre-reconnect inputs so stale clicks/keys never
+                        // land on a brand-new host InputGuard with no baseline yet,
+                        // while preserving non-input control messages (Throttle,
+                        // ClipOffer, Quality, RequestKeyframe, etc.).
+                        drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut batch);
+                        if !batch.is_empty() {
+                            wire.clear();
+                            encode_stamped_batch(&mut wire, batch.drain(..));
+                            if stream.write_all(&wire).await.is_err() {
+                                current = None;
+                                continue;
+                            }
                         }
-                        current = s;
+                        current = Some(stream);
+                    }
+                    Some(None) => {
+                        pending_move = None;
+                        last_move_sent = None;
+                        current = None;
                     }
                     None => break,
                 },
@@ -834,37 +1121,38 @@ fn run_connected(
                     while let Ok(next) = ctrl_rx.try_recv() {
                         batch.push(next);
                     }
+                    if current.is_none() {
+                        batch.clear();
+                        pending_move = None;
+                        continue;
+                    }
                     coalesce_ctrl(&mut batch);
                     if batch.len() == 1
-                        && let Msg::MouseMove { x, y } = batch[0]
+                        && let Msg::MouseMove { x, y } = batch[0].msg
                     {
+                        let tick_ms = batch[0].tick_ms;
                         if last_move_sent.is_some_and(|t| t.elapsed() < MOUSE_PACE) {
-                            pending_move = Some((x, y));
+                            pending_move = Some((x, y, tick_ms));
                             continue;
                         }
                         pending_move = None;
                         last_move_sent = Some(Instant::now());
                     } else {
-                        if let Some((px, py)) = pending_move.take()
-                            && !matches!(batch.first(), Some(Msg::MouseMove { .. }))
+                        if let Some((px, py, ptick)) = pending_move.take()
+                            && !matches!(batch.first().map(|item| &item.msg), Some(Msg::MouseMove { .. }))
                         {
-                            batch.insert(0, Msg::MouseMove { x: px, y: py });
+                            batch.insert(0, StampedMsg { msg: Msg::MouseMove { x: px, y: py }, tick_ms: ptick });
                         }
-                        if batch.iter().any(|m| matches!(m, Msg::MouseMove { .. })) {
+                        if batch.iter().any(|item| matches!(item.msg, Msg::MouseMove { .. })) {
                             last_move_sent = Some(Instant::now());
                         }
                     }
                     if let Some(s) = current.as_mut() {
                         wire.clear();
-                        if batch.iter().any(is_input) {
-                            let ms = input_epoch.elapsed().as_millis() as u32;
-                            wire.extend_from_slice(&Msg::InputTick { ms }.encode());
-                        }
-                        for msg in batch.drain(..) {
-                            wire.extend_from_slice(&msg.encode());
-                        }
+                        encode_stamped_batch(&mut wire, batch.drain(..));
                         if s.write_all(&wire).await.is_err() {
                             current = None;
+                            pending_move = None;
                         }
                     } else {
                         batch.clear();
@@ -874,13 +1162,14 @@ fn run_connected(
                     let due = last_move_sent.map_or_else(Instant::now, |t| t + MOUSE_PACE);
                     tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
                 }, if pending_move.is_some() => {
-                    if let Some((x, y)) = pending_move.take() {
+                    if let Some((x, y, tick_ms)) = pending_move.take() {
                         last_move_sent = Some(Instant::now());
                         if let Some(s) = current.as_mut() {
                             wire.clear();
-                            let ms = input_epoch.elapsed().as_millis() as u32;
-                            wire.extend_from_slice(&Msg::InputTick { ms }.encode());
-                            wire.extend_from_slice(&Msg::MouseMove { x, y }.encode());
+                            encode_stamped_batch(
+                                &mut wire,
+                                std::iter::once(StampedMsg { msg: Msg::MouseMove { x, y }, tick_ms }),
+                            );
                             if s.write_all(&wire).await.is_err() {
                                 current = None;
                             }
@@ -919,9 +1208,9 @@ fn run_connected(
         crate::quality::connect_line(line_tx);
     }
     let init_screen = crate::quality::screen();
-    crate::quality::connect(ctrl_tx.clone());
+    crate::quality::connect(plain_tx.clone());
     let _init_audio = crate::audio::config::start(&a.id.to_string());
-    crate::audio::config::connect(ctrl_tx.clone());
+    crate::audio::config::connect(plain_tx.clone());
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
     let audio_stop = Arc::new(AtomicBool::new(false));
     let audio_reset = Arc::new(AtomicBool::new(false));
@@ -980,7 +1269,7 @@ fn run_connected(
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
             let clip = {
                 let _rt = rt.enter();
-                match ClipSync::start_clip(&conn, ctrl_tx.clone(), false, false) {
+                match ClipSync::start_clip(&conn, plain_tx.clone(), false, false) {
                     Ok(c) => Some(c),
                     Err(e) => {
                         log!("clipboard sharing off: {e:#}");
@@ -997,7 +1286,7 @@ fn run_connected(
                 .abort_handle();
             let r_handle = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx);
             let v_handle = rt
-                .spawn(video_rx::run(conn.clone(), frames.clone(), ctrl_tx.clone(), counters.clone(), make_sim(a), Some(audio_tx.clone())))
+                .spawn(video_rx::run(conn.clone(), frames.clone(), plain_tx.clone(), counters.clone(), make_sim(a), Some(audio_tx.clone())))
                 .abort_handle();
             let asked = Instant::now();
             let res = rt.block_on(async {
@@ -1065,6 +1354,7 @@ fn run_connected(
                         return Err(anyhow!("{}", close_text(net::CLOSE_HANDOFF)));
                     }
                     tokio::time::sleep(Duration::from_secs(1).min(dl - now)).await;
+                    route.refresh_from_node().await;
                     match tokio::time::timeout(Duration::from_secs(5), route.ep.connect(route.target.clone(), crate::proto::ALPN)).await {
                         Ok(Ok(c)) => return Ok(c),
                         Ok(Err(e)) => log!("initial handoff reconnect dial failed: {e:#}"),
@@ -1120,11 +1410,11 @@ fn run_connected(
         });
     }
     {
-        let (sh, wstate, proof, ctrl_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
+        let (sh, wstate, proof, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
             sh.clone(),
             wstate.clone(),
             proof.clone(),
-            ctrl_tx.clone(),
+            plain_tx.clone(),
             writer_tx.clone(),
             frames.clone(),
             counters.clone(),
@@ -1257,6 +1547,11 @@ fn run_connected(
                         return;
                     }
 
+                    route.refresh_from_node().await;
+                    if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
+                        return;
+                    }
+
                     let new_conn = match tokio::time::timeout(Duration::from_secs(5), route.ep.connect(route.target.clone(), crate::proto::ALPN)).await {
                         Ok(Ok(c)) => c,
                         Ok(Err(e)) => {
@@ -1317,7 +1612,7 @@ fn run_connected(
                     sh.waiting.store(false, Ordering::SeqCst);
                     sh.paused.store(false, Ordering::SeqCst);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
-                    let new_clip = match ClipSync::start_clip(&new_conn, ctrl_tx.clone(), false, false) {
+                    let new_clip = match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
                         Ok(c) => Some(c),
                         Err(e) => {
                             log!("clipboard sharing off: {e:#}");
@@ -1336,7 +1631,7 @@ fn run_connected(
                     let new_video = tokio::spawn(video_rx::run(
                         new_conn.clone(),
                         frames.clone(),
-                        ctrl_tx.clone(),
+                        plain_tx.clone(),
                         counters.clone(),
                         sim,
                         Some(audio_tx.clone()),
@@ -1535,6 +1830,13 @@ fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Insta
     }
 }
 
+/// Returns the index of the latest keyframe in `batch` (or `0` when none), so
+/// decoding skips older superseded frames and avoids spurious keyframe requests
+/// when a keyframe is already queued behind earlier delta frames.
+fn decode_batch_start(batch: &[Delivered]) -> usize {
+    batch.iter().rposition(|f| f.header.key).unwrap_or(0)
+}
+
 fn decode_batch(
     batch: Vec<Delivered>,
     sh: &Shared,
@@ -1544,8 +1846,9 @@ fn decode_batch(
     last_size: Option<(u32, u32)>,
     last_key_req: &mut Option<Instant>,
 ) -> Option<DecodedFrame> {
+    let start = decode_batch_start(&batch);
     let mut newest = None;
-    for f in batch {
+    for f in batch.into_iter().skip(start) {
         let size = (f.header.width as u32, f.header.height as u32);
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
         if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444) {
@@ -2060,16 +2363,16 @@ async fn script_line(sh: &Shared, line: &str) {
 }
 
 /// Coalesces consecutive `Msg::MouseMove` entries in a queued control batch to
-/// the latest pointer coordinate while preserving strict ordering around clicks,
-/// keys, wheels, and every other control message.
-fn coalesce_ctrl(batch: &mut Vec<Msg>) {
+/// the latest pointer coordinate (and its enqueue timestamp) while preserving
+/// strict ordering around clicks, keys, wheels, and every other control message.
+fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
     if batch.len() <= 1 {
         return;
     }
     let mut write = 0usize;
     for read in 0..batch.len() {
-        let is_move = matches!(batch[read], Msg::MouseMove { .. });
-        if is_move && write > 0 && matches!(batch[write - 1], Msg::MouseMove { .. }) {
+        let is_move = matches!(batch[read].msg, Msg::MouseMove { .. });
+        if is_move && write > 0 && matches!(batch[write - 1].msg, Msg::MouseMove { .. }) {
             batch.swap(write - 1, read);
         } else {
             if write != read {
@@ -2081,29 +2384,267 @@ fn coalesce_ctrl(batch: &mut Vec<Msg>) {
     batch.truncate(write);
 }
 
+/// Encodes a batch of stamped control messages into one wire buffer, emitting
+/// `Msg::InputTick` before any stamped input message whenever its enqueue
+/// timestamp changes (or after `Msg::Throttle`, which may reset `InputGuard`
+/// on the host).
+fn encode_stamped_batch(wire: &mut Vec<u8>, items: impl IntoIterator<Item = StampedMsg>) {
+    let mut last_tick: Option<u32> = None;
+    for item in items {
+        if let Some(ms) = item.tick_ms {
+            if last_tick != Some(ms) {
+                wire.extend_from_slice(&Msg::InputTick { ms }.encode());
+                last_tick = Some(ms);
+            }
+        } else if matches!(item.msg, Msg::Throttle { .. }) {
+            last_tick = None;
+        }
+        wire.extend_from_slice(&item.msg.encode());
+    }
+}
+
+/// Drains `ctrl_rx` on stream reconnect, dropping any stale queued input events
+/// while keeping non-input control messages in order.
+fn drain_stale_inputs_for_reconnect(
+    ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
+    kept: &mut Vec<StampedMsg>,
+) {
+    kept.clear();
+    while let Ok(item) = ctrl_rx.try_recv() {
+        if item.tick_ms.is_none() && !is_input_msg(&item.msg) {
+            kept.push(item);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn decode_wire(mut buf: &[u8]) -> Vec<Msg> {
+        let mut out = Vec::new();
+        while !buf.is_empty() {
+            let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            out.push(Msg::decode(&buf[4..4 + len]).unwrap());
+            buf = &buf[4 + len..];
+        }
+        out
+    }
+
     #[test]
-    fn coalesce_ctrl_merges_adjacent_mouse_moves_only() {
+    fn coalesce_ctrl_merges_adjacent_mouse_moves_and_keeps_latest_tick() {
         let mut batch = vec![
-            Msg::MouseMove { x: 10, y: 10 },
-            Msg::MouseMove { x: 20, y: 20 },
-            Msg::MouseMove { x: 30, y: 30 },
-            Msg::MouseButton { button: 0, down: true },
-            Msg::MouseMove { x: 40, y: 40 },
-            Msg::MouseMove { x: 50, y: 50 },
-            Msg::MouseButton { button: 0, down: false },
-            Msg::MouseMove { x: 60, y: 60 },
+            StampedMsg { msg: Msg::MouseMove { x: 10, y: 10 }, tick_ms: Some(100) },
+            StampedMsg { msg: Msg::MouseMove { x: 20, y: 20 }, tick_ms: Some(105) },
+            StampedMsg { msg: Msg::MouseMove { x: 30, y: 30 }, tick_ms: Some(112) },
+            StampedMsg { msg: Msg::MouseButton { button: 0, down: true }, tick_ms: Some(115) },
+            StampedMsg { msg: Msg::MouseMove { x: 40, y: 40 }, tick_ms: Some(200) },
+            StampedMsg { msg: Msg::MouseMove { x: 50, y: 50 }, tick_ms: Some(240) },
+            StampedMsg { msg: Msg::MouseButton { button: 0, down: false }, tick_ms: Some(245) },
+            StampedMsg { msg: Msg::MouseMove { x: 60, y: 60 }, tick_ms: Some(300) },
         ];
         coalesce_ctrl(&mut batch);
         assert_eq!(batch.len(), 5);
-        assert!(matches!(batch[0], Msg::MouseMove { x: 30, y: 30 }));
-        assert!(matches!(batch[1], Msg::MouseButton { button: 0, down: true }));
-        assert!(matches!(batch[2], Msg::MouseMove { x: 50, y: 50 }));
-        assert!(matches!(batch[3], Msg::MouseButton { button: 0, down: false }));
-        assert!(matches!(batch[4], Msg::MouseMove { x: 60, y: 60 }));
+        assert!(matches!(batch[0].msg, Msg::MouseMove { x: 30, y: 30 }));
+        assert_eq!(batch[0].tick_ms, Some(112));
+        assert!(matches!(batch[1].msg, Msg::MouseButton { button: 0, down: true }));
+        assert_eq!(batch[1].tick_ms, Some(115));
+        assert!(matches!(batch[2].msg, Msg::MouseMove { x: 50, y: 50 }));
+        assert_eq!(batch[2].tick_ms, Some(240));
+        assert!(matches!(batch[3].msg, Msg::MouseButton { button: 0, down: false }));
+        assert_eq!(batch[3].tick_ms, Some(245));
+        assert!(matches!(batch[4].msg, Msg::MouseMove { x: 60, y: 60 }));
+        assert_eq!(batch[4].tick_ms, Some(300));
+    }
+
+    #[test]
+    fn encode_stamped_batch_emits_ticks_on_change_and_throttle_only() {
+        // Mixed-timestamp batch emits two InputTicks (one per distinct tick).
+        let mut wire = Vec::new();
+        encode_stamped_batch(
+            &mut wire,
+            vec![
+                StampedMsg { msg: Msg::Key { scan: 0x1E, down: true }, tick_ms: Some(1000) },
+                StampedMsg { msg: Msg::Key { scan: 0x30, down: true }, tick_ms: Some(3950) },
+            ],
+        );
+        assert_eq!(
+            decode_wire(&wire),
+            vec![
+                Msg::InputTick { ms: 1000 },
+                Msg::Key { scan: 0x1E, down: true },
+                Msg::InputTick { ms: 3950 },
+                Msg::Key { scan: 0x30, down: true },
+            ]
+        );
+
+        // Same-timestamp consecutive inputs emit only one InputTick.
+        wire.clear();
+        encode_stamped_batch(
+            &mut wire,
+            vec![
+                StampedMsg { msg: Msg::Key { scan: 0x1E, down: true }, tick_ms: Some(1000) },
+                StampedMsg { msg: Msg::Key { scan: 0x30, down: true }, tick_ms: Some(1000) },
+            ],
+        );
+        assert_eq!(
+            decode_wire(&wire),
+            vec![
+                Msg::InputTick { ms: 1000 },
+                Msg::Key { scan: 0x1E, down: true },
+                Msg::Key { scan: 0x30, down: true },
+            ]
+        );
+
+        // Throttle resets InputTick tracking so a following input re-emits its tick.
+        wire.clear();
+        encode_stamped_batch(
+            &mut wire,
+            vec![
+                StampedMsg { msg: Msg::Key { scan: 0x1E, down: true }, tick_ms: Some(1000) },
+                StampedMsg::plain(Msg::Throttle { fps: 0 }),
+                StampedMsg { msg: Msg::Key { scan: 0x30, down: true }, tick_ms: Some(1000) },
+            ],
+        );
+        assert_eq!(
+            decode_wire(&wire),
+            vec![
+                Msg::InputTick { ms: 1000 },
+                Msg::Key { scan: 0x1E, down: true },
+                Msg::Throttle { fps: 0 },
+                Msg::InputTick { ms: 1000 },
+                Msg::Key { scan: 0x30, down: true },
+            ]
+        );
+
+        // Non-input batch emits no InputTick.
+        wire.clear();
+        encode_stamped_batch(
+            &mut wire,
+            vec![
+                StampedMsg::plain(Msg::Ping { t_us: 42 }),
+                StampedMsg::plain(Msg::RequestKeyframe),
+            ],
+        );
+        assert_eq!(decode_wire(&wire), vec![Msg::Ping { t_us: 42 }, Msg::RequestKeyframe]);
+    }
+
+    #[test]
+    fn ctrl_tx_stamps_only_input_and_reconnect_drain_drops_stale_inputs() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctrl = CtrlTx::new(tx, Instant::now());
+        ctrl.send(Msg::MouseMove { x: 1, y: 2 }).unwrap();
+        ctrl.send(Msg::Throttle { fps: 5 }).unwrap();
+        ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();
+        ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
+        ctrl.send(Msg::RequestKeyframe).unwrap();
+        ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
+        ctrl.send(Msg::ReleaseAll).unwrap();
+
+        let mut kept = Vec::new();
+        drain_stale_inputs_for_reconnect(&mut rx, &mut kept);
+        let msgs: Vec<Msg> = kept.into_iter().map(|s| {
+            assert_eq!(s.tick_ms, None);
+            s.msg
+        }).collect();
+        assert_eq!(msgs, vec![Msg::Throttle { fps: 5 }, Msg::RequestKeyframe, Msg::ReleaseAll]);
+
+        // Verify stamping directly on a fresh send.
+        ctrl.send(Msg::Key { scan: 0x20, down: false }).unwrap();
+        let item = rx.try_recv().unwrap();
+        assert!(item.tick_ms.is_some());
+        assert_eq!(item.msg, Msg::Key { scan: 0x20, down: false });
+    }
+
+    #[test]
+    fn parse_and_merge_dial_reply_respects_policy_and_fallback() {
+        let pub_relay = net::public_relays()[0].clone();
+        let r1: RelayUrl = "https://203.0.113.10:7843/?rc-cert=aaa".parse().unwrap();
+        let r2: RelayUrl = "https://203.0.113.20:7843/?rc-cert=bbb".parse().unwrap();
+        let own2: RelayUrl = "https://203.0.113.30:7843/?rc-cert=ccc".parse().unwrap();
+        let a_old: SocketAddr = "192.168.1.5:1111".parse().unwrap();
+        let a_new: SocketAddr = "192.168.1.5:2222".parse().unwrap();
+        let a_vpn: SocketAddr = "10.0.0.5:3333".parse().unwrap();
+
+        // Reject error / malformed replies.
+        assert!(parse_dial_reply("err\tbad id").is_none());
+        assert!(parse_dial_reply("ok\t192.168.1.5:1111").is_none());
+
+        // Parse 5-field reply (including trailing display name).
+        let reply = format!("ok\t{a_new},{a_vpn}\t{pub_relay},{r1},{r2}\t{own2}\t1\tHostPC");
+        let plan = parse_dial_reply(&reply).unwrap();
+        assert_eq!(plan.addrs, vec![a_new, a_vpn]);
+        assert_eq!(plan.via, vec![pub_relay.clone(), r1.clone(), r2.clone()]);
+        assert_eq!(plan.own, vec![own2.clone()]);
+        assert!(plan.public);
+
+        // 1) no_public=true must NEVER re-enable public relays even when node says public=1.
+        let secret = SecretKey::from_bytes(&[7; 32]);
+        let peer_id = SecretKey::from_bytes(&[9; 32]).public();
+        let mut link = Link {
+            id: peer_id,
+            secret: secret.clone(),
+            relays: net::Relays { own: vec![], public: false, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
+            addrs: vec![a_old],
+            via: vec![r1.clone()],
+            no_public: true,
+            from_lobby: true,
+        };
+        let new_relays = link.merge_dial(plan.clone());
+        assert!(!link.relays.public, "--no-public must never be re-enabled");
+        assert!(link.via.iter().all(|u| net::public_index(u).is_none()));
+        assert_eq!(link.addrs, vec![a_new, a_vpn, a_old], "fresh addrs come first");
+        assert_eq!(new_relays, vec![own2.clone(), r2.clone()]);
+        // Repeating the same plan reports no newly discovered relays.
+        assert!(link.merge_dial(plan.clone()).is_empty());
+
+        // 2) relay_only=true excludes direct IPs & public relays and honors primary().
+        let mut link_ro = Link {
+            id: peer_id,
+            secret,
+            relays: net::Relays { own: vec![], public: true, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
+            addrs: vec![a_old],
+            via: vec![r1.clone()],
+            no_public: false,
+            from_lobby: true,
+        };
+        let _ = link_ro.merge_dial(plan);
+        let t_primary = link_ro.dial_target_with_primary(true, &[r2.clone()]);
+        assert_eq!(t_primary.ip_addrs().count(), 0, "relay_only excludes direct IPs");
+        let relays_primary: Vec<RelayUrl> = t_primary.relay_urls().cloned().collect();
+        assert_eq!(relays_primary, vec![r2.clone()], "primary relay must be honored");
+
+        let t_any = link_ro.dial_target_with_primary(true, &[]);
+        assert_eq!(t_any.ip_addrs().count(), 0);
+        assert!(t_any.relay_urls().all(|u| net::public_index(u).is_none()));
+
+        // 3) Empty refreshed addrs during host restart keeps existing addrs as fallback.
+        let before_addrs = link_ro.addrs.clone();
+        let empty_addrs = parse_dial_reply(&format!("ok\t\t{r1}\t\t0")).unwrap();
+        let _ = link_ro.merge_dial(empty_addrs);
+        assert_eq!(link_ro.addrs, before_addrs);
+        assert!(!link_ro.relays.public);
+    }
+
+    #[test]
+    fn decode_batch_start_skips_frames_before_latest_keyframe() {
+        let mk = |frame: u32, key: bool| Delivered {
+            header: crate::proto::FrameHeader {
+                key,
+                hevc: false,
+                yuv444: false,
+                width: 1920,
+                height: 1080,
+                host_us: 0,
+            },
+            data: bytes::Bytes::new(),
+            complete_at: Instant::now(),
+            frame,
+        };
+        assert_eq!(decode_batch_start(&[]), 0);
+        assert_eq!(decode_batch_start(&[mk(1, false), mk(2, false)]), 0);
+        assert_eq!(decode_batch_start(&[mk(1, false), mk(2, false), mk(3, true), mk(4, false)]), 2);
+        assert_eq!(decode_batch_start(&[mk(1, true), mk(2, false), mk(3, true)]), 2);
     }
 
     fn app_close(code: u32) -> ConnectionError {

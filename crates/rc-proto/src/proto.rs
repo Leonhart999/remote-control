@@ -239,11 +239,19 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    pub fn to_bytes(&self) -> [u8; FRAME_HDR] {
+        let mut out = [0u8; FRAME_HDR];
+        out[0] = if self.key { F_KEY } else { 0 }
+            | if self.hevc { F_HEVC } else { 0 }
+            | if self.yuv444 { F_444 } else { 0 };
+        out[1..3].copy_from_slice(&self.width.to_be_bytes());
+        out[3..5].copy_from_slice(&self.height.to_be_bytes());
+        out[5..9].copy_from_slice(&self.host_us.to_be_bytes());
+        out
+    }
+
     pub fn write(&self, out: &mut Vec<u8>) {
-        out.push(if self.key { F_KEY } else { 0 } | if self.hevc { F_HEVC } else { 0 } | if self.yuv444 { F_444 } else { 0 });
-        out.extend_from_slice(&self.width.to_be_bytes());
-        out.extend_from_slice(&self.height.to_be_bytes());
-        out.extend_from_slice(&self.host_us.to_be_bytes());
+        out.extend_from_slice(&self.to_bytes());
     }
 
     pub fn parse(b: &[u8]) -> Option<(FrameHeader, &[u8])> {
@@ -1227,8 +1235,11 @@ mod tests {
     #[test]
     fn frame_header_round_trips() {
         let h = FrameHeader { key: true, hevc: true, yuv444: true, width: 3840, height: 2160, host_us: 4_321 };
+        let bytes = h.to_bytes();
         let mut v = Vec::new();
         h.write(&mut v);
+        assert_eq!(v.as_slice(), &bytes);
+        assert_eq!(FrameHeader::parse(&bytes), Some((h, &[][..])));
         v.push(9);
         assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
         assert!(FrameHeader::parse(&v[..4]).is_none());
