@@ -37,6 +37,8 @@ pub struct Snap {
     pub theme: crate::theme::ThemePref,
     /// 只被控: no way of controlling other devices in the window.
     pub host_only: bool,
+    /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
+    pub hide_trans_tip: bool,
     /// Own relays, tried in turn.
     pub relays: Vec<Relay>,
     pub hosting: Option<String>,
@@ -229,6 +231,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool) {
                     s.theme = crate::theme::ThemePref::parse(&theme_field);
                     has_theme = true;
                 }
+                s.hide_trans_tip = on(11);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "hosting" => s.hosting = Some(g(2)),

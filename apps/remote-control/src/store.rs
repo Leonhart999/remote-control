@@ -271,6 +271,8 @@ pub struct Settings {
     pub theme: crate::theme::ThemePref,
     /// 只被控: the lobby leaves out every way of controlling other devices.
     pub host_only: bool,
+    /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
+    pub hide_trans_tip: bool,
 }
 
 impl Default for Settings {
@@ -287,6 +289,7 @@ impl Default for Settings {
             language: crate::i18n::LangPref::Auto,
             theme: crate::theme::ThemePref::Auto,
             host_only: false,
+            hide_trans_tip: false,
         }
     }
 }
@@ -317,6 +320,7 @@ impl Settings {
                     Some(("language", v)) => s.language = crate::i18n::LangPref::parse(v),
                     Some(("theme", v)) => s.theme = crate::theme::ThemePref::parse(v),
                     Some(("host_only", v)) => s.host_only = v.trim() == "1",
+                    Some(("hide_trans_tip", v)) => s.hide_trans_tip = v.trim() == "1",
                     _ => {}
                 }
             }
@@ -332,7 +336,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\nhost_only={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\nhost_only={}\nhide_trans_tip={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -341,6 +345,7 @@ impl Settings {
             self.language.as_str(),
             self.theme.as_str(),
             self.host_only as u8,
+            self.hide_trans_tip as u8,
         );
         write_atomic(path, text.as_bytes())
     }
@@ -494,6 +499,7 @@ mod tests {
         assert!(Settings::default().lock_control);
         assert!(Settings::default().stay_awake);
         assert!(!Settings::default().host_only);
+        assert!(!Settings::default().hide_trans_tip);
         // A phase 1 file, and switches that are gone.
         std::fs::write(&p, "name=客厅\nallow_control=1\naccept_new=0\nclipboard=0\n").unwrap();
         assert_eq!(Settings::load(&p), Settings { name: "客厅".into(), ..Settings::default() });
@@ -512,6 +518,7 @@ mod tests {
             language: crate::i18n::LangPref::En,
             theme: crate::theme::ThemePref::Light,
             host_only: true,
+            hide_trans_tip: true,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);

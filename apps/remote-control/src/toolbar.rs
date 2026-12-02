@@ -625,10 +625,11 @@ pub fn follow() {
     post(WM_APP_FOLLOW);
 }
 
-/// The picture was clicked: the numbers and the menu close (session window's thread).
-pub fn dismiss() {
+/// Closes any open title-bar / floating-bar popup (session window's thread).
+/// Returns true if a popup was open and closed.
+pub fn dismiss() -> bool {
     let mut stop_win_watch = false;
-    if with(|s| {
+    let closed = with(|s| {
         stop_win_watch = s.monitor_menu;
         let closed = std::mem::take(&mut s.stats)
             | std::mem::take(&mut s.menu)
@@ -646,13 +647,19 @@ pub fn dismiss() {
         }
         closed
     })
-    .unwrap_or(false)
-    {
+    .unwrap_or(false);
+    if closed {
         if stop_win_watch {
             window::request_remote_windows(false);
         }
         changed();
     }
+    closed
+}
+
+/// Whether any title-bar / floating-bar popup is currently open.
+pub fn has_popup() -> bool {
+    with(|s| s.stats || s.menu || s.audio_menu || s.monitor_menu || s.more_menu).unwrap_or(false)
 }
 
 pub fn on_no_display_changed(on: bool) {
@@ -4149,6 +4156,9 @@ fn act(part: Part) {
         }
         Part::Full => window::toggle_fullscreen(),
         Part::Disconnect => window::disconnect(),
+    }
+    if has_popup() {
+        window::release_remote_keys();
     }
 }
 

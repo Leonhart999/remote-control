@@ -1844,6 +1844,7 @@ impl Node {
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
+                    "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
@@ -1944,7 +1945,7 @@ impl Node {
         out += &format!("me\t{}\t{}\n", sh.me, sh.opts.service as u8);
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -1955,6 +1956,7 @@ impl Node {
             s.language.as_str(),
             s.host_only as u8,
             s.theme.as_str(),
+            s.hide_trans_tip as u8,
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest

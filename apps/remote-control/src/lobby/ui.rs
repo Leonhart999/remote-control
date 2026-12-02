@@ -591,6 +591,8 @@ pub struct App {
     cards: Cards,
     /// 「以后」 on the banner saying so, until the window closes.
     update_later: bool,
+    /// 「不再提示」 on the Windows transparency-effects banner (also persisted in settings).
+    trans_tip_dismissed: bool,
     renaming: Option<(EndpointId, String)>,
     /// The unreachable device whose explanation is open.
     why: Option<EndpointId>,
@@ -655,6 +657,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 adding_relay: false,
                 relay_paste: String::new(),
                 update_later: false,
+                trans_tip_dismissed: false,
                 relay_probe_at: None,
                 page_anim: None,
                 scroll_to_dev: None,
@@ -4193,6 +4196,53 @@ impl App {
             )
         });
         self.update_later |= later;
+
+        let show_trans_tip = theme::has_backdrop()
+            && !theme::transparency_enabled()
+            && !snap.hide_trans_tip
+            && !self.trans_tip_dismissed
+            && snap.hosting.is_none();
+        let mut open_trans = false;
+        let mut dismiss_trans = false;
+        dev_reveal(ui, Id::new("card-trans"), show_trans_tip, GAP, |ui| {
+            banner(
+                ui,
+                Tint::Blue,
+                Lead::Icon(ic::THEME),
+                tr(
+                    "开启 Windows「透明效果」可体验毛玻璃界面",
+                    "Turn on Windows \"Transparency effects\" for the translucent glass look",
+                ),
+                |ui| {
+                    if Btn::new(tr("去开启", "Open Settings")).look(Look::Primary).show(ui).clicked() {
+                        open_trans = true;
+                    }
+                    if Btn::new(tr("不再提示", "Dismiss")).look(Look::Ghost).show(ui).clicked() {
+                        dismiss_trans = true;
+                    }
+                },
+            )
+        });
+        if open_trans {
+            self.open_transparency_settings();
+        }
+        if dismiss_trans {
+            self.trans_tip_dismissed = true;
+            b.act("set\thide-trans-tip\t1");
+        }
+    }
+
+    fn open_transparency_settings(&mut self) {
+        let res = crate::doctor::open_shell_target("ms-settings:easeofaccess-visualeffects")
+            .or_else(|_| crate::doctor::open_shell_target("ms-settings:personalization-colors"));
+        if let Err(e) = res {
+            let msg = if is_en() {
+                format!("Could not open Windows Settings: {e:#}")
+            } else {
+                format!("无法打开 Windows 设置：{e:#}")
+            };
+            self.toast(Tone::Err, msg);
+        }
     }
 
     fn devices(&mut self, ui: &mut egui::Ui, snap: &Snap) {
@@ -5176,24 +5226,39 @@ impl App {
         dev_transform_since(ui, av_mark, dev_scale_about(av.center(), av_s), false);
 
         // From the right: 「…」, then 「控制」 (or 查看原因) when there are no
-        // buttons, else the buttons. 「…」 and the hint take no room until shown.
+        // buttons, else the buttons. Hide 「…」 during pending decisions or
+        // waits so their buttons stay anchored; pin 「…」 on normal temporary
+        // cards (alongside 「记住」) so hovering only brightens it instead of
+        // pushing 「记住」 away from the cursor.
+        let cancel_remember = !asked && !d.listed && d.ask == Ask::Out && session.is_none();
+        let cancel_ctl = !asked && matches!(state, Some(SessionState::Connecting | SessionState::Waiting)) && !reconnecting;
+        let hide_more = asked || cancel_remember || cancel_ctl;
+        let pin_more = !hide_more && !d.listed && d.ask == Ask::None;
+        let (mw_to, mo_to) = if hide_more {
+            (0.0, 0.0)
+        } else if pin_more {
+            (1.0, if shown { 1.0 } else { 0.55 })
+        } else {
+            (shown as u8 as f32, shown as u8 as f32)
+        };
         let cy = rect.center().y;
         let mut x = rect.right() - 8.0;
-        let mw = dev_tween(&ctx, more_id.with("w"), shown as u8 as f32, 0.25, dev_ease);
-        let mo = dev_tween(&ctx, more_id.with("o"), shown as u8 as f32, 0.15, dev_css_ease);
+        let mw = dev_tween(&ctx, more_id.with("w"), mw_to, 0.25, dev_ease);
+        let mo = dev_tween(&ctx, more_id.with("o"), mo_to, 0.15, dev_css_ease);
         let more_rect = Rect::from_min_max(pos2(x - 28.0 * mw, cy - 14.0), pos2(x, cy + 14.0));
         x -= 32.0 * mw - 4.0;
-        let more = ui.interact(more_rect, more_id, if mw > 0.5 { Sense::click() } else { Sense::hover() });
+        let more = ui.interact(more_rect, more_id, if !hide_more && mw > 0.5 { Sense::click() } else { Sense::hover() });
         let more_label = if is_en() { format!("More for {}", d.name) } else { format!("更多 {}", d.name) };
         more.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &more_label));
         if mo > 0.0 {
-            let mh = dev_tween(&ctx, more_id.with("hot"), (more.hovered() || menu_open) as u8 as f32, 0.15, dev_css_ease);
-            let mdown = more.is_pointer_button_down_on();
+            let mhot = !hide_more && (more.hovered() || menu_open);
+            let mh = dev_tween(&ctx, more_id.with("hot"), mhot as u8 as f32, 0.15, dev_css_ease);
+            let mdown = !hide_more && more.is_pointer_button_down_on();
             let ms = dev_tween(&ctx, more_id.with("down"), if mdown { 0.93 } else { 1.0 }, if mdown { 0.1 } else { 0.45 }, dev_spring);
             let mark = dev_mark(ui);
             let mp = if mw < 0.995 { p.with_clip_rect(p.clip_rect().intersect(more_rect)) } else { p.clone() };
             mp.rect_filled(more_rect, 14.0, c.fill.gamma_multiply(mh * mo));
-            let fg = if more.hovered() || menu_open { c.text } else { c.text2 };
+            let fg = if mhot { c.text } else { c.text2 };
             dev_glyph(&mp, more_rect.center(), ic::MORE, 14.0, fg.gamma_multiply(mo), 0.0);
             dev_transform_since(ui, mark, dev_scale_about(more_rect.center(), ms), false);
         }
@@ -5206,10 +5271,10 @@ impl App {
         } else {
             if !d.listed && d.ask == Ask::None {
                 btns.push((tr("记住", "Remember"), DevLook::Ghost, Some(ic::PLUS), Act::Remember, named("记住", "Remember")));
-            } else if !d.listed && d.ask == Ask::Out && session.is_none() {
+            } else if cancel_remember {
                 btns.push((tr("取消", "Cancel"), DevLook::Ghost, None, Act::CancelRemember, named("取消记住", "Cancel remember")));
             }
-            if matches!(state, Some(SessionState::Connecting | SessionState::Waiting)) && !reconnecting {
+            if cancel_ctl {
                 btns.push((tr("取消", "Cancel"), DevLook::Ghost, None, Act::Cancel, named("取消控制", "Cancel controlling")));
             }
         }
@@ -5376,11 +5441,15 @@ impl App {
             },
             None => {}
         }
-        egui::Popup::menu(&more).align(RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
-            ui.set_width(MENU_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            self.row_menu(ui, d);
-        });
+        if hide_more {
+            egui::Popup::close_id(&ctx, more_id.with("popup"));
+        } else {
+            egui::Popup::menu(&more).align(RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
+                ui.set_width(MENU_WIDTH);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.row_menu(ui, d);
+            });
+        }
         egui::Popup::context_menu(&card).show(|ui| {
             ui.set_width(MENU_WIDTH);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -5545,6 +5614,7 @@ impl App {
         set_head(ui, tr("本机", "This Device"), None);
         let self_hi = self.settings_highlight(ui.ctx(), SettingsTarget::SelfName);
         let focus_name = std::mem::take(&mut self.focus_name);
+        let mut open_trans_settings = false;
         let self_resp = group_highlighted(ui, self_hi, |ui| {
             let name = &mut self.name;
             let saved = &mut self.saved;
@@ -5618,7 +5688,23 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                 });
+            if theme::has_backdrop() && !theme::transparency_enabled() {
+                Item::new(Lead::Icon(ic::INFO), tr("透明效果未开启", "Transparency Effects Off"))
+                    .desc(tr(
+                        "Windows 已关闭「透明效果」，当前以纯色显示；开启后将实时切换为毛玻璃",
+                        "Windows \"Transparency effects\" is off, showing a solid surface; turning it on switches to glass live",
+                    ))
+                    .right_width(150.0)
+                    .show(ui, |ui| {
+                        if Btn::new(tr("打开系统设置", "Open Settings")).show(ui).clicked() {
+                            open_trans_settings = true;
+                        }
+                    });
+            }
         });
+        if open_trans_settings {
+            self.open_transparency_settings();
+        }
         if self.scroll_to_settings == Some(SettingsTarget::SelfName) {
             self.scroll_to_settings = None;
             ui.scroll_to_rect(self_resp.rect, Some(Align::Center));

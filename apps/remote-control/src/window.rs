@@ -33,7 +33,7 @@ use windows::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_MENU, VK_SHIFT,
+                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_MENU, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -815,14 +815,22 @@ fn release() {
     refresh_cursor(picture());
 }
 
+/// Releases any keys currently held on the host (called when a local toolbar
+/// popup takes over keyboard routing so modifiers never stick remotely).
+pub fn release_remote_keys() {
+    send(Msg::ReleaseAll);
+    ROUTER.with_borrow_mut(KeyRouter::clear);
+}
+
 /// The session window lost foreground/activation: release held input, clear
 /// local hook/capture, and restore captured state so switching back resumes control.
+/// Toolbar popups stay open (they are owned non-topmost windows, so other apps
+/// cover them naturally while local screenshot tools can capture them cleanly).
 fn deactivate() {
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
     remove_hook();
     release_mouse_capture();
-    crate::toolbar::dismiss();
     if let Some(s) = STATE.get()
         && s.input
     {
@@ -924,7 +932,7 @@ fn set_cursor(lparam: LPARAM) -> bool {
     // Inactive or released input means the pointer is the local one again; watching
     // only (no input) still shows the host's cursor.
     let local = STATE.get().is_some_and(|s| s.input) && !active();
-    if (lparam.0 & 0xffff) as u32 != HTCLIENT || local || crate::toolbar::has_modal_popup() {
+    if (lparam.0 & 0xffff) as u32 != HTCLIENT || local || crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
         return false;
     }
     let (res, to_destroy) = remote_hcursor();
@@ -953,7 +961,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 /// True to keep the event from the local system.
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let hwnd = hwnd();
-    if crate::toolbar::wants_keyboard() {
+    if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() {
         return false;
     }
     let test = STATE.get().is_some_and(|s| s.hook_test) && kb.dwExtraInfo == HOOK_TEST_MARK;
@@ -1013,7 +1021,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
 }
 
 fn mouse_move(hwnd: HWND, lparam: LPARAM) {
-    if !active() {
+    if !active() || crate::toolbar::has_popup() {
         return;
     }
     let (x, y) = to_stream(hwnd, lparam);
@@ -1190,9 +1198,9 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 return LRESULT(0);
             }
             WM_KEYDOWN => {
-                if !crate::toolbar::wants_keyboard() {
+                if !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup() {
                     if wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_F11.0 as usize
-                        || (wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 as usize && fullscreen())
+                        || (wparam.0 == VK_ESCAPE.0 as usize && fullscreen())
                     {
                         toggle_fullscreen();
                         return LRESULT(0);
@@ -1207,12 +1215,21 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
         | WM_XBUTTONDOWN | WM_XBUTTONUP => {
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
-                crate::toolbar::dismiss();
+                if crate::toolbar::dismiss() {
+                    let bit = match msg {
+                        WM_LBUTTONDOWN => 1u8 << 0,
+                        WM_RBUTTONDOWN => 1u8 << 1,
+                        _ => 1u8 << 2,
+                    };
+                    SKIP_UP.set(SKIP_UP.get() | bit);
+                    refresh_cursor(hwnd);
+                    return LRESULT(0);
+                }
                 if crate::toolbar::has_modal_popup() {
                     return LRESULT(0);
                 }
             }
-            if crate::toolbar::has_modal_popup() {
+            if crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
                 return LRESULT(0);
             }
             button(hwnd, msg, wparam, lparam);
@@ -1221,7 +1238,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            if active() && !crate::toolbar::has_modal_popup() {
+            if active() && !crate::toolbar::has_modal_popup() && !crate::toolbar::has_popup() {
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
@@ -1241,6 +1258,14 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     crate::toolbar::on_key(wparam.0 as u32);
                 }
                 return LRESULT(0);
+            }
+            if crate::toolbar::has_popup() {
+                if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    crate::toolbar::dismiss();
+                    refresh_cursor(hwnd);
+                    return LRESULT(0);
+                }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1384,6 +1409,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 crate::toolbar::on_key(wparam.0 as u32);
                 return LRESULT(0);
             }
+            if crate::toolbar::has_popup() {
+                if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    crate::toolbar::dismiss();
+                    refresh_cursor(picture());
+                    return LRESULT(0);
+                }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_ACTIVATE => {
@@ -1408,6 +1441,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_RELEASE => release(),
         WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
         WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                crate::toolbar::dismiss();
+            }
             place_picture(hwnd);
             invalidate_caption(hwnd);
             crate::toolbar::follow();
