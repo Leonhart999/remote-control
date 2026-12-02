@@ -16,11 +16,15 @@ struct KeyBar: View {
     /// The draft field gave up the keyboard: the remote screen must take the hardware
     /// keyboard back, or its keys go nowhere.
     var onReleaseFocus: () -> Void = {}
+    /// Sends a held-back trackpad tap before the next remote key or text event.
+    var beforeRemoteInput: () -> Void = {}
 
     @State private var pcKeyboardOpen = false
     @State private var focused = false
     @State private var isComposing = false
     @State private var draftHandle = DraftFieldHandle()
+    @State private var showDraftSendError = false
+    @State private var draftSendErrorMessage: LocalizedStringKey = ""
 
     struct Key: Identifiable {
         let label: String
@@ -86,10 +90,11 @@ struct KeyBar: View {
     private static let separatorHeight: CGFloat = 24
     /// The draft field keeps at least this width; buttons give way first in a narrow window.
     private static let draftMinWidth: CGFloat = 96
+    private static let primaryMinWidth = draftMinWidth + Theme.Spacing.s + Theme.Size.hit
 
     var body: some View {
         VStack(spacing: Theme.Spacing.s) {
-            HStack(spacing: Theme.Spacing.s) {
+            KeyBarTopRowLayout(spacing: Theme.Spacing.s, primaryMinWidth: Self.primaryMinWidth) {
                 ZStack {
                     // Keep the field mounted so resigning focus can finish marked text.
                     HStack(spacing: Theme.Spacing.s) {
@@ -101,6 +106,7 @@ struct KeyBar: View {
                     .accessibilityHidden(pcKeyboardOpen)
                     if pcKeyboardOpen { keyRow }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 toggleButtons
             }
             if pcKeyboardOpen {
@@ -118,6 +124,11 @@ struct KeyBar: View {
         // viewer for the larger accessibility sizes.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .onDisappear { focused = false }
+        .alert("未能发送草稿", isPresented: $showDraftSendError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(draftSendErrorMessage)
+        }
     }
 
     private var draftField: some View {
@@ -150,7 +161,7 @@ struct KeyBar: View {
         }
     }
 
-    /// 窄窗口保留两种操作，避免只能通过发送回车来提交草稿。
+    // Keep both send actions reachable in narrow windows without forcing Return.
     private var sendButtons: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Spacing.s) {
@@ -356,26 +367,28 @@ struct KeyBar: View {
                 return
             }
         }
-        if let c = k.chord {
-            if modifiers.latch.shortcutNeedsModifier(c) {
-                model.chord([c], k.scan)
-            } else {
-                // Ctrl is already down on the computer: a chord would lift it under the latch.
-                model.tapKey(k.scan)
-            }
-            modifiers.releaseArmed()
+        guard model.canSendSessionInput else { return }
+        beforeRemoteInput()
+        if let c = k.chord, !modifiers.isHeld(c) {
+            model.chord([c], k.scan)
         } else {
-            tapKey(k.scan)
+            // A shortcut borrows Ctrl only when neither the key bar nor the keyboard holds it.
+            model.tapKey(k.scan)
         }
+        modifiers.releaseArmed()
     }
 
     /// One key with the held modifiers; armed ones come up afterwards.
     private func tapKey(_ scan: Int) {
+        guard model.canSendSessionInput else { return }
+        beforeRemoteInput()
         model.tapKey(scan)
         modifiers.releaseArmed()
     }
 
     private func sendAsKeys(_ text: String) {
+        guard model.canSendSessionInput, !text.isEmpty else { return }
+        beforeRemoteInput()
         for ch in text {
             let s = Scan.forChar(ch)
             if s != 0 { model.tapKey(s) } else { model.sendText(String(ch)) }
@@ -407,22 +420,60 @@ struct KeyBar: View {
     }
 
     private func sendDraft(withEnter: Bool) {
-        let text = draft
-        draft = ""
-        // Newlines and tabs go as real Enter / Tab keys, everything else as text.
-        var run = ""
-        for ch in text {
-            let key = ch == "\n" ? Scan.enter : ch == "\t" ? Scan.tab : 0
-            if key == 0 {
-                run.append(ch)
-            } else {
-                model.sendText(run)
-                run = ""
-                model.tapKey(key)
+        guard model.canSendSessionInput else { return }
+        // The C text bridge cannot represent a NUL embedded in a string.
+        guard !draft.utf8.contains(0) else {
+            draftSendErrorMessage = "草稿含有空字符，未发送。请删除空字符后重试。"
+            showDraftSendError = true
+            return
+        }
+        guard let segments = DraftWireChunks.segments(draft) else {
+            draftSendErrorMessage = "草稿中有单个字符超过 65,535 字节，未发送。请修改后重试。"
+            showDraftSendError = true
+            return
+        }
+        beforeRemoteInput()
+        for segment in segments {
+            switch segment {
+            case .text(let text): model.sendText(text)
+            case .key(let scan): model.tapKey(scan)
             }
         }
-        model.sendText(run)
         if withEnter { model.tapKey(Scan.enter) }
         modifiers.releaseArmed()
+        draft = ""
+    }
+}
+
+/// Moves the toggle cluster to a second row without rebuilding the draft field, so a width
+/// change cannot interrupt marked text or first-responder focus.
+private struct KeyBarTopRowLayout: Layout {
+    let spacing: CGFloat
+    let primaryMinWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let toggles = subviews[1].sizeThatFits(.unspecified)
+        let idealWidth = max(primaryMinWidth, subviews[0].sizeThatFits(.unspecified).width) + spacing + toggles.width
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? idealWidth
+        let rows = geometry(width: width, toggles: toggles, primary: subviews[0])
+        let height = rows.stacked ? rows.primaryHeight + spacing + toggles.height : max(rows.primaryHeight, toggles.height)
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let toggles = subviews[1].sizeThatFits(.unspecified)
+        let rows = geometry(width: bounds.width, toggles: toggles, primary: subviews[0])
+        let primaryY = rows.stacked ? bounds.minY + rows.primaryHeight * 0.5 : bounds.midY
+        let toggleY = rows.stacked ? bounds.minY + rows.primaryHeight + spacing + toggles.height * 0.5 : bounds.midY
+        subviews[0].place(at: CGPoint(x: bounds.minX + rows.primaryWidth * 0.5, y: primaryY), proposal: rows.proposal)
+        subviews[1].place(at: CGPoint(x: bounds.maxX - toggles.width * 0.5, y: toggleY), proposal: .unspecified)
+    }
+
+    private func geometry(width: CGFloat, toggles: CGSize, primary: LayoutSubview)
+        -> (stacked: Bool, primaryWidth: CGFloat, primaryHeight: CGFloat, proposal: ProposedViewSize) {
+        let stacked = width < primaryMinWidth + spacing + toggles.width
+        let primaryWidth = stacked ? width : width - spacing - toggles.width
+        let proposal = ProposedViewSize(width: primaryWidth, height: nil)
+        return (stacked, primaryWidth, primary.sizeThatFits(proposal).height, proposal)
     }
 }

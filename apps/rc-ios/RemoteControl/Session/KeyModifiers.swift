@@ -1,46 +1,53 @@
+import Combine
 import QuartzCore
-import SwiftUI
 
-/// Sticky Ctrl / Alt / Shift / Win shared by the key bar, the PC keyboard and screen taps.
-/// See `ModifierLatch`; this sends its key events to the computer.
+/// Sends modifier transitions shared by the key bar and the hardware keyboard.
 final class KeyModifiers: ObservableObject {
-    @Published private(set) var latch = ModifierLatch()
+    @Published private var ownership = ModifierOwnership()
     weak var model: AppModel?
-    /// Runs before a modifier goes down or up: sends a held-back trackpad tap first.
+    /// Sends a held-back trackpad tap before changing a key bar modifier.
     var beforeChange: () -> Void = {}
 
-    func state(_ scan: Int) -> ModifierState { latch.state(scan) }
-    var anyActive: Bool { latch.anyActive }
-    var shiftActive: Bool { latch.shiftActive }
+    func state(_ scan: Int) -> ModifierState { ownership.latch.state(scan) }
+    var anyActive: Bool { ownership.latch.anyActive }
+    var shiftActive: Bool { ownership.latch.shiftActive }
+    func isHeld(_ scan: Int) -> Bool { ownership.isHeld(scan) }
 
     func toggle(_ scan: Int) {
+        guard model?.canSendSessionInput == true else { return }
         beforeChange()
-        let events = latch.toggle(scan, nowMs: Int64(CACurrentMediaTime() * 1000))
-        send(events)
+        send(ownership.toggle(scan, nowMs: Int64(CACurrentMediaTime() * 1000)))
     }
 
     /// Locks a modifier down at once (accessibility action), without the timed double tap.
     func lock(_ scan: Int) {
-        guard latch.state(scan) != .locked else { return }
+        guard state(scan) != .locked, model?.canSendSessionInput == true else { return }
         beforeChange()
-        send(latch.lock(scan))
+        send(ownership.lock(scan))
     }
 
     /// After a key or click went out: armed modifiers come up, locked ones stay.
     func releaseArmed() {
-        guard latch.anyActive else { return }
-        send(latch.releaseArmed())
+        guard anyActive else { return }
+        send(ownership.releaseArmed())
     }
 
     func releaseAll() {
-        guard latch.anyActive else { return }
-        send(latch.releaseAll())
+        guard anyActive else { return }
+        send(ownership.releaseAll())
+    }
+
+    func setHardwareModifier(_ scan: Int, down: Bool) {
+        send(ownership.setHardwareModifier(scan, down: down))
+    }
+
+    func releaseHardwareModifiers(_ scans: Set<Int>) {
+        send(ownership.releaseHardwareModifiers(scans))
     }
 
     /// The computer already released everything (`rc_release_all`): just clear the state.
     func forget() {
-        guard latch.anyActive else { return }
-        latch = ModifierLatch()
+        ownership.forget()
     }
 
     private func send(_ events: [ModifierLatch.KeyEvent]) {

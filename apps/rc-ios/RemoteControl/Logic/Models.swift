@@ -374,7 +374,7 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
     var kind: VirtualDisplayKind
     var slot: Int
 
-    var id: Int { index }
+    var id: String { displayID.isEmpty ? "index:\(index)" : "display:\(displayID)" }
 
     var title: String {
         if isVirtual { return "虚拟屏 \(slot > 0 ? slot : index + 1)" }

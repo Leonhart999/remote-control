@@ -34,7 +34,7 @@ struct RemoteControlApp: App {
             .onChange(of: model.layer) { layer in
                 if layer == .devices { model.unlockOrientation() }
                 // The layers swap in place, without navigation: tell VoiceOver the screen changed.
-                UIAccessibility.post(notification: .screenChanged, argument: Self.layerName(layer))
+                UIAccessibility.post(notification: .screenChanged, argument: nil)
             }
         }
         .onChange(of: scenePhase) { phase in
@@ -45,14 +45,6 @@ struct RemoteControlApp: App {
             case .background: model.didEnterBackground()
             default: break
             }
-        }
-    }
-
-    private static func layerName(_ layer: AppLayer) -> String {
-        switch layer {
-        case .devices: return "电脑列表"
-        case .hub: return "桌面预览"
-        case .fullscreen: return "远程桌面"
         }
     }
 }

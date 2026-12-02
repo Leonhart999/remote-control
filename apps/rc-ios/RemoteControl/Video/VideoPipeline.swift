@@ -6,7 +6,7 @@ import UIKit
 /// runs VideoToolbox internally; every frame is marked "display immediately" so nothing is
 /// buffered for smooth playback, which keeps latency at one decode.
 final class VideoPipeline {
-    let displayLayer = AVSampleBufferDisplayLayer()
+    private(set) var displayLayer = VideoPipeline.makeDisplayLayer()
 
     /// Asks the host for a new keyframe (set by the bridge).
     var requestKeyframe: () -> Void = {}
@@ -37,14 +37,19 @@ final class VideoPipeline {
     private var formatSets: [Data] = []
     private var decodeRecovery = VideoRecoveryGate()
     private var decodeGeneration: UInt64 = 0
+    private var decodeSessionEpoch: UInt64 = 0
     private var formatFailures = 0
     private var retryTimer: DispatchSourceTimer?
-    private var observers: [NSObjectProtocol] = []
-    // Shared between `queue` and the main queue.
+    // Shared by callback, decoder and main queues.
     private let inFlightLock = NSLock()
+    private var activeSessionToken: UInt64 = 0
+    private var sessionResetEpoch: UInt64 = 0
+    // Refuse input while the session token has switched but the main-queue reset is pending.
+    private var sessionResetPending = false
     private var inFlight = 0
     private var lastSubmissionDropped = false
     // Layer state (used only on the main queue, along with `displayLayer` itself).
+    private var observers: [NSObjectProtocol] = []
     private var mainGeneration: UInt64 = 0
     private var mainWaitingForKey = true
     private var mainFirstFrameReported = false
@@ -56,34 +61,104 @@ final class VideoPipeline {
     private var decodeErrorShown = false
 
     init() {
-        displayLayer.videoGravity = .resize
-        displayLayer.backgroundColor = UIColor.black.cgColor
-        let center = NotificationCenter.default
-        observers.append(center.addObserver(
-            forName: .AVSampleBufferDisplayLayerFailedToDecode, object: displayLayer, queue: .main
-        ) { [weak self] _ in
-            self?.restartFromKeyframe(countFailure: true)
-        })
-        observers.append(center.addObserver(
-            forName: .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange, object: displayLayer, queue: .main
-        ) { [weak self] _ in
-            guard let self, self.displayLayer.requiresFlushToResumeDecoding else { return }
-            self.restartFromKeyframe(countFailure: false)
-        })
-        if #available(iOS 17.4, *) {
-            observers.append(center.addObserver(
-                forName: .AVSampleBufferDisplayLayerReadyForDisplayDidChange,
-                object: displayLayer, queue: .main
-            ) { [weak self] _ in
-                guard let self, self.displayLayer.isReadyForDisplay else { return }
-                self.reportFirstFrameIfPending()
-            })
-        }
+        observeDisplayLayer()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + Self.keyRetryInterval, repeating: Self.keyRetryInterval)
         timer.setEventHandler { [weak self] in self?.retryKeyframeIfWaiting() }
         timer.resume()
         retryTimer = timer
+    }
+
+    private static func makeDisplayLayer() -> AVSampleBufferDisplayLayer {
+        let layer = AVSampleBufferDisplayLayer()
+        layer.videoGravity = .resize
+        layer.backgroundColor = UIColor.black.cgColor
+        return layer
+    }
+
+    private var rendererStatus: AVQueuedSampleBufferRenderingStatus {
+        if #available(iOS 17.0, *) {
+            return displayLayer.sampleBufferRenderer.status
+        }
+        return displayLayer.status
+    }
+
+    private var requiresFlushToResumeDecoding: Bool {
+        if #available(iOS 17.0, *) {
+            return displayLayer.sampleBufferRenderer.requiresFlushToResumeDecoding
+        }
+        return displayLayer.requiresFlushToResumeDecoding
+    }
+
+    private var isReadyForMoreMediaData: Bool {
+        if #available(iOS 17.0, *) {
+            return displayLayer.sampleBufferRenderer.isReadyForMoreMediaData
+        }
+        return displayLayer.isReadyForMoreMediaData
+    }
+
+    private func enqueueSample(_ sample: CMSampleBuffer) {
+        if #available(iOS 17.0, *) {
+            displayLayer.sampleBufferRenderer.enqueue(sample)
+        } else {
+            displayLayer.enqueue(sample)
+        }
+    }
+
+    private func flushRenderer(removeImage: Bool) {
+        if #available(iOS 17.0, *) {
+            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: removeImage, completionHandler: nil)
+        } else if removeImage {
+            displayLayer.flushAndRemoveImage()
+        } else {
+            displayLayer.flush()
+        }
+    }
+
+    private func observeDisplayLayer() {
+        let center = NotificationCenter.default
+        if #available(iOS 17.0, *) {
+            let renderer = displayLayer.sampleBufferRenderer
+            observers.append(center.addObserver(
+                forName: AVSampleBufferVideoRenderer.didFailToDecodeNotification, object: renderer, queue: .main
+            ) { [weak self] notification in
+                guard let self, notification.object as AnyObject? === self.displayLayer.sampleBufferRenderer else { return }
+                self.restartFromKeyframe(countFailure: true)
+            })
+            observers.append(center.addObserver(
+                forName: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification,
+                object: renderer, queue: .main
+            ) { [weak self] notification in
+                guard let self, notification.object as AnyObject? === self.displayLayer.sampleBufferRenderer,
+                      self.requiresFlushToResumeDecoding else { return }
+                self.restartFromKeyframe(countFailure: false)
+            })
+        } else {
+            observers.append(center.addObserver(
+                forName: .AVSampleBufferDisplayLayerFailedToDecode, object: displayLayer, queue: .main
+            ) { [weak self] notification in
+                guard let self, notification.object as AnyObject? === self.displayLayer else { return }
+                self.restartFromKeyframe(countFailure: true)
+            })
+            observers.append(center.addObserver(
+                forName: .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange,
+                object: displayLayer, queue: .main
+            ) { [weak self] notification in
+                guard let self, notification.object as AnyObject? === self.displayLayer,
+                      self.requiresFlushToResumeDecoding else { return }
+                self.restartFromKeyframe(countFailure: false)
+            })
+        }
+        if #available(iOS 17.4, *) {
+            observers.append(center.addObserver(
+                forName: .AVSampleBufferDisplayLayerReadyForDisplayDidChange,
+                object: displayLayer, queue: .main
+            ) { [weak self] notification in
+                guard let self, notification.object as AnyObject? === self.displayLayer,
+                      self.displayLayer.isReadyForDisplay else { return }
+                self.reportFirstFrameIfPending()
+            })
+        }
     }
 
     deinit {
@@ -132,23 +207,51 @@ final class VideoPipeline {
 
     /// New session: forget the old stream's format and wait for a keyframe.
     func reset() {
+        resetSession(token: nil)
+    }
+
+    func reset(sessionToken: UInt64) {
+        resetSession(token: sessionToken)
+    }
+
+    private func resetSession(token: UInt64?) {
+        inFlightLock.lock()
+        if let token { activeSessionToken = token }
+        sessionResetEpoch &+= 1
+        let sessionEpoch = sessionResetEpoch
+        sessionResetPending = true
+        inFlightLock.unlock()
+
         onMain {
+            guard self.isCurrentSession(sessionEpoch) else { return }
             self.mainGeneration &+= 1
             let gen = self.mainGeneration
-            self.mainWaitingForKey = true
             self.mainFirstFrameReported = false
-            self.invalidateFirstFrameCheck()
             self.mainKeyEpoch = 0
             self.mainLastSize = .zero
             self.mainDecodeFailures = 0
             self.decodeErrorShown = false
-            self.displayLayer.flushAndRemoveImage()
-            self.postDecodeReset {
+            self.flushForRecovery()
+            self.postDecodeReset(sessionEpoch: sessionEpoch) {
                 self.decodeGeneration = gen
+                self.decodeSessionEpoch = sessionEpoch
                 self.format = nil
                 self.formatSets = []
                 self.decodeRecovery = VideoRecoveryGate()
                 self.formatFailures = 0
+            }
+        }
+    }
+
+    /// Arms recovery even if stream metadata arrives but its initial IDR does not.
+    func noteStreamInfo() {
+        onMain {
+            let generation = self.mainGeneration
+            self.queue.async { [weak self] in
+                guard let self, self.decodeGeneration == generation,
+                      self.isCurrentSession(self.decodeSessionEpoch),
+                      self.decodeRecovery.ensureRequested(now: CACurrentMediaTime()) else { return }
+                self.requestKeyframe()
             }
         }
     }
@@ -159,11 +262,9 @@ final class VideoPipeline {
             // Clear the old picture before reporting readiness, but keep the stream format.
             self.mainGeneration &+= 1
             let gen = self.mainGeneration
-            self.invalidateFirstFrameCheck()
             self.mainFirstFrameReported = false
-            self.mainWaitingForKey = true
             self.mainKeyEpoch = 0
-            self.displayLayer.flushAndRemoveImage()
+            self.flushForRecovery()
             self.postDecodeReset {
                 self.decodeGeneration = gen
                 self.decodeRecovery = VideoRecoveryGate()
@@ -172,34 +273,50 @@ final class VideoPipeline {
         }
     }
 
-    private func postDecodeReset(_ reset: @escaping () -> Void) {
+    private func postDecodeReset(sessionEpoch: UInt64? = nil, _ reset: @escaping () -> Void) {
         inFlightLock.lock()
         defer { inFlightLock.unlock() }
+        if let sessionEpoch {
+            guard sessionEpoch == sessionResetEpoch else { return }
+            sessionResetPending = false
+        }
         lastSubmissionDropped = false
         queue.async { reset() }
     }
 
-    func submit(hevc: Bool, key: Bool, width: Int, height: Int, data: Data) {
+    private func isCurrentSession(_ epoch: UInt64) -> Bool {
         inFlightLock.lock()
         defer { inFlightLock.unlock() }
+        return epoch == sessionResetEpoch
+    }
+
+    func submit(hevc: Bool, key: Bool, width: Int, height: Int, data: Data, sessionToken: UInt64 = 0) {
+        inFlightLock.lock()
+        defer { inFlightLock.unlock() }
+        guard sessionToken == activeSessionToken, !sessionResetPending else { return }
+        let sessionEpoch = sessionResetEpoch
         let limit = Self.maxInFlight + (key ? 1 : 0)
         if inFlight >= limit {
             // Post the break in input order. Collapse consecutive rejections, not rejections on
             // either side of an accepted keyframe (that keyframe can itself be used up).
             if !lastSubmissionDropped {
                 lastSubmissionDropped = true
-                queue.async { [weak self] in self?.waitForKeyframe() }
+                queue.async { [weak self] in
+                    guard let self, self.isCurrentSession(sessionEpoch) else { return }
+                    self.waitForKeyframe()
+                }
             }
             return
         }
         lastSubmissionDropped = false
         inFlight += 1
-        queue.async { self.decode(hevc: hevc, key: key, width: width, height: height, data: data) }
+        queue.async { self.decode(hevc: hevc, key: key, width: width, height: height, data: data, sessionEpoch: sessionEpoch) }
     }
 
-    private func decode(hevc: Bool, key: Bool, width: Int, height: Int, data: Data) {
+    private func decode(hevc: Bool, key: Bool, width: Int, height: Int, data: Data, sessionEpoch: UInt64) {
         var handedToMain = false
         defer { if !handedToMain { finishSample() } }
+        guard isCurrentSession(sessionEpoch) else { return }
         if decodeRecovery.waitingForKeyframe && !key {
             waitForKeyframe()
             return
@@ -264,26 +381,26 @@ final class VideoPipeline {
     /// with UIKit / CoreAnimation layer tree moves between hub and fullscreen.
     private func enqueueOnMain(sample: CMSampleBuffer, key: Bool, size: CGSize, generation: UInt64, epoch: UInt64) {
         guard generation == mainGeneration else { return }
-        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
-            flushForRecovery()
+        if rendererStatus == .failed || requiresFlushToResumeDecoding {
+            recoverLayerForKeyframe(removeImage: !mainFirstFrameReported)
         }
         if !key && mainWaitingForKey {
             notifyDecoderOfLoss(generation: generation, epoch: epoch)
             return
         }
-        if !displayLayer.isReadyForMoreMediaData {
+        if !isReadyForMoreMediaData {
             // The renderer's own queue can fill independently of the Swift queue.
-            flushForRecovery()
+            recoverLayerForKeyframe(removeImage: !mainFirstFrameReported)
             if !key {
                 notifyDecoderOfLoss(generation: generation, epoch: epoch)
                 return
             }
         }
         if key { mainKeyEpoch = epoch }
-        displayLayer.enqueue(sample)
-        if displayLayer.status == .failed {
+        enqueueSample(sample)
+        if rendererStatus == .failed {
             noteMainDecodeFailure()
-            flushForRecovery()
+            recoverLayerForKeyframe(removeImage: !mainFirstFrameReported)
             notifyDecoderOfLoss(generation: generation, epoch: epoch)
             return
         }
@@ -320,7 +437,7 @@ final class VideoPipeline {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                     guard let self, self.mainGeneration == generation,
                           self.mainPresentationEpoch == presentation else { return }
-                    if self.displayLayer.status == .rendering && !self.displayLayer.requiresFlushToResumeDecoding {
+                    if self.rendererStatus == .rendering && !self.requiresFlushToResumeDecoding {
                         self.reportFirstFrameIfPending()
                     } else {
                         self.restartFromKeyframe(countFailure: true)
@@ -344,13 +461,41 @@ final class VideoPipeline {
     }
 
     private func flushForRecovery() {
+        recoverLayerForKeyframe(removeImage: true)
+    }
+
+    private func recoverLayerForKeyframe(removeImage: Bool) {
         invalidateFirstFrameCheck()
-        if mainFirstFrameReported {
-            displayLayer.flush()
+        // A terminal .failed state without requiresFlushToResumeDecoding requires a fresh layer instance.
+        if rendererStatus == .failed && !requiresFlushToResumeDecoding {
+            replaceDisplayLayer()
         } else {
-            displayLayer.flushAndRemoveImage()
+            flushRenderer(removeImage: removeImage)
         }
         mainWaitingForKey = true
+    }
+
+    private func replaceDisplayLayer() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+        let oldLayer = displayLayer
+        let newLayer = Self.makeDisplayLayer()
+        newLayer.frame = oldLayer.frame
+        newLayer.cornerRadius = oldLayer.cornerRadius
+        displayLayer = newLayer
+        observeDisplayLayer()
+        if let host = currentHost {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            host.layer.insertSublayer(newLayer, at: 0)
+            oldLayer.removeFromSuperlayer()
+            CATransaction.commit()
+            host.setNeedsLayout()
+        } else {
+            oldLayer.removeFromSuperlayer()
+        }
+        mainFirstFrameReported = false
     }
 
     /// Main queue dropped or lost a frame. Ignore the report if a newer keyframe is in flight.
@@ -363,7 +508,7 @@ final class VideoPipeline {
 
     private func restartFromKeyframe(countFailure: Bool) {
         if countFailure { noteMainDecodeFailure() }
-        flushForRecovery()
+        recoverLayerForKeyframe(removeImage: !mainFirstFrameReported)
         notifyDecoderOfLoss(generation: mainGeneration, epoch: mainKeyEpoch)
     }
 

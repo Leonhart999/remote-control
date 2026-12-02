@@ -34,7 +34,6 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UIApplicationSupportsIndirectInputEvents: true
-        UIRequiresFullScreen: true
         UIStatusBarHidden: false
         UIViewControllerBasedStatusBarAppearance: true
         NSLocalNetworkUsageDescription: 用于发现并连接同一局域网里运行 Remote Control 的电脑。

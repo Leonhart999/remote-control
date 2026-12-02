@@ -64,7 +64,7 @@ struct HubView: View {
                         )
                         .padding(.horizontal, Self.padH)
                         .padding(.top, 10)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
                 }
                 if showDock {
@@ -78,14 +78,14 @@ struct HubView: View {
                     )
                     .padding(.horizontal, 12)
                     .padding(.bottom, compactBar ? 8 : 10)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .overlay {
                 SessionToast(message: model.toast, clearsWheel: showDock)
             }
-            .animation(Theme.Motion.gentle, value: showDock)
+            .animation(reduceMotion ? nil : Theme.Motion.gentle, value: showDock)
             .animation(Theme.Motion.quick, value: model.incomingRememberRequest?.id)
         }
         .background(Theme.Colors.canvas.ignoresSafeArea())
@@ -426,7 +426,10 @@ struct HubDesktopTile: View {
             Color(red: 0.05, green: 0.05, blue: 0.063).opacity(0.78)
             VStack(spacing: 10) {
                 if model.hasNoDisplay {
-                    NoDisplayHintContent(model: model)
+                    ViewThatFits(in: .vertical) {
+                        NoDisplayHintContent(model: model).fixedSize(horizontal: false, vertical: true)
+                        ScrollView { NoDisplayHintContent(model: model) }
+                    }
                 } else {
                     connectionOverlayContent
                 }

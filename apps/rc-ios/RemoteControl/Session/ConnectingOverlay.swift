@@ -12,7 +12,7 @@ struct ConnectingOverlay: View {
 
     var body: some View {
         ZStack {
-            // 暂停时保留最后一帧作提示，但不能把触摸送给已变化的桌面。
+            // Keep the last frame visible while paused, but block touches to the changed desktop.
             Color.black.opacity(model.hasFirstFrame ? 0.35 : 0.001)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())

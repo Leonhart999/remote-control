@@ -128,6 +128,7 @@ jobs:
         run: bash apps/rc-ios/scripts/build-core.sh
 
       - name: Build unsigned IPA
+        shell: bash
         run: |
           cd apps/rc-ios
           xcodebuild build -project RemoteControl.xcodeproj -scheme RemoteControl \

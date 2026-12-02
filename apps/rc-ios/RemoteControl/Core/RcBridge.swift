@@ -8,7 +8,7 @@ final class RcBridge {
     static let shared = RcBridge()
 
     let video = VideoPipeline()
-    typealias AudioPCMHandler = (UInt32, UInt8, UnsafeBufferPointer<Int16>) -> Void
+    typealias AudioPCMHandler = (UInt64, UInt32, UInt8, UnsafeBufferPointer<Int16>) -> Void
     private let audioLock = NSLock()
     private var audioHandler: AudioPCMHandler?
     /// Set once by the app model; read from engine threads.
@@ -28,46 +28,50 @@ final class RcBridge {
             let s = RcBridge.str(json)
             RcBridge.main(ctx) { $0.onDevicesUpdated(s) }
         }
-        cb.on_session_state = { ctx, state, message in
+        cb.on_session_state = { ctx, token, state, message in
             let s = RcBridge.str(state), m = RcBridge.str(message)
-            RcBridge.main(ctx) { $0.onSessionState(s, m) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onSessionState(s, m) }
         }
-        cb.on_stream_info = { ctx, w, h, encoder, fps, maxKbps in
+        cb.on_stream_info = { ctx, token, w, h, encoder, fps, maxKbps in
             let e = RcBridge.str(encoder)
-            RcBridge.main(ctx) { $0.onStreamInfo(width: Int(w), height: Int(h), encoder: e, fps: Int(fps), maxKbps: Int(maxKbps)) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onStreamInfo(width: Int(w), height: Int(h), encoder: e, fps: Int(fps), maxKbps: Int(maxKbps)) }
         }
-        cb.on_monitors = { ctx, json, current in
+        cb.on_monitors = { ctx, token, json, current in
             let s = RcBridge.str(json)
-            RcBridge.main(ctx) { $0.onMonitors(s, current: Int(current)) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onMonitors(s, current: Int(current)) }
         }
-        cb.on_windows = { ctx, json in
+        cb.on_windows = { ctx, token, json in
             let s = RcBridge.str(json)
-            RcBridge.main(ctx) { $0.onWindows(s) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onWindows(s) }
         }
-        cb.on_app_icon = { ctx, key, png, len in
+        cb.on_app_icon = { ctx, token, key, png, len in
             // Decode off the main queue; icons and thumbnails arrive in bursts. UIImage(data:)
             // only parses the header, so force the pixel decode here.
             guard let png, len > 0, let image = RcBridge.decodedImage(Data(bytes: png, count: len)) else { return }
             let k = RcBridge.str(key)
-            RcBridge.main(ctx) { $0.onAppIcon(k, image: image) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onAppIcon(k, image: image) }
         }
-        cb.on_window_thumb = { ctx, hwnd, png, len in
+        cb.on_window_thumb = { ctx, token, hwnd, png, len in
             guard let png, len > 0, let image = RcBridge.decodedImage(Data(bytes: png, count: len)) else { return }
-            RcBridge.main(ctx) { $0.onWindowThumb(hwnd, image: image) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onWindowThumb(hwnd, image: image) }
         }
-        cb.on_stats = { ctx, fps, kbps, rtt, pathKind in
+        cb.on_stats = { ctx, token, fps, kbps, rtt, pathKind in
             let p = RcBridge.str(pathKind)
-            RcBridge.main(ctx) { $0.onStats(fps: Int(fps), kbps: Int(kbps), rttMs: Int(rtt), pathKind: p) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onStats(fps: Int(fps), kbps: Int(kbps), rttMs: Int(rtt), pathKind: p) }
         }
-        cb.on_hint = { ctx, code, message in
+        cb.on_hint = { ctx, token, code, message in
             let m = RcBridge.str(message)
-            RcBridge.main(ctx) { $0.onHint(code: Int(code), message: m) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onHint(code: Int(code), message: m) }
         }
-        cb.on_notice = { ctx, message in
+        cb.on_notice = { ctx, token, message in
             let m = RcBridge.str(message)
-            RcBridge.main(ctx) { $0.showToast(m) }
+            if token == 0 {
+                RcBridge.main(ctx) { $0.showToast(m) }
+            } else {
+                RcBridge.sessionMain(ctx, token: token) { $0.showToast(m) }
+            }
         }
-        cb.on_cursor_shape = { ctx, id, w, h, dw, dh, hx, hy, rgba, len in
+        cb.on_cursor_shape = { ctx, token, id, w, h, dw, dh, hx, hy, rgba, len in
             guard let glyph = CursorGlyph.make(
                 width: Int(w),
                 height: Int(h),
@@ -78,46 +82,49 @@ final class RcBridge {
                 rgba: rgba,
                 len: len
             ) else { return }
-            RcBridge.main(ctx) { $0.onCursorShape(id: Int(id), glyph: glyph) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onCursorShape(id: Int(id), glyph: glyph) }
         }
-        cb.on_cursor_use = { ctx, id in RcBridge.main(ctx) { $0.onCursorUse(Int(id)) } }
-        cb.on_cursor_hidden = { ctx in RcBridge.main(ctx) { $0.onCursorHidden() } }
+        cb.on_cursor_use = { ctx, token, id in RcBridge.sessionMain(ctx, token: token) { $0.onCursorUse(Int(id)) } }
+        cb.on_cursor_hidden = { ctx, token in RcBridge.sessionMain(ctx, token: token) { $0.onCursorHidden() } }
         // Unchanged values are not written: every @Published write redraws the session views.
-        cb.on_cursor_meta = { ctx, kind in
-            RcBridge.main(ctx) { m in if m.cursorMetaKind != Int(kind) { m.cursorMetaKind = Int(kind) } }
+        cb.on_cursor_meta = { ctx, token, kind in
+            RcBridge.sessionMain(ctx, token: token) { m in if m.cursorMetaKind != Int(kind) { m.cursorMetaKind = Int(kind) } }
         }
-        cb.on_cursor_pos = { ctx, visible, x, y in
-            RcBridge.main(ctx) { $0.onCursorPos(visible: visible, x: Int(x), y: Int(y)) }
+        cb.on_cursor_pos = { ctx, token, visible, x, y in
+            RcBridge.sessionMain(ctx, token: token) { $0.onCursorPos(visible: visible, x: Int(x), y: Int(y)) }
         }
-        cb.on_vdriver_status = { ctx, status, error in
+        cb.on_vdriver_status = { ctx, token, status, error in
             let message = RcBridge.str(error)
-            RcBridge.main(ctx) { $0.onVdriverStatus(Int(status), error: message) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onVdriverStatus(Int(status), error: message) }
         }
-        cb.on_vdisplay_error = { ctx, message in
+        cb.on_vdisplay_error = { ctx, token, message in
             let s = RcBridge.str(message)
-            RcBridge.main(ctx) { $0.onVdisplayError(s) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onVdisplayError(s) }
         }
-        cb.on_vdisplay_pref = { ctx, json in
+        cb.on_vdisplay_pref = { ctx, token, json in
             let s = RcBridge.str(json)
-            RcBridge.main(ctx) { $0.onVdisplayPref(s) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onVdisplayPref(s) }
         }
-        cb.on_audio_state = { ctx, json in
+        cb.on_audio_state = { ctx, token, json in
             let s = RcBridge.str(json)
-            RcBridge.main(ctx) { $0.onAudioState(s) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onAudioState(s) }
         }
-        cb.on_route_changed = { ctx, relayOnly in RcBridge.main(ctx) { $0.onRouteChanged(relayOnly) } }
-        cb.on_video_frame = { ctx, codec, key, w, h, _, data, len in
+        cb.on_route_changed = { ctx, token, relayOnly in RcBridge.sessionMain(ctx, token: token) { $0.onRouteChanged(relayOnly) } }
+        cb.on_video_frame = { ctx, token, codec, key, w, h, _, data, len in
             guard let ctx, let data, len > 0 else { return }
             let bridge = Unmanaged<RcBridge>.fromOpaque(ctx).takeUnretainedValue()
-            bridge.video.submit(hevc: codec == 1, key: key, width: Int(w), height: Int(h), data: Data(bytes: data, count: len))
+            bridge.video.submit(
+                hevc: codec == 1, key: key, width: Int(w), height: Int(h),
+                data: Data(bytes: data, count: len), sessionToken: token
+            )
         }
-        cb.on_audio_pcm = { ctx, rate, channels, pcm, frames in
+        cb.on_audio_pcm = { ctx, token, rate, channels, pcm, frames in
             guard let ctx, let pcm else { return }
             let bridge = Unmanaged<RcBridge>.fromOpaque(ctx).takeUnretainedValue()
             bridge.audioLock.lock()
             let handler = bridge.audioHandler
             bridge.audioLock.unlock()
-            handler?(rate, channels, UnsafeBufferPointer(start: pcm, count: frames * Int(channels)))
+            handler?(token, rate, channels, UnsafeBufferPointer(start: pcm, count: frames * Int(channels)))
         }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
@@ -146,11 +153,11 @@ final class RcBridge {
     /// Returns an error text, or nil on success.
     func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool,
                  screenW: Int = 1920, screenH: Int = 1080, screenHz: Int = 60,
-                 watchWindows: Int = 2) -> String? {
+                 watchWindows: Int = 2, sessionToken: UInt64 = 0) -> String? {
         let err = RcBridge.take(rc_connect(
             id, Int32(clamping: fitW), Int32(clamping: fitH), Int32(clamping: fps), relayOnly,
             Int32(clamping: screenW), Int32(clamping: screenH), Int32(clamping: screenHz),
-            UInt8(min(max(watchWindows, 0), 2))
+            UInt8(min(max(watchWindows, 0), 2)), sessionToken
         ))
         return err.isEmpty ? nil : err
     }
@@ -246,6 +253,16 @@ final class RcBridge {
         let bridge = Unmanaged<RcBridge>.fromOpaque(ctx).takeUnretainedValue()
         DispatchQueue.main.async {
             if let m = bridge.model { body(m) }
+        }
+    }
+
+    /// Runs `body` on the main queue only while `token` is still the current active session.
+    fileprivate static func sessionMain(_ ctx: UnsafeMutableRawPointer?, token: UInt64, _ body: @escaping (AppModel) -> Void) {
+        guard let ctx, token != 0 else { return }
+        let bridge = Unmanaged<RcBridge>.fromOpaque(ctx).takeUnretainedValue()
+        DispatchQueue.main.async {
+            guard let m = bridge.model, m.matchesSessionToken(token) else { return }
+            body(m)
         }
     }
 

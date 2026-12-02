@@ -11,13 +11,18 @@ struct VideoRecoveryGate {
         lastRequestAt = nil
     }
 
+    /// Starts the retry clock even when the host has not sent any frames yet.
+    mutating func ensureRequested(now: Double) -> Bool {
+        guard waitingForKeyframe, lastRequestAt == nil else { return false }
+        lastRequestAt = now
+        return true
+    }
+
     /// Returns true when this broken chain needs an immediate request.
     mutating func loseFrame(after epoch: UInt64? = nil, now: Double) -> Bool {
         if let epoch, epoch != keyEpoch { return false }
         waitingForKeyframe = true
-        guard lastRequestAt == nil else { return false }
-        lastRequestAt = now
-        return true
+        return ensureRequested(now: now)
     }
 
     mutating func retryIfDue(now: Double, interval: Double) -> Bool {

@@ -52,12 +52,12 @@ struct PanWheel: View {
                         driver.update(nx: nx, ny: ny, step: onPan)
                     }
                     .onEnded { _ in
-                        if knob != .zero { release() }
+                        release()
                     }
             )
         }
         .onChange(of: dragging) { active in
-            if !active && knob != .zero { release() }
+            if !active { release() }
         }
         .onDisappear { driver.stop() }
         .accessibilityElement(children: .ignore)
@@ -70,6 +70,7 @@ struct PanWheel: View {
     }
 
     private func release() {
+        guard driver.isRunning else { return }
         driver.stop()
         withAnimation(Theme.Motion.quick) { knob = .zero }
         onEnd()
@@ -110,6 +111,8 @@ final class PanDriver: NSObject {
             link = l
         }
     }
+
+    var isRunning: Bool { link != nil }
 
     func stop() {
         link?.invalidate()

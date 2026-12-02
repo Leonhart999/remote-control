@@ -78,7 +78,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_session_state(&self, state: &str, message: &str) {
+    fn on_session_state(&self, _token: u64, state: &str, message: &str) {
         self.with_env(|env, obj| {
             if let (Ok(s), Ok(m)) = (env.new_string(state), env.new_string(message)) {
                 let _ = env.call_method(
@@ -91,7 +91,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_stream_info(&self, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
+    fn on_stream_info(&self, _token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
         self.with_env(|env, obj| {
             if let Ok(enc) = env.new_string(encoder) {
                 let _ = env.call_method(
@@ -110,7 +110,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_monitors(&self, monitors_json: &str, current_index: i32) {
+    fn on_monitors(&self, _token: u64, monitors_json: &str, current_index: i32) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(monitors_json) {
                 let _ = env.call_method(
@@ -123,7 +123,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_windows(&self, windows_json: &str) {
+    fn on_windows(&self, _token: u64, windows_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(windows_json) {
                 let _ = env.call_method(
@@ -136,7 +136,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_app_icon(&self, app_key: &str, png: &[u8]) {
+    fn on_app_icon(&self, _token: u64, app_key: &str, png: &[u8]) {
         self.with_env(|env, obj| {
             if let (Ok(k), Ok(arr)) = (env.new_string(app_key), env.byte_array_from_slice(png)) {
                 let _ = env.call_method(
@@ -149,7 +149,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_window_thumb(&self, hwnd: u64, png: &[u8]) {
+    fn on_window_thumb(&self, _token: u64, hwnd: u64, png: &[u8]) {
         self.with_env(|env, obj| {
             if let Ok(arr) = env.byte_array_from_slice(png) {
                 let _ = env.call_method(
@@ -162,7 +162,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_stats(&self, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
+    fn on_stats(&self, _token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
         self.with_env(|env, obj| {
             if let Ok(pk) = env.new_string(path_kind) {
                 let _ = env.call_method(
@@ -180,7 +180,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_hint(&self, code: i32, message: &str) {
+    fn on_hint(&self, _token: u64, code: i32, message: &str) {
         self.with_env(|env, obj| {
             if let Ok(msg) = env.new_string(message) {
                 let _ = env.call_method(
@@ -193,7 +193,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_notice(&self, message: &str) {
+    fn on_notice(&self, _token: u64, message: &str) {
         self.with_env(|env, obj| {
             if let Ok(msg) = env.new_string(message) {
                 let _ = env.call_method(
@@ -208,6 +208,7 @@ impl Callback for JniCallback {
 
     fn on_cursor_shape(
         &self,
+        _token: u64,
         id: i32,
         width: i32,
         height: i32,
@@ -238,25 +239,25 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_cursor_use(&self, id: i32) {
+    fn on_cursor_use(&self, _token: u64, id: i32) {
         self.with_env(|env, obj| {
             let _ = env.call_method(obj, "onCursorUse", "(I)V", &[JValue::Int(id)]);
         });
     }
 
-    fn on_cursor_hidden(&self) {
+    fn on_cursor_hidden(&self, _token: u64) {
         self.with_env(|env, obj| {
             let _ = env.call_method(obj, "onCursorHidden", "()V", &[]);
         });
     }
 
-    fn on_cursor_meta(&self, kind: i32) {
+    fn on_cursor_meta(&self, _token: u64, kind: i32) {
         self.with_env(|env, obj| {
             let _ = env.call_method(obj, "onCursorMeta", "(I)V", &[JValue::Int(kind)]);
         });
     }
 
-    fn on_cursor_pos(&self, visible: bool, x: i32, y: i32) {
+    fn on_cursor_pos(&self, _token: u64, visible: bool, x: i32, y: i32) {
         self.with_env(|env, obj| {
             let _ = env.call_method(
                 obj,
@@ -271,7 +272,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_vdriver_status(&self, status: i32, error: &str) {
+    fn on_vdriver_status(&self, _token: u64, status: i32, error: &str) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
                 let _ = env.call_method(
@@ -284,7 +285,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_vdisplay_error(&self, message: &str) {
+    fn on_vdisplay_error(&self, _token: u64, message: &str) {
         self.with_env(|env, obj| {
             if let Ok(msg) = env.new_string(message) {
                 let _ = env.call_method(
@@ -297,7 +298,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_vdisplay_pref(&self, pref_json: &str) {
+    fn on_vdisplay_pref(&self, _token: u64, pref_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(pref_json) {
                 let _ = env.call_method(
@@ -310,7 +311,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_audio_state(&self, audio_json: &str) {
+    fn on_audio_state(&self, _token: u64, audio_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(audio_json) {
                 let _ = env.call_method(
@@ -323,7 +324,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_audio_pcm(&self, sample_rate: i32, channels: i32, pcm16: &[u8]) {
+    fn on_audio_pcm(&self, _token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
         self.with_env(|env, obj| {
             if let Ok(arr) = env.byte_array_from_slice(pcm16) {
                 let _ = env.call_method(
@@ -341,7 +342,7 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_route_changed(&self, relay_only: bool) {
+    fn on_route_changed(&self, _token: u64, relay_only: bool) {
         self.with_env(|env, obj| {
             let _ = env.call_method(
                 obj,
@@ -354,6 +355,7 @@ impl Callback for JniCallback {
 
     fn on_video_frame(
         &self,
+        _token: u64,
         codec: i32,
         key: bool,
         width: i32,

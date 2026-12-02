@@ -48,7 +48,6 @@ final class RemoteScreenView: UIView {
             relayout()
         }
     }
-    var currentDisplayIsVirtual = false
     var cursorGlyph: CursorGlyph? { didSet { updateCursor() } }
     var cursorVisible = true { didSet { if cursorVisible != oldValue { updateCursor() } } }
     var cursorMetaKind = 0
@@ -67,6 +66,7 @@ final class RemoteScreenView: UIView {
     var keyboardFrame: CGRect? { didSet { if keyboardFrame != oldValue { setNeedsLayout() } } }
     var isActive = false
     var inputEnabled = false { didSet { if oldValue && !inputEnabled { cancelInput() } } }
+    weak var modifiers: KeyModifiers?
     weak var controller: ScreenController?
 
     private let bridge = RcBridge.shared
@@ -327,7 +327,6 @@ final class RemoteScreenView: UIView {
     private struct FocusInputs: Equatable {
         var target: WindowFocusTarget?
         var currentMonitor: Int
-        var virtualDisplay: Bool
         var container: CGSize
         var stream: CGSize
     }
@@ -358,7 +357,6 @@ final class RemoteScreenView: UIView {
         let inputs = FocusInputs(
             target: windowTarget,
             currentMonitor: focusMonitor,
-            virtualDisplay: currentDisplayIsVirtual,
             container: container,
             stream: streamSize
         )
@@ -367,7 +365,7 @@ final class RemoteScreenView: UIView {
         guard !userAdjustedViewport else { return }
         // No window, a window without bounds, on another monitor, or a virtual display (whose
         // picture is not the window's monitor): the whole picture.
-        guard let win = windowTarget, Self.hasBounds(win.bounds), win.monitor == focusMonitor, !currentDisplayIsVirtual else {
+        guard let win = windowTarget, Self.hasBounds(win.bounds), win.monitor == focusMonitor else {
             if zoom != 1 || pan != .zero {
                 zoom = 1
                 pan = .zero
@@ -565,12 +563,8 @@ final class RemoteScreenView: UIView {
         userAdjustedViewport = true
         let ratio = prevSpan > 1 ? min(max(span / prevSpan, 0.75), 1.35) : 1
         let newScale = min(max(zoom * ratio, 1), 6)
-        let dx = prev.map { centroid.x - $0.x } ?? 0
-        let dy = prev.map { centroid.y - $0.y } ?? 0
-        let factor = zoom > 0 ? newScale / zoom : 1
-        let cx = centroid.x - container.width * 0.5
-        let cy = centroid.y - container.height * 0.5
-        let raw = CGPoint(x: (pan.x - cx) * factor + cx + dx, y: (pan.y - cy) * factor + cy + dy)
+        let raw = ViewMapping.pinchPan(currentPan: pan, scale: zoom, newScale: newScale, centroid: centroid,
+                                       prevCentroid: prev, container: container, stream: streamSize)
         if newScale <= 1.02 {
             zoom = 1
             pan = .zero
@@ -1001,7 +995,7 @@ final class RemoteScreenView: UIView {
         pointerTouch = nil
         extraPointerTouches.removeAll()
         releaseModifiersHandler()
-        if hasTypingOverlay { relayout() }
+        if hasTypingOverlay { relayout() } else { updateCursor() }
     }
 
     /// Lets go of every iPad pointer button (the app leaves, the picture changes).
@@ -1194,19 +1188,23 @@ final class RemoteScreenView: UIView {
             return
         }
         var unhandled = Set<UIPress>()
+        var scans: [Int] = []
+        for press in presses {
+            let scan = Self.scan(press)
+            if scan == 0 {
+                unhandled.insert(press)
+            } else {
+                scans.append(scan)
+            }
+        }
         var keyUp = false
-        var flushed = false
-        for p in presses {
-            let s = Self.scan(p)
-            guard s != 0 else {
-                unhandled.insert(p)
-                continue
+        if !scans.isEmpty {
+            trackpad.flushPendingTap()
+            // End the ordinary keys before releasing any of their hardware modifiers.
+            for scan in scans where !Self.modifierScans.contains(scan) {
+                if hardwareKeyUp(scan, cancelled: cancelled) { keyUp = true }
             }
-            if !flushed {
-                trackpad.flushPendingTap()
-                flushed = true
-            }
-            if hardwareKeyUp(s, cancelled: cancelled) { keyUp = true }
+            for scan in scans where Self.modifierScans.contains(scan) { _ = hardwareKeyUp(scan, cancelled: cancelled) }
         }
         // A hardware key is "the next key" for armed key bar modifiers too.
         if keyUp && !cancelled { releaseModifiersHandler() }
@@ -1216,7 +1214,6 @@ final class RemoteScreenView: UIView {
 
     private func hardwareKeyDown(_ s: Int) {
         // The key bar already holds this modifier down on the computer.
-        if latchedModifier(s) { return }
         if Self.winScans.contains(s) {
             if pendingWin == nil && !heldKeys.contains(s) {
                 pendingWin = s
@@ -1230,7 +1227,7 @@ final class RemoteScreenView: UIView {
             // Cmd + key arrives as Win + key.
             sendPendingWin()
         }
-        bridge.key(s, down: true)
+        if Self.modifierScans.contains(s) { modifiers?.setHardwareModifier(s, down: true) } else { bridge.key(s, down: true) }
         heldKeys.insert(s)
         if !Self.modifierScans.contains(s) && !Self.toggleScans.contains(s) {
             startKeyRepeat(s)
@@ -1251,14 +1248,14 @@ final class RemoteScreenView: UIView {
             return false
         }
         guard heldKeys.remove(s) != nil else { return false }
-        if !latchedModifier(s) { bridge.key(s, down: false) }
+        if Self.modifierScans.contains(s) { modifiers?.setHardwareModifier(s, down: false) } else { bridge.key(s, down: false) }
         return !Self.modifierScans.contains(s)
     }
 
     private func sendPendingWin() {
         guard let w = pendingWin else { return }
         pendingWin = nil
-        bridge.key(w, down: true)
+        modifiers?.setHardwareModifier(w, down: true)
         heldKeys.insert(w)
     }
 
@@ -1277,9 +1274,7 @@ final class RemoteScreenView: UIView {
         for s in keys {
             bridge.key(s, down: false)
         }
-        for s in mods where !latchedModifier(s) {
-            bridge.key(s, down: false)
-        }
+        modifiers?.releaseHardwareModifiers(Set(mods))
     }
 
     private func startKeyRepeat(_ s: Int) {
@@ -1433,6 +1428,7 @@ extension RemoteScreenView: UIPointerInteractionDelegate {
 struct RemoteScreen: UIViewRepresentable {
     @ObservedObject var model: AppModel
     let controller: ScreenController
+    let modifiers: KeyModifiers
     let active: Bool
     let topCoveredInset: CGFloat
     let keyboardFrame: CGRect?
@@ -1443,6 +1439,7 @@ struct RemoteScreen: UIViewRepresentable {
 
     func makeUIView(context: Context) -> RemoteScreenView {
         let v = RemoteScreenView(video: RcBridge.shared.video, model: model)
+        v.modifiers = modifiers
         v.controller = controller
         v.isActive = active
         controller.view = v
@@ -1474,7 +1471,6 @@ struct RemoteScreen: UIViewRepresentable {
         v.cursorMetaKind = model.cursorMetaKind
         v.cursorVisible = model.cursorVisible
         v.touchMode = model.touchMode
-        v.currentDisplayIsVirtual = model.currentDisplayIsVirtual
         if v.cursorGlyph?.image !== model.cursor?.image {
             v.cursorGlyph = model.cursor
         }

@@ -89,3 +89,60 @@ struct ModifierLatch {
         return held.map { KeyEvent(scan: $0, down: false) }
     }
 }
+
+/// A scan code stays down on the host until neither the key bar nor the hardware keyboard
+/// owns it. Only an unowned scan is available for a synchronous shortcut chord to borrow.
+struct ModifierOwnership {
+    private(set) var latch = ModifierLatch()
+    private var hardwareHeld: Set<Int> = []
+
+    func isHeld(_ scan: Int) -> Bool { latch.state(scan) != .off || hardwareHeld.contains(scan) }
+
+    mutating func toggle(_ scan: Int, nowMs: Int64) -> [ModifierLatch.KeyEvent] {
+        let events = latch.toggle(scan, nowMs: nowMs)
+        return unshared(events)
+    }
+
+    mutating func lock(_ scan: Int) -> [ModifierLatch.KeyEvent] {
+        let events = latch.lock(scan)
+        return unshared(events)
+    }
+
+    mutating func releaseArmed() -> [ModifierLatch.KeyEvent] {
+        let events = latch.releaseArmed()
+        return unshared(events)
+    }
+
+    /// Closing the key bar releases its latches, not keys still held on the keyboard.
+    mutating func releaseAll() -> [ModifierLatch.KeyEvent] {
+        let events = latch.releaseAll()
+        return unshared(events)
+    }
+
+    mutating func setHardwareModifier(_ scan: Int, down: Bool) -> [ModifierLatch.KeyEvent] {
+        let wasHeld = isHeld(scan)
+        if down {
+            hardwareHeld.insert(scan)
+        } else {
+            hardwareHeld.remove(scan)
+        }
+        return wasHeld == isHeld(scan) ? [] : [.init(scan: scan, down: down)]
+    }
+
+    mutating func releaseHardwareModifiers(_ scans: Set<Int>) -> [ModifierLatch.KeyEvent] {
+        var events: [ModifierLatch.KeyEvent] = []
+        for scan in hardwareHeld.intersection(scans).sorted() {
+            events += setHardwareModifier(scan, down: false)
+        }
+        return events
+    }
+
+    /// The host has already released everything, so there are no key events to send.
+    mutating func forget() {
+        self = Self()
+    }
+
+    private func unshared(_ events: [ModifierLatch.KeyEvent]) -> [ModifierLatch.KeyEvent] {
+        events.filter { !hardwareHeld.contains($0.scan) }
+    }
+}

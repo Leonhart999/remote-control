@@ -28,27 +28,29 @@ use rc_android::{
 pub struct RcCallbacks {
     pub ctx: *mut c_void,
     pub on_devices_updated: extern "C" fn(ctx: *mut c_void, devices_json: *const c_char),
-    pub on_session_state: extern "C" fn(ctx: *mut c_void, state: *const c_char, message: *const c_char),
+    pub on_session_state: extern "C" fn(ctx: *mut c_void, session_token: u64, state: *const c_char, message: *const c_char),
     pub on_stream_info: extern "C" fn(
         ctx: *mut c_void,
+        session_token: u64,
         width: i32,
         height: i32,
         encoder: *const c_char,
         fps: i32,
         max_kbps: i32,
     ),
-    pub on_monitors: extern "C" fn(ctx: *mut c_void, monitors_json: *const c_char, current_index: i32),
-    pub on_windows: extern "C" fn(ctx: *mut c_void, windows_json: *const c_char),
-    pub on_app_icon: extern "C" fn(ctx: *mut c_void, app_key: *const c_char, png: *const u8, len: usize),
-    pub on_window_thumb: extern "C" fn(ctx: *mut c_void, hwnd: u64, png: *const u8, len: usize),
-    pub on_stats: extern "C" fn(ctx: *mut c_void, fps: i32, kbps: i32, rtt_ms: i32, path_kind: *const c_char),
-    pub on_hint: extern "C" fn(ctx: *mut c_void, code: i32, message: *const c_char),
-    pub on_notice: extern "C" fn(ctx: *mut c_void, message: *const c_char),
+    pub on_monitors: extern "C" fn(ctx: *mut c_void, session_token: u64, monitors_json: *const c_char, current_index: i32),
+    pub on_windows: extern "C" fn(ctx: *mut c_void, session_token: u64, windows_json: *const c_char),
+    pub on_app_icon: extern "C" fn(ctx: *mut c_void, session_token: u64, app_key: *const c_char, png: *const u8, len: usize),
+    pub on_window_thumb: extern "C" fn(ctx: *mut c_void, session_token: u64, hwnd: u64, png: *const u8, len: usize),
+    pub on_stats: extern "C" fn(ctx: *mut c_void, session_token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: *const c_char),
+    pub on_hint: extern "C" fn(ctx: *mut c_void, session_token: u64, code: i32, message: *const c_char),
+    pub on_notice: extern "C" fn(ctx: *mut c_void, session_token: u64, message: *const c_char),
     /// `rgba` is premultiplied RGBA8888, `width * height * 4` bytes. `disp_w` x `disp_h` is the
     /// size the cursor is drawn at on the host (larger than the bitmap on high-DPI monitors);
     /// `hot_x`, `hot_y` are in bitmap pixels.
     pub on_cursor_shape: extern "C" fn(
         ctx: *mut c_void,
+        session_token: u64,
         id: i32,
         width: i32,
         height: i32,
@@ -59,18 +61,19 @@ pub struct RcCallbacks {
         rgba: *const u8,
         len: usize,
     ),
-    pub on_cursor_use: extern "C" fn(ctx: *mut c_void, id: i32),
-    pub on_cursor_hidden: extern "C" fn(ctx: *mut c_void),
-    pub on_cursor_meta: extern "C" fn(ctx: *mut c_void, kind: i32),
-    pub on_cursor_pos: extern "C" fn(ctx: *mut c_void, visible: bool, x: i32, y: i32),
-    pub on_vdriver_status: extern "C" fn(ctx: *mut c_void, status: i32, error: *const c_char),
-    pub on_vdisplay_error: extern "C" fn(ctx: *mut c_void, message: *const c_char),
-    pub on_vdisplay_pref: extern "C" fn(ctx: *mut c_void, pref_json: *const c_char),
-    pub on_audio_state: extern "C" fn(ctx: *mut c_void, audio_json: *const c_char),
-    pub on_route_changed: extern "C" fn(ctx: *mut c_void, relay_only: bool),
+    pub on_cursor_use: extern "C" fn(ctx: *mut c_void, session_token: u64, id: i32),
+    pub on_cursor_hidden: extern "C" fn(ctx: *mut c_void, session_token: u64),
+    pub on_cursor_meta: extern "C" fn(ctx: *mut c_void, session_token: u64, kind: i32),
+    pub on_cursor_pos: extern "C" fn(ctx: *mut c_void, session_token: u64, visible: bool, x: i32, y: i32),
+    pub on_vdriver_status: extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char),
+    pub on_vdisplay_error: extern "C" fn(ctx: *mut c_void, session_token: u64, message: *const c_char),
+    pub on_vdisplay_pref: extern "C" fn(ctx: *mut c_void, session_token: u64, pref_json: *const c_char),
+    pub on_audio_state: extern "C" fn(ctx: *mut c_void, session_token: u64, audio_json: *const c_char),
+    pub on_route_changed: extern "C" fn(ctx: *mut c_void, session_token: u64, relay_only: bool),
     /// `codec`: 0 = H.264, 1 = HEVC. `data` is one Annex B access unit.
     pub on_video_frame: extern "C" fn(
         ctx: *mut c_void,
+        session_token: u64,
         codec: i32,
         key: bool,
         width: i32,
@@ -80,7 +83,7 @@ pub struct RcCallbacks {
         len: usize,
     ),
     pub on_audio_pcm: Option<extern "C" fn(
-        ctx: *mut c_void, sample_rate: u32, channels: u8, pcm: *const i16, frames: usize,
+        ctx: *mut c_void, session_token: u64, sample_rate: u32, channels: u8, pcm: *const i16, frames: usize,
     )>,
 }
 
@@ -115,61 +118,62 @@ impl Callback for CCallback {
         (cb.on_devices_updated)(cb.ctx, j.as_ptr());
     }
 
-    fn on_session_state(&self, state: &str, message: &str) {
+    fn on_session_state(&self, session_token: u64, state: &str, message: &str) {
         let cb = self.current();
         let (s, m) = (cs(state), cs(message));
-        (cb.on_session_state)(cb.ctx, s.as_ptr(), m.as_ptr());
+        (cb.on_session_state)(cb.ctx, session_token, s.as_ptr(), m.as_ptr());
     }
 
-    fn on_stream_info(&self, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
+    fn on_stream_info(&self, session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
         let cb = self.current();
         let e = cs(encoder);
-        (cb.on_stream_info)(cb.ctx, width, height, e.as_ptr(), fps, max_kbps);
+        (cb.on_stream_info)(cb.ctx, session_token, width, height, e.as_ptr(), fps, max_kbps);
     }
 
-    fn on_monitors(&self, monitors_json: &str, current_index: i32) {
+    fn on_monitors(&self, session_token: u64, monitors_json: &str, current_index: i32) {
         let cb = self.current();
         let j = cs(monitors_json);
-        (cb.on_monitors)(cb.ctx, j.as_ptr(), current_index);
+        (cb.on_monitors)(cb.ctx, session_token, j.as_ptr(), current_index);
     }
 
-    fn on_windows(&self, windows_json: &str) {
+    fn on_windows(&self, session_token: u64, windows_json: &str) {
         let cb = self.current();
         let j = cs(windows_json);
-        (cb.on_windows)(cb.ctx, j.as_ptr());
+        (cb.on_windows)(cb.ctx, session_token, j.as_ptr());
     }
 
-    fn on_app_icon(&self, app_key: &str, png: &[u8]) {
+    fn on_app_icon(&self, session_token: u64, app_key: &str, png: &[u8]) {
         let cb = self.current();
         let k = cs(app_key);
-        (cb.on_app_icon)(cb.ctx, k.as_ptr(), png.as_ptr(), png.len());
+        (cb.on_app_icon)(cb.ctx, session_token, k.as_ptr(), png.as_ptr(), png.len());
     }
 
-    fn on_window_thumb(&self, hwnd: u64, png: &[u8]) {
+    fn on_window_thumb(&self, session_token: u64, hwnd: u64, png: &[u8]) {
         let cb = self.current();
-        (cb.on_window_thumb)(cb.ctx, hwnd, png.as_ptr(), png.len());
+        (cb.on_window_thumb)(cb.ctx, session_token, hwnd, png.as_ptr(), png.len());
     }
 
-    fn on_stats(&self, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
+    fn on_stats(&self, session_token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
         let cb = self.current();
         let p = cs(path_kind);
-        (cb.on_stats)(cb.ctx, fps, kbps, rtt_ms, p.as_ptr());
+        (cb.on_stats)(cb.ctx, session_token, fps, kbps, rtt_ms, p.as_ptr());
     }
 
-    fn on_hint(&self, code: i32, message: &str) {
+    fn on_hint(&self, session_token: u64, code: i32, message: &str) {
         let cb = self.current();
         let m = cs(message);
-        (cb.on_hint)(cb.ctx, code, m.as_ptr());
+        (cb.on_hint)(cb.ctx, session_token, code, m.as_ptr());
     }
 
-    fn on_notice(&self, message: &str) {
+    fn on_notice(&self, session_token: u64, message: &str) {
         let cb = self.current();
         let m = cs(message);
-        (cb.on_notice)(cb.ctx, m.as_ptr());
+        (cb.on_notice)(cb.ctx, session_token, m.as_ptr());
     }
 
     fn on_cursor_shape(
         &self,
+        session_token: u64,
         id: i32,
         width: i32,
         height: i32,
@@ -182,6 +186,7 @@ impl Callback for CCallback {
         let cb = self.current();
         (cb.on_cursor_shape)(
             cb.ctx,
+            session_token,
             id,
             width,
             height,
@@ -194,61 +199,61 @@ impl Callback for CCallback {
         );
     }
 
-    fn on_cursor_use(&self, id: i32) {
+    fn on_cursor_use(&self, session_token: u64, id: i32) {
         let cb = self.current();
-        (cb.on_cursor_use)(cb.ctx, id);
+        (cb.on_cursor_use)(cb.ctx, session_token, id);
     }
 
-    fn on_cursor_hidden(&self) {
+    fn on_cursor_hidden(&self, session_token: u64) {
         let cb = self.current();
-        (cb.on_cursor_hidden)(cb.ctx);
+        (cb.on_cursor_hidden)(cb.ctx, session_token);
     }
 
-    fn on_cursor_meta(&self, kind: i32) {
+    fn on_cursor_meta(&self, session_token: u64, kind: i32) {
         let cb = self.current();
-        (cb.on_cursor_meta)(cb.ctx, kind);
+        (cb.on_cursor_meta)(cb.ctx, session_token, kind);
     }
 
-    fn on_cursor_pos(&self, visible: bool, x: i32, y: i32) {
+    fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32) {
         let cb = self.current();
-        (cb.on_cursor_pos)(cb.ctx, visible, x, y);
+        (cb.on_cursor_pos)(cb.ctx, session_token, visible, x, y);
     }
 
-    fn on_vdriver_status(&self, status: i32, error: &str) {
+    fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str) {
         let cb = self.current();
         let e = cs(error);
-        (cb.on_vdriver_status)(cb.ctx, status, e.as_ptr());
+        (cb.on_vdriver_status)(cb.ctx, session_token, status, e.as_ptr());
     }
 
-    fn on_vdisplay_error(&self, message: &str) {
+    fn on_vdisplay_error(&self, session_token: u64, message: &str) {
         let cb = self.current();
         let m = cs(message);
-        (cb.on_vdisplay_error)(cb.ctx, m.as_ptr());
+        (cb.on_vdisplay_error)(cb.ctx, session_token, m.as_ptr());
     }
 
-    fn on_vdisplay_pref(&self, pref_json: &str) {
+    fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str) {
         let cb = self.current();
         let j = cs(pref_json);
-        (cb.on_vdisplay_pref)(cb.ctx, j.as_ptr());
+        (cb.on_vdisplay_pref)(cb.ctx, session_token, j.as_ptr());
     }
 
-    fn on_audio_state(&self, audio_json: &str) {
+    fn on_audio_state(&self, session_token: u64, audio_json: &str) {
         let cb = self.current();
         let j = cs(audio_json);
-        (cb.on_audio_state)(cb.ctx, j.as_ptr());
+        (cb.on_audio_state)(cb.ctx, session_token, j.as_ptr());
     }
 
-    fn on_route_changed(&self, relay_only: bool) {
+    fn on_route_changed(&self, session_token: u64, relay_only: bool) {
         let cb = self.current();
-        (cb.on_route_changed)(cb.ctx, relay_only);
+        (cb.on_route_changed)(cb.ctx, session_token, relay_only);
     }
 
-    fn on_video_frame(&self, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]) {
+    fn on_video_frame(&self, session_token: u64, codec: i32, key: bool, width: i32, height: i32, host_us: i64, data: &[u8]) {
         let cb = self.current();
-        (cb.on_video_frame)(cb.ctx, codec, key, width, height, host_us, data.as_ptr(), data.len());
+        (cb.on_video_frame)(cb.ctx, session_token, codec, key, width, height, host_us, data.as_ptr(), data.len());
     }
 
-    fn on_audio_pcm(&self, sample_rate: i32, channels: i32, pcm16: &[u8]) {
+    fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
         let cb = self.current();
         let Some(callback) = cb.on_audio_pcm else { return };
         let channels = match channels {
@@ -265,15 +270,20 @@ impl Callback for CCallback {
             .chunks_exact(2)
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
-        callback(cb.ctx, sample_rate, channels, pcm.as_ptr(), pcm16.len() / bytes_per_frame);
+        callback(cb.ctx, session_token, sample_rate, channels, pcm.as_ptr(), pcm16.len() / bytes_per_frame);
     }
 }
 
 type EngineState = (Arc<Engine>, Arc<CCallback>);
 static ENGINE: OnceLock<Mutex<Option<EngineState>>> = OnceLock::new();
+static INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn engine_slot() -> &'static Mutex<Option<EngineState>> {
     ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn init_lock() -> &'static Mutex<()> {
+    INIT_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn get_engine() -> Option<Arc<Engine>> {
@@ -344,17 +354,24 @@ pub unsafe extern "C" fn rc_init(
     ffi(|| out("Engine initialization panicked"), || {
         let dir = PathBuf::from(unsafe { rstr(files_dir) });
         let name = unsafe { rstr(device_name) };
-        let mut slot = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((eng, cb)) = slot.clone() {
-            drop(slot);
+        let _init_guard = init_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let existing = engine_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((eng, cb)) = existing {
+            drop(_init_guard);
             cb.replace(callbacks);
             eng.refresh_devices();
             return out("");
         }
         let cb = Arc::new(CCallback(RwLock::new(callbacks)));
-        match Engine::start_with_audio_allowed(dir, name, cb.clone(), false) {
-            Ok(eng) => {
-                *slot = Some((Arc::new(eng), cb));
+        match Engine::start_deferred(dir, name, cb.clone(), false) {
+            Ok((eng, notices)) => {
+                let eng = Arc::new(eng);
+                *engine_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((eng.clone(), cb));
+                drop(_init_guard);
+                for msg in notices {
+                    eng.emit_notice(&msg);
+                }
+                eng.refresh_devices();
                 out("")
             }
             Err(e) => out(&format!("{e:#}")),
@@ -558,13 +575,14 @@ pub unsafe extern "C" fn rc_connect(
     screen_h: i32,
     screen_hz: i32,
     watch_windows: u8,
+    session_token: u64,
 ) -> *mut c_char {
     ffi(|| out("Engine connection panicked"), || {
         let id = unsafe { rstr(id_hex) };
         let res = match get_engine() {
-            Some(eng) => eng.connect_with_watch_windows(
+            Some(eng) => eng.connect_with_watch_windows_token(
                 &id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only,
-                u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows,
+                u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows, session_token,
             ),
             None => Err(anyhow::anyhow!("引擎尚未初始化")),
         };
@@ -894,5 +912,79 @@ mod tests {
             "Remote Control iOS 网络检测报告 (v0.4.0)\n结论: 网络正在切换\n详情: Wi-Fi · Android 中继"
         );
         assert_eq!(updated.summary, "网络正在切换");
+    }
+
+    #[test]
+    fn rc_init_allows_reentrant_scan_in_initial_devices_callback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static CALLBACK_RAN: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn on_devices_updated(_ctx: *mut c_void, _json: *const c_char) {
+            CALLBACK_RAN.store(true, Ordering::SeqCst);
+            rc_trigger_scan();
+        }
+        extern "C" fn on_session_state(_ctx: *mut c_void, _token: u64, _s: *const c_char, _m: *const c_char) {}
+        extern "C" fn on_stream_info(_ctx: *mut c_void, _token: u64, _w: i32, _h: i32, _e: *const c_char, _fps: i32, _k: i32) {}
+        extern "C" fn on_monitors(_ctx: *mut c_void, _token: u64, _j: *const c_char, _c: i32) {}
+        extern "C" fn on_windows(_ctx: *mut c_void, _token: u64, _j: *const c_char) {}
+        extern "C" fn on_app_icon(_ctx: *mut c_void, _token: u64, _k: *const c_char, _p: *const u8, _l: usize) {}
+        extern "C" fn on_window_thumb(_ctx: *mut c_void, _token: u64, _h: u64, _p: *const u8, _l: usize) {}
+        extern "C" fn on_stats(_ctx: *mut c_void, _token: u64, _f: i32, _k: i32, _r: i32, _p: *const c_char) {}
+        extern "C" fn on_hint(_ctx: *mut c_void, _token: u64, _c: i32, _m: *const c_char) {}
+        extern "C" fn on_notice(_ctx: *mut c_void, _token: u64, _m: *const c_char) {}
+        extern "C" fn on_cursor_shape(_ctx: *mut c_void, _token: u64, _i: i32, _w: i32, _h: i32, _dw: i32, _dh: i32, _hx: i32, _hy: i32, _r: *const u8, _l: usize) {}
+        extern "C" fn on_cursor_use(_ctx: *mut c_void, _token: u64, _i: i32) {}
+        extern "C" fn on_cursor_hidden(_ctx: *mut c_void, _token: u64) {}
+        extern "C" fn on_cursor_meta(_ctx: *mut c_void, _token: u64, _k: i32) {}
+        extern "C" fn on_cursor_pos(_ctx: *mut c_void, _token: u64, _v: bool, _x: i32, _y: i32) {}
+        extern "C" fn on_vdriver_status(_ctx: *mut c_void, _token: u64, _s: i32, _e: *const c_char) {}
+        extern "C" fn on_vdisplay_error(_ctx: *mut c_void, _token: u64, _m: *const c_char) {}
+        extern "C" fn on_vdisplay_pref(_ctx: *mut c_void, _token: u64, _p: *const c_char) {}
+        extern "C" fn on_audio_state(_ctx: *mut c_void, _token: u64, _a: *const c_char) {}
+        extern "C" fn on_route_changed(_ctx: *mut c_void, _token: u64, _r: bool) {}
+        extern "C" fn on_video_frame(_ctx: *mut c_void, _token: u64, _c: i32, _k: bool, _w: i32, _h: i32, _u: i64, _d: *const u8, _l: usize) {}
+
+        let dir = std::env::temp_dir().join(format!("rc-ios-init-reentrant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let name_c = CString::new("TestiPad").unwrap();
+        let cbs = RcCallbacks {
+            ctx: std::ptr::null_mut(),
+            on_devices_updated,
+            on_session_state,
+            on_stream_info,
+            on_monitors,
+            on_windows,
+            on_app_icon,
+            on_window_thumb,
+            on_stats,
+            on_hint,
+            on_notice,
+            on_cursor_shape,
+            on_cursor_use,
+            on_cursor_hidden,
+            on_cursor_meta,
+            on_cursor_pos,
+            on_vdriver_status,
+            on_vdisplay_error,
+            on_vdisplay_pref,
+            on_audio_state,
+            on_route_changed,
+            on_video_frame,
+            on_audio_pcm: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let err_ptr = unsafe { rc_init(dir_c.as_ptr(), name_c.as_ptr(), cbs) };
+            let err = unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy().into_owned();
+            unsafe { rc_string_free(err_ptr) };
+            let _ = tx.send(err);
+        });
+        let err = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("rc_init timed out on reentrant scan");
+        assert!(err.is_empty(), "unexpected init error: {err}");
+        assert!(CALLBACK_RAN.load(Ordering::SeqCst));
+        assert!(get_engine().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

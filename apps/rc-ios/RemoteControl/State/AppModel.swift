@@ -1,3 +1,4 @@
+import Combine
 import Network
 import SwiftUI
 import UIKit
@@ -45,13 +46,14 @@ final class AppModel: ObservableObject {
     @Published var ownRelays: [OwnRelay] = []
     @Published var devices: [DeviceItem] = []
     @Published var activeDevice: DeviceItem?
+    @Published private var sessionDrafts: [String: String] = [:]
     @Published var phase: SessionPhase = .idle
     @Published var sessionMessage = ""
     @Published var streamSize = CGSize(width: 1920, height: 1080)
     @Published var encoder = ""
     let telemetry = SessionTelemetry()
     @Published var monitors: [MonitorInfo] = []
-    @Published var currentMonitor = 0
+    @Published private(set) var currentMonitor = 0
     private var streamWindowList: [RunningWindowItem] = []
     @Published private(set) var hubWindows: [RunningWindowItem] = []
     @Published var appIcons: [String: UIImage] = [:]
@@ -96,7 +98,18 @@ final class AppModel: ObservableObject {
     private let audioPlayer = AudioPlayer()
     private var playingAudio = false
     private let volumeCommands = AudioVolumeCommands()
-    private var sessionGeneration = 0
+    private var localAudioVolume = LocalAudioVolume()
+    @Published private var monitorSwitch = MonitorSwitchGate()
+    private var monitorSwitchTimeout: DispatchWorkItem?
+    private var hasReportedMonitors = false
+    private var sessionGeneration: UInt64 = 0
+    func matchesSessionToken(_ token: UInt64) -> Bool { token != 0 && token == sessionGeneration && sessionIsAlive && inSession }
+
+    func draftBinding(for id: String) -> Binding<String> {
+        Binding(get: { self.activeDevice?.id == id ? self.sessionDrafts[id] ?? "" : "" }, set: { text in
+            if self.activeDevice?.id == id { self.sessionDrafts[id] = text }
+        })
+    }
 
     private var preferredTouchMode: TouchMode = .trackpad
     private var controllerSpec = VirtualDisplaySpec()
@@ -109,7 +122,8 @@ final class AppModel: ObservableObject {
     private var cursorOrder: [Int] = []
     private static let cursorCacheSize = 256
     private var currentCursorId = 0
-    private var started = false
+    private enum InitState { case idle, starting, ready, failed }
+    private var initState: InitState = .idle
     private var toastWork: DispatchWorkItem?
     private let io = DispatchQueue(label: "rc.io", qos: .userInitiated)
     /// The network check blocks for seconds; it must never hold up input on `io`.
@@ -147,11 +161,22 @@ final class AppModel: ObservableObject {
             mbpsPreset: defaults.integer(forKey: "quality_mbps")
         ).sanitized()
         bridge.model = self
-        bridge.setAudioPCMHandler { [weak self] rate, channels, samples in
-            self?.audioPlayer.enqueue(sampleRate: rate, channels: channels, samples: samples)
+        audioPlayer.onMediaServicesReset = { [weak self] in
+            guard let self, self.playingAudio else { return }
+            self.setAudioEnabled(false)
+            self.showToast("系统音频服务已重置，可在声音选项中重新开启播放")
         }
-        bridge.video.onFirstFrame = { [weak self] in self?.hasFirstFrame = true }
-        bridge.video.onSizeChange = { [weak self] size in self?.streamSize = size }
+        bridge.setAudioPCMHandler { [weak self] token, rate, channels, samples in
+            self?.audioPlayer.enqueue(sampleRate: rate, channels: channels, samples: samples, sessionToken: token)
+        }
+        bridge.video.onFirstFrame = { [weak self] in
+            guard let self, self.sessionIsAlive, !self.monitorSwitch.isPending, !self.hasNoDisplay, !(self.hasReportedMonitors && self.monitors.isEmpty) else { return }
+            self.hasFirstFrame = true
+        }
+        bridge.video.onSizeChange = { [weak self] size in
+            guard let self, !self.monitorSwitch.isPending else { return }
+            self.streamSize = size
+        }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
     }
@@ -181,25 +206,32 @@ final class AppModel: ObservableObject {
 
     @MainActor
     func start() {
-        if started {
+        switch initState {
+        case .ready:
             refreshLan()
             return
+        case .starting:
+            return
+        case .idle, .failed:
+            initState = .starting
         }
-        started = true
         networkMonitor.start()
         let dir = Self.filesDir()
         let name = deviceName
         let audioOptIn = audioEnabled
         let lan = refreshLanSnapshot()
         io.async {
-            if let err = self.bridge.start(filesDir: dir, deviceName: name) {
-                DispatchQueue.main.async { self.initError = err }
-                return
+            let error = self.bridge.start(filesDir: dir, deviceName: name)
+            if error == nil {
+                self.bridge.setLocalSubnets(lan.subnets)
+                self.bridge.setLanTargets(lan.csv)
+                self.bridge.triggerScan()
+                self.bridge.setAudioEnabled(audioOptIn)
             }
-            self.bridge.setLocalSubnets(lan.subnets)
-            self.bridge.setLanTargets(lan.csv)
-            self.bridge.triggerScan()
-            self.bridge.setAudioEnabled(audioOptIn)
+            DispatchQueue.main.async {
+                self.initState = error == nil ? .ready : .failed
+                self.initError = error
+            }
         }
     }
 
@@ -233,6 +265,10 @@ final class AppModel: ObservableObject {
 
     @MainActor
     func refreshLan() {
+        guard initState == .ready else {
+            start()
+            return
+        }
         let lan = refreshLanSnapshot()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
@@ -286,14 +322,16 @@ final class AppModel: ObservableObject {
         if inSession && sessionIsAlive && away > Self.backgroundLimit {
             endSessionAfterBackground()
         }
+        if initState == .idle || initState == .failed { start() }
         let lan = refreshLanSnapshot()
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
             self.bridge.onForeground()
         }
-        if inSession && sessionIsAlive && wasBackground { awaitNewPicture() }
+        if inSession && sessionIsAlive && wasBackground && !monitorSwitch.isPending { awaitNewPicture() }
         syncAudioPlayback()
+        if playingAudio { audioPlayer.retryPlaybackIfNeeded() }
     }
 
     /// Dialing, waiting for consent, live or paused: the engine still has the session.
@@ -471,8 +509,13 @@ final class AppModel: ObservableObject {
     func connect(_ device: DeviceItem) {
         sessionGeneration += 1
         let generation = sessionGeneration
+        if device.id != activeDevice?.id { sessionDrafts.removeAll() }
+        resetMonitorSwitch()
+        hasReportedMonitors = false
+        localAudioVolume = LocalAudioVolume()
         volumeCommands.cancelAll()
-        bridge.video.reset()
+        bridge.video.reset(sessionToken: generation)
+        audioPlayer.reset(sessionToken: generation)
         layer = .hub
         activeDevice = device
         phase = .connecting
@@ -507,7 +550,7 @@ final class AppModel: ObservableObject {
             if let err = self.bridge.connect(
                 id: device.id, fitW: 3840, fitH: 2160, fps: 60, relayOnly: relay,
                 screenW: spec.width, screenH: spec.height, screenHz: spec.hz,
-                watchWindows: WindowWatchMode.full.rawValue
+                watchWindows: WindowWatchMode.full.rawValue, sessionToken: generation
             ) {
                 DispatchQueue.main.async {
                     guard self.sessionGeneration == generation else { return }
@@ -538,8 +581,12 @@ final class AppModel: ObservableObject {
     /// Ends the session and goes back to the devices list.
     func disconnect() {
         sessionGeneration += 1
+        sessionDrafts.removeAll()
+        localAudioVolume = LocalAudioVolume()
+        resetMonitorSwitch()
         volumeCommands.cancelAll()
-        bridge.video.reset()
+        audioPlayer.reset(sessionToken: 0)
+        bridge.video.reset(sessionToken: 0)
         io.async {
             self.bridge.releaseAll()
             self.bridge.disconnect()
@@ -597,25 +644,51 @@ final class AppModel: ObservableObject {
     func focusWindow(_ window: RunningWindowItem) {
         guard layer == .hub, phase == .connected else { return }
         let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
-        if monitors.contains(where: { $0.index == window.monitor }) {
-            if window.monitor != currentMonitor { awaitNewPicture() }
-            currentMonitor = window.monitor
+        guard !monitorSwitch.isPending else { return }
+        if let target = monitors.first(where: { $0.index == window.monitor }), target.index != currentMonitor {
+            beginMonitorSwitch(to: target)
         }
         activeWindow = window
         if alreadyPreviewing { layer = .fullscreen }
         io.async {
             self.bridge.focusWindow(window.hwnd)
-            if alreadyPreviewing { self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
+            if alreadyPreviewing { self.bridge.setWatchWindows(WindowWatchMode.list.rawValue) }
         }
         syncHostQuality()
     }
 
     func selectMonitor(_ index: Int) {
-        guard phase == .connected, monitors.contains(where: { $0.index == index }) else { return }
-        if index != currentMonitor { awaitNewPicture() }
-        currentMonitor = index
+        guard phase == .connected, !monitorSwitch.isPending, let target = monitors.first(where: { $0.index == index }) else { return }
+        if index != currentMonitor { beginMonitorSwitch(to: target) }
+        let stopWatching = layer == .fullscreen && activeWindow != nil
         activeWindow = nil
-        io.async { self.bridge.selectMonitor(index) }
+        io.async {
+            self.bridge.selectMonitor(index)
+            if stopWatching { self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
+        }
+    }
+
+    private func resetMonitorSwitch() {
+        monitorSwitchTimeout?.cancel()
+        monitorSwitchTimeout = nil
+        monitorSwitch.reset()
+    }
+
+    private func beginMonitorSwitch(to target: MonitorInfo) {
+        releaseAllInput()
+        onPictureChange()
+        monitorSwitch.request(target)
+        hasFirstFrame = false
+        hostCursor.update(nil)
+        bridge.video.reset()
+        let generation = sessionGeneration
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.matchesSessionToken(generation), self.monitorSwitch.isPending else { return }
+            self.io.async { self.bridge.disconnect() }
+            self.onSessionState("disconnected", "电脑未确认显示器切换，请重新连接")
+        }
+        monitorSwitchTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
     }
 
     func setTouchMode(_ mode: TouchMode) { setDefaultTouchMode(mode) }
@@ -644,20 +717,15 @@ final class AppModel: ObservableObject {
 
     func toggleStreamAudio() {
         guard phase == .connected, audioEnabled else { return }
-        volumeCommands.cancel(.local)
-        var next = audio
-        next.enabled.toggle()
-        if next.enabled && next.volume == 0 { next.volume = next.lastNonzeroVol }
-        updateAudio(next)
-        io.async { self.bridge.toggleAudioEnabled() }
+        setAudioVolume(audio.isAudible ? 0 : audio.lastNonzeroVol, commit: true)
     }
 
     func setAudioVolume(_ volume: Int, commit: Bool) {
         guard phase == .connected, audioEnabled else { return }
-        var next = audio
-        next.applyLocalVolume(volume)
+        let level = SessionAudioState.clampVolume(volume)
+        let next = localAudioVolume.set(level, commit: commit, in: audio)
         updateAudio(next)
-        volumeCommands.update(next.volume, for: .local, commit: commit) { [weak self] value, commit in
+        volumeCommands.update(level, for: .local, commit: commit) { [weak self] value, commit in
             guard let self else { return }
             self.io.async { self.bridge.setAudioVolume(value, commit: commit) }
         }
@@ -860,7 +928,7 @@ final class AppModel: ObservableObject {
     // computer in the order they were made: a modifier release cannot land after the next click.
 
     /// Keyboard and pointer actions can only target a decoded frame for a live display.
-    var canSendSessionInput: Bool { layer == .fullscreen && phase == .connected && hasFirstFrame && hintCode == 0 }
+    var canSendSessionInput: Bool { layer == .fullscreen && phase == .connected && !monitorSwitch.isPending && hasFirstFrame && hintCode == 0 && !(hasReportedMonitors && monitors.isEmpty) }
 
     func tapKey(_ scan: Int) {
         guard canSendSessionInput else { return }
@@ -974,6 +1042,7 @@ final class AppModel: ObservableObject {
             hostCursor.update(nil)
         }
         if redialing {
+            resetMonitorSwitch()
             // A redial opens a new control stream. Wait for its picture (or a fresh headless hint).
             awaitNewPicture()
             hintCode = 0
@@ -981,11 +1050,15 @@ final class AppModel: ObservableObject {
             if createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
             autoDisplayPromptHandled = false
         }
+        if previous == .paused && p == .connected { awaitNewPicture() }
         phase = p
         if !(previous == .disconnected && p == .disconnected && message.isEmpty) {
             sessionMessage = Self.forThisDevice(message)
         }
         if p == .disconnected || p == .error {
+            resetMonitorSwitch()
+            audioPlayer.reset(sessionToken: 0)
+            bridge.video.reset(sessionToken: 0)
             volumeCommands.cancelAll()
             if layer == .fullscreen {
                 hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
@@ -1019,6 +1092,8 @@ final class AppModel: ObservableObject {
     }
 
     func onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
+        guard sessionIsAlive, !monitorSwitch.isPending else { return }
+        if !hasFirstFrame && hintCode == 0 { bridge.video.noteStreamInfo() }
         self.encoder = encoder
         // Once video is live the decoder reports the real picture size; before that, use this.
         if !hasFirstFrame, width > 0, height > 0 {
@@ -1029,12 +1104,15 @@ final class AppModel: ObservableObject {
     func onMonitors(_ json: String, current: Int) {
         guard sessionIsAlive, let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
         let previous = monitors.first { $0.index == currentMonitor }
-        let selected = list.first(where: { $0.index == current }) ?? list.first
-        if let previous, let selected,
-           selected.displayID != previous.displayID || selected.index != previous.index ||
-           selected.width != previous.width || selected.height != previous.height ||
-           selected.rotation != previous.rotation || selected.x != previous.x || selected.y != previous.y {
-            // A host-initiated switch (including virtual display creation/closure) changes input coordinates.
+        let selected = list.first(where: { $0.index == current })
+        let hadMonitors = !monitors.isEmpty
+        let confirmed = monitorSwitch.confirm(selected)
+        let captureChanged = hasReportedMonitors && (selected?.id != previous?.id || selected?.width != previous?.width || selected?.height != previous?.height || selected?.rotation != previous?.rotation || selected?.x != previous?.x || selected?.y != previous?.y)
+        hasReportedMonitors = true
+        if confirmed { resetMonitorSwitch() }
+        if selected == nil {
+            if hadMonitors || hasFirstFrame { awaitNewPicture() }
+        } else if !monitorSwitch.isPending && (confirmed || captureChanged) {
             awaitNewPicture()
         }
         if monitors != list { monitors = list }
@@ -1056,6 +1134,9 @@ final class AppModel: ObservableObject {
         if let cur = activeWindow {
             let fresh = list.first { $0.hwnd == cur.hwnd }
             if fresh != cur { activeWindow = fresh }
+            if fresh == nil && layer == .fullscreen {
+                io.async { self.bridge.focusWindow(0); self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
+            }
         }
     }
 
@@ -1098,7 +1179,7 @@ final class AppModel: ObservableObject {
     func onAudioState(_ json: String) {
         guard sessionIsAlive,
               let next = try? JSONDecoder().decode(SessionAudioState.self, from: Data(json.utf8)) else { return }
-        updateAudio(next)
+        updateAudio(localAudioVolume.merge(next, with: audio))
     }
 
     func onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
@@ -1111,6 +1192,7 @@ final class AppModel: ObservableObject {
             releaseAllInput()
             onPictureChange()
         }
+        if hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode) { awaitNewPicture() }
         hintCode = code
         hintMessage = Self.forThisDevice(message)
         if code != Self.noDisplayHintCode {

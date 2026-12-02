@@ -4,32 +4,34 @@ import OSLog
 
 /// Plays interleaved PCM16 from the engine's audio worker without building up speaker latency.
 final class AudioPlayer {
+    var onMediaServicesReset: (() -> Void)?
+
     private let queue = DispatchQueue(label: "rc.audio", qos: .userInteractive)
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private let log = Logger(subsystem: "com.rc.ios", category: "audio")
     private var observers: [NSObjectProtocol] = []
+    private var engineConfigObserver: NSObjectProtocol?
 
     // Called from the native callback, the audio queue, and the session lifecycle.
     private let admissionLock = NSLock()
     private var acceptingPackets = false
+    private var activeSessionToken: UInt64 = 0
     private var generation: UInt64 = 0
     private var budget = AudioQueueBudget()
 
     // Audio queue only.
     private var activeSession = false
     private var interrupted = false
+    private var mediaServicesResetPending = false
     private var format: AVAudioFormat?
     private var reportedRate = 0
     private var didLogStartFailure = false
 
     init() {
         engine.attach(player)
+        observeEngineConfigurationChange()
         let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) {
-            [weak self] _ in
-            self?.queue.async { [weak self] in self?.resetForConfigurationChange() }
-        })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) {
             [weak self] _ in
             self?.queue.async { [weak self] in self?.reportDeviceRate() }
@@ -40,19 +42,70 @@ final class AudioPlayer {
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             self?.queue.async { [weak self] in self?.handleInterruption(type) }
         })
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) {
+            [weak self] _ in
+            self?.queue.async { [weak self] in self?.handleMediaServicesReset() }
+        })
     }
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
+        if let engineConfigObserver {
+            NotificationCenter.default.removeObserver(engineConfigObserver)
+        }
+    }
+
+    private func observeEngineConfigurationChange() {
+        if let engineConfigObserver {
+            NotificationCenter.default.removeObserver(engineConfigObserver)
+        }
+        let targetEngine = engine
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: targetEngine, queue: nil
+        ) { [weak self] notification in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, notification.object as AnyObject? === self.engine else { return }
+                self.resetForConfigurationChange()
+            }
+        }
+    }
+
+    func reset(sessionToken: UInt64) {
+        admissionLock.lock()
+        activeSessionToken = sessionToken
+        generation &+= 1
+        let epoch = generation
+        budget = AudioQueueBudget()
+        admissionLock.unlock()
+        queue.async {
+            guard self.currentEpoch() == epoch else { return }
+            self.player.stop()
+        }
     }
 
     /// Starts playback (idempotent). The first packet, not a full preroll, starts the node.
     func start() {
         admissionLock.lock()
-        defer { admissionLock.unlock() }
-        guard !acceptingPackets else { return }
+        let wasAccepting = acceptingPackets
         acceptingPackets = true
-        queue.async { self.activateSessionIfNeeded() }
+        admissionLock.unlock()
+        queue.async {
+            // An explicit start clears the media-services reset gate so the new engine can activate.
+            self.mediaServicesResetPending = false
+            if !wasAccepting || (!self.activeSession && self.interrupted) {
+                self.activateSessionIfNeeded(allowInterruptionRecovery: true)
+            }
+        }
+    }
+
+    /// Retries activation when returning to the foreground if iOS never delivered an `.ended` notice.
+    func retryPlaybackIfNeeded() {
+        guard wantsPlayback else { return }
+        queue.async {
+            guard !self.activeSession, !self.mediaServicesResetPending else { return }
+            self.activateSessionIfNeeded(allowInterruptionRecovery: true)
+        }
     }
 
     /// Stops playback and drops queued audio (idempotent).
@@ -68,14 +121,14 @@ final class AudioPlayer {
 
     /// Reserve before copying or posting work to the audio queue. Otherwise a blocked output
     /// could leave an unbounded backlog of copied samples outside the player node.
-    func enqueue(sampleRate: UInt32, channels: UInt8, samples: UnsafeBufferPointer<Int16>) {
+    func enqueue(sampleRate: UInt32, channels: UInt8, samples: UnsafeBufferPointer<Int16>, sessionToken: UInt64 = 0) {
         let ch = Int(channels)
         guard (1...2).contains(ch), sampleRate > 0, samples.count >= ch,
               samples.count.isMultiple(of: ch) else { return }
         let frames = samples.count / ch
         let durationMs = Double(frames) * 1_000 / Double(sampleRate)
         admissionLock.lock()
-        guard acceptingPackets, budget.admit(durationMs) else {
+        guard acceptingPackets, sessionToken == activeSessionToken, budget.admit(durationMs) else {
             admissionLock.unlock()
             return
         }
@@ -88,8 +141,9 @@ final class AudioPlayer {
         }
     }
 
-    private func activateSessionIfNeeded() {
-        guard !activeSession, !interrupted, wantsPlayback else { return }
+    private func activateSessionIfNeeded(allowInterruptionRecovery: Bool = false) {
+        guard !activeSession, !mediaServicesResetPending, wantsPlayback else { return }
+        guard !interrupted || allowInterruptionRecovery else { return }
         let session = AVAudioSession.sharedInstance()
         do {
             // Remote sound should not stop the user's other audio. Prefer a short I/O cycle;
@@ -97,6 +151,7 @@ final class AudioPlayer {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try? session.setPreferredIOBufferDuration(0.01)
             try session.setActive(true)
+            interrupted = false
             activeSession = true
             reportDeviceRate()
         } catch {
@@ -152,10 +207,43 @@ final class AudioPlayer {
         }
     }
 
+    /// Apple invalidates existing audio objects on media services reset; build a fresh graph
+    /// and pause playback until an explicit user action re-enables sound.
+    private func handleMediaServicesReset() {
+        admissionLock.lock()
+        acceptingPackets = false
+        generation &+= 1
+        budget = AudioQueueBudget()
+        admissionLock.unlock()
+
+        mediaServicesResetPending = true
+        activeSession = false
+        interrupted = false
+        format = nil
+        reportedRate = 0
+        didLogStartFailure = false
+
+        engine.stop()
+        player = AVAudioPlayerNode()
+        engine = AVAudioEngine()
+        engine.attach(player)
+        observeEngineConfigurationChange()
+
+        if let notify = onMediaServicesReset {
+            DispatchQueue.main.async(execute: notify)
+        }
+    }
+
     private var wantsPlayback: Bool {
         admissionLock.lock()
         defer { admissionLock.unlock() }
         return acceptingPackets
+    }
+
+    private func currentEpoch() -> UInt64 {
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        return generation
     }
 
     private func invalidatePackets() {

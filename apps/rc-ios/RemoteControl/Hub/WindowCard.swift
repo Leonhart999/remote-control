@@ -97,11 +97,18 @@ struct WindowCard: View {
     }
 
     private var pillText: Text {
-        let app = Text(window.displayApp).fontWeight(.semibold).foregroundColor(.white)
+        let app = styledText(Text(window.displayApp).fontWeight(.semibold), color: .white)
         guard !subtitle.isEmpty else { return app }
-        let dot = Text(" · ").foregroundColor(.white.opacity(0.4))
-        let rest = Text(subtitle).foregroundColor(.white.opacity(0.82))
-        return app + dot + rest
+        let dot = styledText(Text(" · "), color: .white.opacity(0.4))
+        let rest = styledText(Text(subtitle), color: .white.opacity(0.82))
+        return Text("\(app)\(dot)\(rest)")
+    }
+
+    private func styledText(_ text: Text, color: Color) -> Text {
+        if #available(iOS 17.0, *) {
+            return text.foregroundStyle(color)
+        }
+        return text.foregroundColor(color)
     }
 
     private var accessibilityName: String {

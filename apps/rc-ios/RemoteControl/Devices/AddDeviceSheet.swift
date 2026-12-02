@@ -59,7 +59,7 @@ struct AddDeviceSheet: View {
             }
             .task(id: model.pasteFeedback) {
                 guard model.pasteFeedback?.ok == true else { return }
-                // 用户又添加了一个连接码或关闭了弹层时，取消上一次成功后的自动关闭。
+                // Cancel a pending auto-dismiss if the user adds another code or closes the sheet.
                 do {
                     try await Task.sleep(nanoseconds: UIAccessibility.isVoiceOverRunning ? 3_000_000_000 : 800_000_000)
                 } catch { return }

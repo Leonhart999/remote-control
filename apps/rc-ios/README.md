@@ -22,8 +22,12 @@ is not guaranteed; upgrading the iOS app does not upgrade the PC.
   bring the window to the front, tap it again to enter fullscreen zoomed to that window.
 - Fullscreen desktop with H.264 / HEVC hardware decode, auto-dimming toolbar with zoom scale
   badge (`2.0×`), live connection readout, picture presets (resolution / frame rate / bitrate
-  cap), monitor picker, relay-only switch, optional PC audio playback (48 kHz Opus decoded to
-  PCM via `AVAudioEngine`), fps / latency badge, rotation lock.
+  cap), relay-only switch, fps / latency badge, and rotation lock.
+- Monitor management: switch physical monitors, create a controller-sized or custom virtual
+  monitor, and close your own virtual monitors. A host with no connected display can report the
+  problem and offer driver installation or display creation before the first video frame.
+- Sound is opt-in. Set this device’s playback volume independently of the Windows speaker volume;
+  choose Opus or lossless PCM and mono or stereo. Audio output uses `AVAudioEngine`.
 - Touch input with the Android gesture state machines (`Logic/TouchGestureLogic.swift`):
   laptop-style trackpad (double click, tap-and-drag, long press = right click, two-finger
   scroll) and direct touch (tap, immediate drag, two-finger scroll). Both physical and virtual

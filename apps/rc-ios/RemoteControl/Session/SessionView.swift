@@ -15,7 +15,6 @@ struct SessionView: View {
     @StateObject private var screen = ScreenController()
     @StateObject private var modifiers = KeyModifiers()
     @State private var keyBarOpen = false
-    @State private var keyboardDraft = ""
     @State private var toolbarDimmed = false
     @State private var dimWork: DispatchWorkItem?
     @State private var lastToolbarWake: TimeInterval = 0
@@ -32,6 +31,7 @@ struct SessionView: View {
                 RemoteScreen(
                     model: model,
                     controller: screen,
+                    modifiers: modifiers,
                     active: model.layer == .fullscreen,
                     topCoveredInset: keyBarOpen && isStreaming ? max(0, topControlsBottom - geo.frame(in: .global).minY) : 0,
                     keyboardFrame: keyBarOpen && isStreaming ? keyboardFrame : nil,
@@ -70,7 +70,7 @@ struct SessionView: View {
                             onKeyboard: { toggleKeyBar() }
                         )
                         if keyBarOpen && isStreaming {
-                            KeyBar(model: model, modifiers: modifiers, draft: $keyboardDraft, onClose: { closeKeyBar() }, onReleaseFocus: { screen.focusScreen() })
+                            KeyBar(model: model, modifiers: modifiers, draft: model.draftBinding(for: model.activeDevice?.id ?? ""), onClose: { closeKeyBar() }, onReleaseFocus: { screen.focusScreen() }, beforeRemoteInput: { screen.flushPendingTap() })
                                 .glassMaterializeTransition(fallback: keyBarFallbackTransition)
                         }
                     }
@@ -145,7 +145,7 @@ struct SessionView: View {
                     onEnd: { screen.panEnded() }
                 )
                 .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
-                .transition(.scale(scale: 0.84).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
             }
             Spacer(minLength: 0)
             ScrollWheel(
@@ -163,7 +163,7 @@ struct SessionView: View {
             .frame(width: Theme.Size.wheel, height: Theme.Size.wheel)
         }
         .padding(.horizontal, Theme.Spacing.xl)
-        .padding(.bottom, Theme.Spacing.xl)
+        .padding(.bottom, Theme.Spacing.xl + keyboardObstruction)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.quick, value: screen.zoomed)
     }
@@ -234,10 +234,9 @@ struct SessionView: View {
 
     /// Height of the software keyboard over the bottom of the screen (0 when floating or hidden).
     private var keyboardObstruction: CGFloat {
-        guard let kb = keyboardFrame, let screenBounds = screen.view?.window?.screen.bounds else { return 0 }
-        // A floating or undocked keyboard does not reach the bottom edge.
-        guard kb.maxY >= screenBounds.maxY - 1 else { return 0 }
-        return max(0, screenBounds.maxY - kb.minY)
+        guard let kb = keyboardFrame, let view = screen.view, let window = view.window else { return 0 }
+        let frame = window.screen.coordinateSpace.convert(kb, to: view)
+        return max(0, ImeLift.bottomOcclusion(keyboard: frame, bounds: view.bounds) - view.safeAreaInsets.bottom)
     }
 
     private func isKeyboardNotificationForScreen(_ note: Notification) -> Bool {

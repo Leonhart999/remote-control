@@ -57,6 +57,22 @@ enum ViewMapping {
         return CGPoint(x: min(max(pan.x, -maxX), maxX), y: min(max(pan.y, -maxY), maxY))
     }
 
+    /// Keeps the stream point under the previous pinch centroid under the new centroid,
+    /// unless it would move the picture past a viewport edge.
+    static func pinchPan(
+        currentPan: CGPoint, scale: CGFloat, newScale: CGFloat, centroid: CGPoint,
+        prevCentroid: CGPoint?, container: CGSize, stream: CGSize
+    ) -> CGPoint {
+        let old = prevCentroid ?? centroid
+        let center = CGPoint(x: container.width * 0.5, y: container.height * 0.5)
+        let factor = scale > 0 ? newScale / scale : 1
+        let raw = CGPoint(
+            x: (centroid.x - center.x) + (currentPan.x - (old.x - center.x)) * factor,
+            y: (centroid.y - center.y) + (currentPan.y - (old.y - center.y)) * factor
+        )
+        return clampPan(raw, scale: newScale, container: container, stream: stream)
+    }
+
     /// View points per host desktop pixel, so the cursor image is drawn as large as on the PC.
     /// Uses the monitor width when its aspect matches the stream, else the stream width.
     static func hostToScreenScale(container: CGSize, stream: CGSize, monitor: CGSize?, zoom: CGFloat) -> CGFloat {

@@ -33,7 +33,7 @@ enum LanTargets {
             if (ip >> 16) == 0xA9FE { continue }
             if let cidr = LanSubnet.cidr(address: ip, mask: mask) { subnets.insert(cidr) }
             let targets = Subnet.targets(address: ip, netmask: mask)
-            // 首项是广播地址；权限探测只能使用同网段的单播地址。
+            // The first target is a broadcast address; probe a unicast address on the same subnet.
             if probeHost == nil { probeHost = LanSubnet.permissionProbe(from: targets) }
             for t in targets where seen.insert(t).inserted {
                 out.append(Subnet.dotted(t))
