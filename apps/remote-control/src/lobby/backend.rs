@@ -24,6 +24,8 @@ pub struct Snap {
     pub me: String,
     /// The node runs in the service's helper.
     pub service: bool,
+    /// Local hardware form factor (`rc_proto::proto::FORM_*`).
+    pub form: u8,
     pub name: String,
     /// The name set in the settings (empty: the computer name).
     pub set_name: String,
@@ -152,7 +154,7 @@ pub const PREVIEW: bool = cfg!(feature = "preview");
 /// The preview's made-up devices, one of each kind the list draws.
 fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
-    let mut t = format!("me\t{}\t0\n", id(9));
+    let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
     t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
@@ -213,6 +215,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool) {
             "me" => {
                 s.me = g(1);
                 s.service = g(2) == "1";
+                s.form = g(3).parse().unwrap_or(0);
             }
             "settings" => {
                 s.name = g(1);
@@ -1265,6 +1268,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
             e.child_pid = Some(child.id());
         }
     }
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+    }
     {
         let mut stdin = child.stdin.take().expect("piped");
         writeln!(stdin, "{}\n{proof}", hex(&session_key.to_bytes()))?;
@@ -1463,5 +1469,17 @@ mod tests {
         assert!(snap.devs[0].phone);
         assert!(!snap.devs[1].phone);
         assert!(!snap.devs[2].phone);
+    }
+
+    #[test]
+    fn parse_snap_reads_self_form_and_defaults_unknown() {
+        let me = SecretKey::from_bytes(&[9u8; 32]).public();
+        let with_form = parse(&format!("me\t{me}\t1\t{}\n", rc_proto::proto::FORM_LAPTOP));
+        assert_eq!(with_form.form, rc_proto::proto::FORM_LAPTOP);
+        assert!(with_form.service);
+
+        let legacy = parse(&format!("me\t{me}\t0\n"));
+        assert_eq!(legacy.form, rc_proto::proto::FORM_UNKNOWN);
+        assert!(!legacy.service);
     }
 }

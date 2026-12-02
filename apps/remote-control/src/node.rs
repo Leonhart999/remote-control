@@ -1942,7 +1942,12 @@ impl Node {
             sh.lobby_check(&mut st);
         }
         let mut out = String::new();
-        out += &format!("me\t{}\t{}\n", sh.me, sh.opts.service as u8);
+        out += &format!(
+            "me\t{}\t{}\t{}\n",
+            sh.me,
+            sh.opts.service as u8,
+            crate::discovery::local_device_form()
+        );
         let s = &st.settings;
         out += &format!(
             "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",

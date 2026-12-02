@@ -4021,7 +4021,7 @@ impl App {
             }
             let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), Vec2::splat(40.0));
             p.rect(av, 10.0, pal().av, Stroke::new(1.0, pal().stroke), StrokeKind::Inside);
-            glyph(p, av.center(), ic::DESKTOP, 17.0, pal().text);
+            glyph(p, av.center(), self_form_icon(snap.form), 17.0, pal().text);
             let x = av.right() + 12.0;
             let name = if snap.name.is_empty() { "…" } else { &snap.name };
             let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
@@ -4134,7 +4134,7 @@ impl App {
         let text = self.cards.hosting.clone();
         let b = self.b.clone();
         dev_reveal(ui, Id::new("card-hosting"), snap.hosting.is_some(), GAP, |ui| {
-            banner(ui, Tint::Red, Lead::Icon(ic::DESKTOP), &text, |ui| {
+            banner(ui, Tint::Red, Lead::Icon(self_form_icon(snap.form)), &text, |ui| {
                 if Btn::new(tr("断开", "Disconnect")).look(Look::Danger).show(ui).clicked() {
                     b.act("disconnect");
                 }
@@ -5407,10 +5407,7 @@ impl App {
             match tap {
                 Tap::Control => self.b.control(d.id, &d.name),
                 Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
-                Tap::Phone => self.toast(
-                    Tone::Info,
-                    tr("手机只能控制电脑，不能被控制", "Phones can control PCs but can't be controlled"),
-                ),
+                Tap::Phone => self.toast(Tone::Info, mobile_uncontrollable_msg(d.form)),
                 Tap::Offline => {
                     let msg = if is_en() {
                         format!("\"{}\" is offline. Click it again once it's online.", d.name)
@@ -6928,6 +6925,30 @@ fn host_of(urls: &str) -> String {
     urls.split(',').filter(|u| !u.trim().is_empty()).map(|u| host(u.trim())).collect::<Vec<_>>().join(" · ")
 }
 
+fn self_form_icon(form: u8) -> char {
+    self_form_icon_with(form, crate::discovery::local_device_form)
+}
+
+fn self_form_icon_with(form: u8, fallback: impl FnOnce() -> u8) -> char {
+    let effective = if form == rc_proto::proto::FORM_UNKNOWN {
+        fallback()
+    } else {
+        form
+    };
+    match effective {
+        rc_proto::proto::FORM_LAPTOP => ic::LAPTOP,
+        _ => ic::DESKTOP,
+    }
+}
+
+fn mobile_uncontrollable_msg(form: u8) -> &'static str {
+    if form == rc_proto::proto::FORM_TABLET {
+        tr("平板只能控制电脑，不能被控制", "Tablets can control PCs but can't be controlled")
+    } else {
+        tr("手机只能控制电脑，不能被控制", "Phones can control PCs but can't be controlled")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6937,6 +6958,25 @@ mod tests {
         assert_eq!(short_host("https://relay-a.example.com:7843/,https://203.0.113.7:7843/"), "relay-a");
         assert_eq!(short_host("https://203.0.113.7:7843/"), "203.0.113.7");
         assert_eq!(short_host("https://[2001:db8::7]:7843/"), "2001:db8::7");
+    }
+
+    #[test]
+    fn self_form_icon_tracks_laptop_and_falls_back_when_unknown() {
+        assert_eq!(self_form_icon_with(rc_proto::proto::FORM_LAPTOP, || rc_proto::proto::FORM_DESKTOP), ic::LAPTOP);
+        assert_eq!(self_form_icon_with(rc_proto::proto::FORM_DESKTOP, || rc_proto::proto::FORM_LAPTOP), ic::DESKTOP);
+        assert_eq!(self_form_icon_with(rc_proto::proto::FORM_UNKNOWN, || rc_proto::proto::FORM_LAPTOP), ic::LAPTOP);
+        assert_eq!(self_form_icon_with(rc_proto::proto::FORM_UNKNOWN, || rc_proto::proto::FORM_DESKTOP), ic::DESKTOP);
+    }
+
+    #[test]
+    fn mobile_uncontrollable_msg_distinguishes_tablet_from_phone() {
+        let tablet = mobile_uncontrollable_msg(rc_proto::proto::FORM_TABLET);
+        let phone = mobile_uncontrollable_msg(rc_proto::proto::FORM_PHONE);
+        let unknown = mobile_uncontrollable_msg(rc_proto::proto::FORM_UNKNOWN);
+        assert!(tablet.contains("平板") || tablet.contains("Tablet"));
+        assert!(!tablet.contains("手机") && !tablet.contains("Phone"));
+        assert!(phone.contains("手机") || phone.contains("Phone"));
+        assert_eq!(unknown, phone);
     }
 
     #[test]
