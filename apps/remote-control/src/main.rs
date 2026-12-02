@@ -18,6 +18,7 @@ mod clipsync;
 mod cursor;
 mod decode;
 mod desktop;
+mod desktop_icons;
 mod discovery;
 mod doctor;
 mod encode;
@@ -195,6 +196,9 @@ enum Cmd {
     /// Started by the helper as the user: capture system audio for the helper.
     #[command(hide = true)]
     AudioAgent,
+    /// Started by the helper as the user: snapshot or restore desktop icon positions.
+    #[command(hide = true)]
+    DesktopIcons { action: String },
     /// Simulated session window for UI preview builds.
     #[cfg(feature = "preview")]
     #[command(hide = true)]
@@ -229,6 +233,7 @@ fn needs_parent_console() -> bool {
                 | "capture-agent"
                 | "clip-files"
                 | "audio-agent"
+                | "desktop-icons"
                 | "apply-update"
                 | "fix-net"
                 | "preview-view"
@@ -357,6 +362,7 @@ fn main() -> Result<()> {
         Cmd::CaptureAgent { device } => wgc::serve(&device),
         Cmd::ClipFiles => clipboard::print_copied_files(),
         Cmd::AudioAgent => audio::agent::serve(),
+        Cmd::DesktopIcons { action } => desktop_icons::run_cli(&action),
         #[cfg(feature = "preview")]
         Cmd::PreviewView { name, no_display, fullscreen } => view::run_preview(&name, no_display, fullscreen),
         #[cfg(feature = "preview")]
