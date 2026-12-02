@@ -160,7 +160,7 @@ pub fn session_is_active_rdp(session_id: u32) -> bool {
         }
         let active = !buf.0.is_null()
             && bytes as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
-            && *(buf.0 as *const WTS_CONNECTSTATE_CLASS) == WTSActive;
+            && std::ptr::read_unaligned(buf.0 as *const WTS_CONNECTSTATE_CLASS) == WTSActive;
         if !buf.0.is_null() {
             WTSFreeMemory(buf.0 as *mut _);
         }
@@ -182,7 +182,7 @@ pub fn session_is_active_rdp(session_id: u32) -> bool {
         }
         let is_rdp = !pbuf.0.is_null()
             && pbytes as usize >= size_of::<u16>()
-            && *(pbuf.0 as *const u16) == WTS_PROTOCOL_TYPE_RDP;
+            && std::ptr::read_unaligned(pbuf.0 as *const u16) == WTS_PROTOCOL_TYPE_RDP;
         if !pbuf.0.is_null() {
             WTSFreeMemory(pbuf.0 as *mut _);
         }
@@ -308,6 +308,31 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         assert!(super::process_running(&me.file_name().unwrap().to_string_lossy().to_uppercase()));
         assert!(!super::process_running("no-such-process-here.exe"));
+    }
+
+    #[test]
+    fn wts_queries_match_live_windows_session() {
+        let mut sid = 0u32;
+        unsafe {
+            windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                windows::Win32::System::Threading::GetCurrentProcessId(),
+                &mut sid,
+            )
+            .expect("ProcessIdToSessionId");
+        }
+        let user = super::session_username(sid);
+        if let Ok(env_user) = std::env::var("USERNAME")
+            && !env_user.is_empty()
+        {
+            assert!(
+                user.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&env_user)),
+                "expected WTSUserName to match USERNAME={env_user}, got {user:?}"
+            );
+        }
+        assert_eq!(super::session_is_active_rdp(sid), super::in_rdp_session());
+        if super::in_rdp_session() {
+            assert!(super::active_rdp_session());
+        }
     }
 
     #[test]
