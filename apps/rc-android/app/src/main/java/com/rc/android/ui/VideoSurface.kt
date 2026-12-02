@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.rc.android.video.GlVideoSurfaceView
+import com.rc.android.video.GlVideoTextureView
 
 /**
  * Tear-free GPU video canvas powered by MediaCodec -> SurfaceTexture -> GLES 2.0 -> SurfaceView.
@@ -91,4 +92,69 @@ fun VideoSurface(
             },
         )
     }
+}
+
+/**
+ * Transparent RGBA [TextureView] video stage for the Hub preview card.
+ * Stays fixed at `fillMaxSize()` of the outer TV box while the GPU shader smoothly morphs
+ * the floating rounded video card, drop shadow, glass rim, and cross-dissolves across monitor
+ * switches without SurfaceFlinger layer wobble or hiding the Liquid Glass backdrop behind it.
+ */
+@Composable
+fun HubStageVideoSurface(
+    streamWidth: Int,
+    streamHeight: Int,
+    outerCornerRadius: Dp,
+    darkTheme: Boolean,
+    switchToken: Int,
+    onSurfaceReady: (Surface) -> Unit,
+    onSurfaceDestroyed: (Surface) -> Unit,
+    modifier: Modifier = Modifier,
+    sampleColor: Boolean = false,
+    onDominantColor: ((Float, Float, Float) -> Unit)? = null,
+) {
+    val density = LocalDensity.current.density
+    var glViewRef by remember { mutableStateOf<GlVideoTextureView?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            glViewRef?.release()
+            glViewRef = null
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            GlVideoTextureView(
+                context = ctx,
+                onDecoderSurfaceReady = onSurfaceReady,
+                onDecoderSurfaceDestroyed = onSurfaceDestroyed,
+            ).also { view ->
+                glViewRef = view
+                view.updateRenderParams(
+                    streamW = streamWidth,
+                    streamH = streamHeight,
+                    outerRadiusDp = outerCornerRadius.value,
+                    screenDensity = density,
+                    isDarkTheme = darkTheme,
+                    switchToken = switchToken,
+                    sampleColor = sampleColor,
+                    dominantColorCallback = onDominantColor,
+                )
+            }
+        },
+        update = { view ->
+            view.updateRenderParams(
+                streamW = streamWidth,
+                streamH = streamHeight,
+                outerRadiusDp = outerCornerRadius.value,
+                screenDensity = density,
+                isDarkTheme = darkTheme,
+                switchToken = switchToken,
+                sampleColor = sampleColor,
+                dominantColorCallback = onDominantColor,
+            )
+        },
+    )
 }

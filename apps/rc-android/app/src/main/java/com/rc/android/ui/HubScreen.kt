@@ -149,6 +149,7 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private data class DockAppGroup(
@@ -375,6 +376,17 @@ fun HubScreen(
                         ) {
                             computeHubStage(state, layout.tv.w, layout.tv.h, HUB_TV_RADIUS.value).second
                         }
+                        // Keep the frosted backdrop snapshot alive through the 200ms tray fade-out
+                        // so switching from portrait/ultrawide back to full-bleed never pops blank.
+                        var stackedTrayBackdropAlive by remember { mutableStateOf(stackedTrayActive) }
+                        LaunchedEffect(stackedTrayActive) {
+                            if (stackedTrayActive) {
+                                stackedTrayBackdropAlive = true
+                            } else {
+                                delay(240L)
+                                stackedTrayBackdropAlive = false
+                            }
+                        }
                         // Isolate glassBackdropSource strictly to the window grid that scrolls
                         // behind the floating TV tray and Dock — never wrap animated HubLiveDesktop inside it.
                         MissionControlWindowsSection(
@@ -392,7 +404,7 @@ fun HubScreen(
                             modifier = Modifier
                                 .offset(listBox.x.dp, listBox.y.dp)
                                 .size(listBox.w.dp, listBox.h.dp)
-                                .glassBackdropSource(glassBackdrop, active = showFloatingDock || stackedTrayActive),
+                                .glassBackdropSource(glassBackdrop, active = showFloatingDock || stackedTrayBackdropAlive),
                         )
                         HubLiveDesktop(
                             state = state,
@@ -693,12 +705,12 @@ private fun MonitorSpacesPill(
 
     val thumbLeftPx by animateFloatAsState(
         targetValue = activeBounds?.first ?: 0f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
         label = "monThumbX",
     )
     val thumbWidthPx by animateFloatAsState(
         targetValue = activeBounds?.second ?: 0f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
         label = "monThumbW",
     )
 
@@ -1040,8 +1052,8 @@ private fun HubLiveDesktop(
     }
 
     // Always prefer live decoded stream dimensions so tapping a window on a portrait/ultrawide
-    // monitor immediately transitions into the Scheme 2 Liquid Glass tray even before monitor-tab sync.
-    val (stage, isTray) = remember(
+    // monitor smoothly transitions into the Scheme 2 Liquid Glass tray even before monitor-tab sync.
+    val (_, isTray) = remember(
         state.monitors,
         state.currentMonitorIndex,
         state.sessionPhase,
@@ -1056,25 +1068,28 @@ private fun HubLiveDesktop(
         computeHubStage(state, tvWidthDp, tvHeightDp, cornerRadius.value)
     }
 
-    // NEVER animate SurfaceView offset/size frame-by-frame: Android's SurfaceView lives on a
-    // separate SurfaceFlinger layer whose async resize/move causes severe horizontal wobble.
-    // Snap the SurfaceView bounds once when the new stream aspect locks in, paired with a
-    // clean pure-Compose 170ms fade-reveal veil for a rock-steady transition.
-    val stageModeKey = remember(isTray, (stage.w / stage.h.coerceAtLeast(1f) * 20f).roundToInt()) {
-        Pair(isTray, (stage.w / stage.h.coerceAtLeast(1f) * 20f).roundToInt())
-    }
-    val switchVeilAlpha = remember { Animatable(0f) }
-    var lastStageKey by remember { mutableStateOf<Pair<Boolean, Int>?>(null) }
-    LaunchedEffect(stageModeKey, showPc) {
-        val prev = lastStageKey
-        lastStageKey = stageModeKey
-        if (prev != null && prev != stageModeKey && showPc) {
-            switchVeilAlpha.snapTo(0.85f)
-            switchVeilAlpha.animateTo(0f, tween(170, easing = FastOutSlowInEasing))
-        } else if (switchVeilAlpha.value > 0f) {
-            switchVeilAlpha.snapTo(0f)
+    // Increment synchronously on monitor change so the GL renderer snapshots the previous
+    // monitor's frame immediately (before the new monitor's keyframe arrives) for a seamless
+    // cross-dissolve + aspect morph with zero veil flash.
+    val activeMonKey = state.monitors.getOrNull(state.currentMonitorIndex)?.id
+        ?.ifEmpty { state.currentMonitorIndex.toString() }
+        ?: state.currentMonitorIndex.toString()
+    var lastMonKey by remember { mutableStateOf<String?>(null) }
+    var switchToken by remember { mutableIntStateOf(0) }
+    if (lastMonKey != activeMonKey) {
+        if (lastMonKey != null && isLive && state.hasFirstFrame && showPc) {
+            switchToken += 1
         }
+        lastMonKey = activeMonKey
     }
+
+    // Smoothly fade the Liquid Glass tray backdrop in/out in lockstep with the GPU video morph
+    // instead of abruptly toggling between a plain dark box and full glass+prism.
+    val trayAlpha by animateFloatAsState(
+        targetValue = if (isTray) 1f else 0f,
+        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        label = "hubTrayAlpha",
+    )
 
     // Event-driven chroma-gated ambient color sampled on GPU thread ONLY while in tray mode
     var sampledRgb by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
@@ -1092,8 +1107,9 @@ private fun HubLiveDesktop(
     val ambCenterState = animateColorAsState(targetAmbCenter, tween(360), label = "ambC")
     val ambMidState = animateColorAsState(targetAmbMid, tween(360), label = "ambM")
 
-    val frostedTray = isTray && backdrop != null && supportsBackdropBlur
-    val opaqueFallbackTray = isTray && backdrop != null && !supportsBackdropBlur
+    val trayVisible = trayAlpha > 0.005f
+    val frostedTray = backdrop != null && supportsBackdropBlur
+    val opaqueFallbackTray = backdrop != null && !supportsBackdropBlur
     val trayFill = when {
         opaqueFallbackTray && c.isDark ->
             Brush.verticalGradient(listOf(Color(0xDE1A1C28), Color(0xEB0C0D14)))
@@ -1129,17 +1145,11 @@ private fun HubLiveDesktop(
 
     Box(
         modifier = modifier
-            .then(
-                if (!isTray || frostedTray) {
-                    Modifier.shadow(
-                        elevation = if (c.isDark) 16.dp else 14.dp,
-                        shape = outerShape,
-                        ambientColor = stageShadow,
-                        spotColor = stageShadow,
-                    )
-                } else {
-                    Modifier
-                },
+            .shadow(
+                elevation = if (c.isDark) 16.dp else 14.dp,
+                shape = outerShape,
+                ambientColor = stageShadow,
+                spotColor = stageShadow,
             )
             .liquidPress(
                 enabled = isLive && !noDisplay,
@@ -1151,144 +1161,98 @@ private fun HubLiveDesktop(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(outerShape)
-                .then(
-                    if (isTray) {
-                        Modifier
-                            .then(
-                                if (frostedTray) {
-                                    Modifier.glassBackdropBlur(
-                                        backdrop = backdrop!!,
-                                        pageColor = c.bg,
-                                        radius = 32.dp,
-                                        saturation = 1.65f,
-                                    )
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .background(trayFill)
-                            .drawBehind {
-                                // Subtle Apple Liquid Glass top specular sheen matching `--stage-depth`
-                                val r = cornerRadius.toPx().coerceAtMost(size.minDimension / 2f)
-                                drawRoundRect(
-                                    brush = Brush.verticalGradient(
-                                        0.0f to Color.White.copy(alpha = if (c.isDark) 0.11f else 0.34f),
-                                        0.16f to Color.Transparent,
-                                    ),
-                                    cornerRadius = CornerRadius(r, r),
-                                )
-                            }
-                            .border(0.95.dp, trayRim, outerShape)
-                    } else {
-                        Modifier
-                            .background(tvPlainBg)
-                            .border(if (c.isDark) 0.75.dp else 0.5.dp, tvPlainRim, outerShape)
-                    },
-                ),
+                .background(tvPlainBg)
+                .border(if (c.isDark) 0.75.dp else 0.5.dp, tvPlainRim, outerShape),
         ) {
-            // Subtle inner edge prism refraction (`.tv-prism` in android.html) via pre-baked ALPHA_8 mask
-            if (isTray && isLive) {
-                val prismAlpha = if (c.isDark) 0.17f else 0.13f
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val w = size.width
-                    val h = size.height
-                    if (w <= 0f || h <= 0f) return@Canvas
-                    prismCache.update(w, h, cornerRadius.toPx())
-                    val mask = prismCache.mask ?: return@Canvas
-                    prismCache.matrix.setRotate(halo.angle.floatValue, w * 0.5f, h * 0.5f)
-                    prismCache.shader?.setLocalMatrix(prismCache.matrix)
-                    prismCache.paint.alpha = (prismAlpha * 255f).roundToInt()
-                    drawContext.canvas.nativeCanvas.drawBitmap(mask, null, prismCache.dst, prismCache.paint)
-                }
-            }
-
-            // Chroma-gated ambient wash (`.tv-amb` in android.html)
-            if (isTray) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val ambCenter = ambCenterState.value
-                    if (ambCenter.alpha <= 0.005f) return@Canvas
-                    val ambMid = ambMidState.value
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            0.0f to ambCenter,
-                            0.52f to ambMid,
-                            0.86f to Color.Transparent,
-                            center = center,
-                            radius = maxOf(size.width, size.height) * 0.55f,
-                        ),
-                    )
-                }
-            }
-
-            // Floating inner picture container (`.tv-pic`): full-bleed when matched, inset with
-            // optical concentric corners & elevation shadow when mismatched (tray mode).
-            val picRadius = stage.radius.dp
-            val picShape = RoundedCornerShape(picRadius)
-            val picOutsideColor = if (isTray) {
-                if (c.isDark) Color(0xFF141620) else Color(0xFFE4EAF4)
-            } else {
-                c.bg
-            }
-            Box(
-                modifier = Modifier
-                    .offset(x = stage.x.dp, y = stage.y.dp)
-                    .size(width = stage.w.dp, height = stage.h.dp)
-                    .then(
-                        if (isTray) {
-                            Modifier.shadow(
-                                elevation = 12.dp,
-                                shape = picShape,
-                                ambientColor = if (c.isDark) Color(0xDB000000) else Color(0x47121E3C),
-                                spotColor = if (c.isDark) Color(0xDB000000) else Color(0x47121E3C),
-                            )
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .clip(picShape),
-            ) {
-                VideoSurface(
-                    streamWidth = state.streamMeta.width,
-                    streamHeight = state.streamMeta.height,
-                    onSurfaceReady = onSurfaceReady,
-                    onSurfaceDestroyed = onSurfaceDestroyed,
-                    cornerRadius = picRadius,
-                    outsideColor = picOutsideColor,
-                    sampleColor = isTray && isLive && state.hasFirstFrame,
-                    onDominantColor = { r, g, b ->
-                        val prev = sampledRgb
-                        if (prev == null ||
-                            abs(prev.first - r) > 0.025f ||
-                            abs(prev.second - g) > 0.025f ||
-                            abs(prev.third - b) > 0.025f
-                        ) {
-                            sampledRgb = Triple(r, g, b)
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-                Spacer(
+            // Smoothly faded Liquid Glass tray layer beneath the transparent video TextureView:
+            // frosted backdrop blur, translucent specular fill, prism edge refraction, ambient wash.
+            if (trayVisible) {
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .graphicsLayer { alpha = trayAlpha }
+                        .then(
+                            if (frostedTray) {
+                                Modifier.glassBackdropBlur(
+                                    backdrop = backdrop!!,
+                                    pageColor = c.bg,
+                                    radius = 32.dp,
+                                    saturation = 1.65f,
+                                )
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .background(trayFill)
                         .drawBehind {
-                            val a = switchVeilAlpha.value
-                            if (a > 0.01f) {
-                                drawRect(picOutsideColor.copy(alpha = a))
-                            }
-                        },
-                )
-                if (isTray) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .border(
-                                width = if (c.isDark) 0.75.dp else 0.55.dp,
-                                color = if (c.isDark) Color(0x2EFFFFFF) else Color(0x210F172A),
-                                shape = picShape,
+                            // Subtle Apple Liquid Glass top specular sheen matching `--stage-depth`
+                            val r = cornerRadius.toPx().coerceAtMost(size.minDimension / 2f)
+                            drawRoundRect(
+                                brush = Brush.verticalGradient(
+                                    0.0f to Color.White.copy(alpha = if (c.isDark) 0.11f else 0.34f),
+                                    0.16f to Color.Transparent,
+                                ),
+                                cornerRadius = CornerRadius(r, r),
+                            )
+                        }
+                        .border(0.95.dp, trayRim, outerShape),
+                ) {
+                    if (isLive) {
+                        val prismAlpha = if (c.isDark) 0.17f else 0.13f
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val w = size.width
+                            val h = size.height
+                            if (w <= 0f || h <= 0f) return@Canvas
+                            prismCache.update(w, h, cornerRadius.toPx())
+                            val mask = prismCache.mask ?: return@Canvas
+                            prismCache.matrix.setRotate(halo.angle.floatValue, w * 0.5f, h * 0.5f)
+                            prismCache.shader?.setLocalMatrix(prismCache.matrix)
+                            prismCache.paint.alpha = (prismAlpha * 255f).roundToInt()
+                            drawContext.canvas.nativeCanvas.drawBitmap(mask, null, prismCache.dst, prismCache.paint)
+                        }
+                    }
+
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val ambCenter = ambCenterState.value
+                        if (ambCenter.alpha <= 0.005f) return@Canvas
+                        val ambMid = ambMidState.value
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                0.0f to ambCenter,
+                                0.52f to ambMid,
+                                0.86f to Color.Transparent,
+                                center = center,
+                                radius = maxOf(size.width, size.height) * 0.55f,
                             ),
-                    )
+                        )
+                    }
                 }
             }
+
+            // Fixed-size transparent RGBA TextureView filling the outer TV box: GPU shader draws
+            // the rounded floating video card, soft shadow, glass rim, smooth aspect morph, and
+            // 1-FBO cross-dissolve — zero SurfaceView resize wobble and full Liquid Glass visibility.
+            HubStageVideoSurface(
+                streamWidth = state.streamMeta.width,
+                streamHeight = state.streamMeta.height,
+                outerCornerRadius = cornerRadius,
+                darkTheme = c.isDark,
+                switchToken = switchToken,
+                onSurfaceReady = onSurfaceReady,
+                onSurfaceDestroyed = onSurfaceDestroyed,
+                sampleColor = isTray && isLive && state.hasFirstFrame,
+                onDominantColor = { r, g, b ->
+                    val prev = sampledRgb
+                    if (prev == null ||
+                        abs(prev.first - r) > 0.025f ||
+                        abs(prev.second - g) > 0.025f ||
+                        abs(prev.third - b) > 0.025f
+                    ) {
+                        sampledRgb = Triple(r, g, b)
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
 
             // Bottom-right translucent glass "进入全屏" pill matching android.html `.tv-full`
             if (isLive && state.hasFirstFrame && !noDisplay) {

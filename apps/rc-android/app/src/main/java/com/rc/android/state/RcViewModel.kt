@@ -685,6 +685,9 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun selectMonitor(index: Int) {
+        if (_ui.value.currentMonitorIndex != index) {
+            decoder.markStreamSwitch()
+        }
         _ui.update { it.copy(currentMonitorIndex = index, activeWindow = null) }
         ioExecutor.execute { RcNative.nativeSelectMonitor(index) }
     }
@@ -692,6 +695,9 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun focusWindow(window: RunningWindowItem) {
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
+        if (window.monitor in stNow.monitors.indices && window.monitor != stNow.currentMonitorIndex) {
+            decoder.markStreamSwitch()
+        }
         _ui.update { st ->
             val nextMonitor = if (window.monitor in st.monitors.indices) {
                 window.monitor
@@ -1162,10 +1168,17 @@ class RcViewModel : ViewModel(), NativeCallback {
                 ),
             )
         }
+        val clamped = currentIndex.coerceIn(0, (list.size - 1).coerceAtLeast(0))
+        val prevState = _ui.value
+        val prevId = prevState.monitors.getOrNull(prevState.currentMonitorIndex)?.id
+        val nextId = list.getOrNull(clamped)?.id
+        if (prevState.hasFirstFrame && prevId != null && nextId != null && prevId != nextId) {
+            decoder.markStreamSwitch()
+        }
         _ui.update {
             it.copy(
                 monitors = list,
-                currentMonitorIndex = currentIndex.coerceIn(0, (list.size - 1).coerceAtLeast(0)),
+                currentMonitorIndex = clamped,
             )
         }
     }
