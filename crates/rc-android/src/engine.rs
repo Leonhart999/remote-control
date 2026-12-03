@@ -1514,6 +1514,12 @@ impl Engine {
         }
     }
 
+    pub fn set_privacy_screen(&self, on: bool) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetPrivacyScreen { on });
+        }
+    }
+
     pub fn send_wheel(&self, delta: i16, horizontal: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::Wheel { delta, horizontal });

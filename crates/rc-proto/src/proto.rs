@@ -499,6 +499,10 @@ pub enum Msg {
     HostAudioState { volume: u8, muted: bool },
     /// Viewer -> host: move top-level window `hwnd` onto display `monitor` and bring it to front.
     MoveWindowToMonitor { hwnd: u64, monitor: u8 },
+    /// Viewer -> host: turn privacy screen on or off (exclusive virtual display + physical displays off).
+    SetPrivacyScreen { on: bool },
+    /// Host -> viewer: current privacy screen active state and optional error message if toggle failed.
+    PrivacyScreenState { on: bool, error: String },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -720,6 +724,8 @@ impl Msg {
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
+            Msg::SetPrivacyScreen { .. } => 85,
+            Msg::PrivacyScreenState { .. } => 86,
         }
     }
 
@@ -897,6 +903,12 @@ impl Msg {
             Msg::MoveWindowToMonitor { hwnd, monitor } => {
                 w.u64(*hwnd).u8(*monitor);
             }
+            Msg::SetPrivacyScreen { on } => {
+                w.u8(*on as u8);
+            }
+            Msg::PrivacyScreenState { on, error } => {
+                w.u8(*on as u8).long_str(error);
+            }
         }
         let len = (w.0.len() - 4) as u32;
         w.0[..4].copy_from_slice(&len.to_be_bytes());
@@ -1052,6 +1064,8 @@ impl Msg {
             82 => Msg::WatchWindows { mode: r.u8()? },
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
+            85 => Msg::SetPrivacyScreen { on: r.u8()? != 0 },
+            86 => Msg::PrivacyScreenState { on: r.u8()? != 0, error: r.long_str()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1145,6 +1159,10 @@ mod tests {
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_INSTALLED, error: String::new() },
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error: "denied".into() },
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
+            Msg::SetPrivacyScreen { on: true },
+            Msg::SetPrivacyScreen { on: false },
+            Msg::PrivacyScreenState { on: true, error: String::new() },
+            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into() },
             Msg::TextInput { text: "你好世界 👋 hello\nline2".into() },
             Msg::Windows {
                 list: vec![WindowDesc {

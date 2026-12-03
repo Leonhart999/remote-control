@@ -11,7 +11,7 @@ use std::{
     io::{Read, Write},
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -56,34 +56,85 @@ const DRIFT_THRESHOLD_PX: i32 = 24;
 const RECENT_SNAP_TTL: Duration = Duration::from_secs(3);
 
 static RESTORE_GEN: AtomicU64 = AtomicU64::new(0);
+static AUTO_GUARD_PAUSED: AtomicUsize = AtomicUsize::new(0);
 static RECENT_SNAP: Mutex<Option<(Instant, Snapshot)>> = Mutex::new(None);
 
-/// Captures the current desktop icon layout before a virtual display change.
-/// Returns `None` if Auto-Arrange is enabled, no desktop view is active (e.g.
-/// lock screen), or the snapshot fails.
-pub fn capture() -> Option<Snapshot> {
-    if let Some((at, snap)) = RECENT_SNAP.lock().unwrap().as_ref()
-        && at.elapsed() < RECENT_SNAP_TTL
-    {
-        return Some(snap.clone());
+/// RAII guard that pauses automatic icon capture/restore hooks used by
+/// `vdisplay` while a higher-level transition (such as privacy screen) owns
+/// the full display topology and icon lifecycle.
+pub struct AutoGuardPause;
+
+impl Drop for AutoGuardPause {
+    fn drop(&mut self) {
+        *RECENT_SNAP.lock().unwrap() = None;
+        AUTO_GUARD_PAUSED.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Pauses `capture()` / `schedule_restore()` used by `vdisplay`, cancels any
+/// in-flight delayed restore, and clears cached snapshots until the returned
+/// guard is dropped.
+pub fn pause_auto_guard() -> AutoGuardPause {
+    AUTO_GUARD_PAUSED.fetch_add(1, Ordering::AcqRel);
+    RESTORE_GEN.fetch_add(1, Ordering::AcqRel);
+    *RECENT_SNAP.lock().unwrap() = None;
+    AutoGuardPause
+}
+
+fn capture_uncached() -> Option<Snapshot> {
     let snap = if crate::desktop::enabled() {
         capture_via_user_child()
     } else {
         capture_local().ok().flatten()
     };
-    if let Some(ref s) = snap
-        && !s.is_empty()
+    snap.filter(|s| !s.is_empty())
+}
+
+/// Captures a fresh snapshot of desktop icon positions, bypassing `RECENT_SNAP`
+/// and `pause_auto_guard`.
+pub fn capture_now() -> Option<Snapshot> {
+    capture_uncached()
+}
+
+/// Captures the current desktop icon layout before a virtual display change.
+/// Returns `None` if auto-guard is paused, Auto-Arrange is enabled, no desktop
+/// view is active (e.g. lock screen), or the snapshot fails.
+pub fn capture() -> Option<Snapshot> {
+    if AUTO_GUARD_PAUSED.load(Ordering::Acquire) > 0 {
+        return None;
+    }
+    if let Some((at, snap)) = RECENT_SNAP.lock().unwrap().as_ref()
+        && at.elapsed() < RECENT_SNAP_TTL
     {
+        return Some(snap.clone());
+    }
+    let snap = capture_uncached();
+    if let Some(ref s) = snap {
         *RECENT_SNAP.lock().unwrap() = Some((Instant::now(), s.clone()));
     }
-    snap.filter(|s| !s.is_empty())
+    snap
 }
 
 /// Asynchronously restores any desktop icons that drifted after Explorer
 /// processes `WM_DISPLAYCHANGE`. Non-blocking; a newer call supersedes an older
-/// pending restore.
+/// pending restore. Suppressed while `pause_auto_guard()` is held.
 pub fn schedule_restore(snap: Option<Snapshot>) {
+    if AUTO_GUARD_PAUSED.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    schedule_restore_inner(snap, &[450u64, 750], false);
+}
+
+/// Authoritative restore used by privacy screen turn-off / crash recovery.
+/// Ignores `pause_auto_guard()`, clears any stale `RECENT_SNAP`, and when
+/// `wait_for_unlock` is true waits until the user desktop (`Default`) is shown
+/// again before running multiple settle passes.
+pub fn schedule_restore_when_unlocked(snap: Option<Snapshot>, wait_for_unlock: bool) {
+    *RECENT_SNAP.lock().unwrap() = None;
+    schedule_restore_inner(snap, &[500u64, 900, 1500], wait_for_unlock);
+}
+
+fn schedule_restore_inner(snap: Option<Snapshot>, delays_ms: &'static [u64], wait_for_unlock: bool) {
     let Some(snap) = snap.filter(|s| !s.is_empty()) else {
         return;
     };
@@ -91,10 +142,30 @@ pub fn schedule_restore(snap: Option<Snapshot>) {
     let _ = thread::Builder::new()
         .name("desktop-icons-restore".into())
         .spawn(move || {
-            for delay_ms in [450u64, 750] {
+            if wait_for_unlock {
+                while !crate::desktop::user_desktop_shown() {
+                    if RESTORE_GEN.load(Ordering::Acquire) != seq {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+            for &delay_ms in delays_ms {
                 thread::sleep(Duration::from_millis(delay_ms));
                 if RESTORE_GEN.load(Ordering::Acquire) != seq {
                     return;
+                }
+                if wait_for_unlock && !crate::desktop::user_desktop_shown() {
+                    while !crate::desktop::user_desktop_shown() {
+                        if RESTORE_GEN.load(Ordering::Acquire) != seq {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                    if RESTORE_GEN.load(Ordering::Acquire) != seq {
+                        return;
+                    }
                 }
                 let moved = if crate::desktop::enabled() {
                     restore_via_user_child(&snap)
@@ -319,47 +390,54 @@ fn restore_local(saved: &[(String, i32, i32)]) -> Result<usize> {
     }
     let (sm_x, sm_y) = virtual_screen_origin();
     let map: HashMap<&str, (i32, i32)> = saved.iter().map(|(n, x, y)| (n.as_str(), (*x, *y))).collect();
-    let count = unsafe { fv.ItemCount(SVGIO_ALLVIEW)? };
-    let mut owned_pidls: Vec<Pidl> = Vec::new();
-    let mut pts: Vec<POINT> = Vec::new();
+    let mut total_moved = 0usize;
 
-    for i in 0..count {
-        let Ok(raw_pidl) = (unsafe { fv.Item(i) }) else {
-            continue;
-        };
-        let pidl = Pidl(raw_pidl);
-        let Some(name) = pidl_parsing_name(pidl.0) else {
-            continue;
-        };
-        let Some(&(sx, sy)) = map.get(name.as_str()) else {
-            continue;
-        };
-        if !point_in_any_rect(sx, sy, &rects) {
-            continue;
-        }
-        let want = POINT { x: sx - sm_x, y: sy - sm_y };
-        let Ok(cur) = (unsafe { fv.GetItemPosition(pidl.0) }) else {
-            continue;
-        };
-        if should_reposition(cur, want) {
-            owned_pidls.push(pidl);
-            pts.push(want);
-        }
-    }
+    // Run up to 3 quick convergence passes so grid-snap (FWF_SNAPTOGRID) icon
+    // swap collisions settle onto their exact target cells.
+    for _pass in 0..3 {
+        let count = unsafe { fv.ItemCount(SVGIO_ALLVIEW)? };
+        let mut owned_pidls: Vec<Pidl> = Vec::new();
+        let mut pts: Vec<POINT> = Vec::new();
 
-    if owned_pidls.is_empty() {
-        return Ok(0);
+        for i in 0..count {
+            let Ok(raw_pidl) = (unsafe { fv.Item(i) }) else {
+                continue;
+            };
+            let pidl = Pidl(raw_pidl);
+            let Some(name) = pidl_parsing_name(pidl.0) else {
+                continue;
+            };
+            let Some(&(sx, sy)) = map.get(name.as_str()) else {
+                continue;
+            };
+            if !point_in_any_rect(sx, sy, &rects) {
+                continue;
+            }
+            let want = POINT { x: sx - sm_x, y: sy - sm_y };
+            let Ok(cur) = (unsafe { fv.GetItemPosition(pidl.0) }) else {
+                continue;
+            };
+            if should_reposition(cur, want) {
+                owned_pidls.push(pidl);
+                pts.push(want);
+            }
+        }
+
+        if owned_pidls.is_empty() {
+            break;
+        }
+        let raw_ptrs: Vec<*const ITEMIDLIST> = owned_pidls.iter().map(|p| p.0 as *const ITEMIDLIST).collect();
+        unsafe {
+            fv.SelectAndPositionItems(
+                raw_ptrs.len() as u32,
+                raw_ptrs.as_ptr(),
+                Some(pts.as_ptr()),
+                SVSI_POSITIONITEM.0 as u32,
+            )?;
+        }
+        total_moved = total_moved.max(owned_pidls.len());
     }
-    let raw_ptrs: Vec<*const ITEMIDLIST> = owned_pidls.iter().map(|p| p.0 as *const ITEMIDLIST).collect();
-    unsafe {
-        fv.SelectAndPositionItems(
-            raw_ptrs.len() as u32,
-            raw_ptrs.as_ptr(),
-            Some(pts.as_ptr()),
-            SVSI_POSITIONITEM.0 as u32,
-        )?;
-    }
-    Ok(owned_pidls.len())
+    Ok(total_moved)
 }
 
 #[cfg(test)]
@@ -384,5 +462,22 @@ mod tests {
         // Small grid-height jitter (7 px) does not trigger move; real jump does.
         assert!(!should_reposition(POINT { x: 26, y: 173 }, POINT { x: 26, y: 180 }));
         assert!(should_reposition(POINT { x: 162, y: 180 }, POINT { x: 2338, y: 180 }));
+    }
+
+    #[test]
+    fn pause_auto_guard_suppresses_capture_and_resets_on_drop() {
+        assert_eq!(AUTO_GUARD_PAUSED.load(Ordering::Acquire), 0);
+        {
+            let _g1 = pause_auto_guard();
+            assert_eq!(AUTO_GUARD_PAUSED.load(Ordering::Acquire), 1);
+            assert!(capture().is_none());
+            {
+                let _g2 = pause_auto_guard();
+                assert_eq!(AUTO_GUARD_PAUSED.load(Ordering::Acquire), 2);
+                assert!(capture().is_none());
+            }
+            assert_eq!(AUTO_GUARD_PAUSED.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(AUTO_GUARD_PAUSED.load(Ordering::Acquire), 0);
     }
 }

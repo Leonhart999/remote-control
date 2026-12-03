@@ -46,6 +46,7 @@ mod pipe;
 mod pipeline;
 mod power;
 mod present;
+mod privacy;
 mod proto;
 mod qsv;
 mod quality;

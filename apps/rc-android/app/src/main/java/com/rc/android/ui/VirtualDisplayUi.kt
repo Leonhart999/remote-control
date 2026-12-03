@@ -653,6 +653,9 @@ fun MonitorManagementSection(
     monitors: List<MonitorInfo>,
     currentIndex: Int,
     canCreate: Boolean,
+    privacyScreen: Boolean = false,
+    canTogglePrivacy: Boolean = false,
+    onTogglePrivacyScreen: () -> Unit = {},
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
@@ -664,6 +667,58 @@ fun MonitorManagementSection(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // Privacy screen card
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (privacyScreen) c.green.copy(alpha = 0.16f) else Color(0x14FFFFFF))
+                .border(
+                    width = 0.75.dp,
+                    color = if (privacyScreen) c.green.copy(alpha = 0.45f) else Color(0x22FFFFFF),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = s.privacyScreen,
+                    color = if (privacyScreen) c.green else RcInk.primary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = if (privacyScreen) s.privacyOnDesc else s.privacyOffDesc,
+                    color = RcInk.secondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .alpha(if (canTogglePrivacy) 1f else 0.42f)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (privacyScreen) c.red.copy(alpha = 0.24f) else c.accent)
+                    .border(
+                        width = 0.6.dp,
+                        color = if (privacyScreen) c.red.copy(alpha = 0.45f) else Color.Transparent,
+                        shape = RoundedCornerShape(999.dp),
+                    )
+                    .liquidPress(enabled = canTogglePrivacy, pressedScale = 0.94f, onClick = onTogglePrivacyScreen)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = if (privacyScreen) s.privacyActiveBtn else s.privacyTurnOnBtn,
+                    color = if (privacyScreen) c.red else Color.White,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,

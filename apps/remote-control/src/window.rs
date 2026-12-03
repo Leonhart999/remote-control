@@ -179,6 +179,10 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String::new()));
 /// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// True when host privacy screen is active (`Msg::PrivacyScreenState`).
+static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
+/// Last privacy screen error sent by host (`Msg::PrivacyScreenState`).
+static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
 /// Visible top-level windows reported by the host (on-demand when the display menu opens).
 static REMOTE_WINDOWS: Mutex<Vec<WindowDesc>> = Mutex::new(Vec::new());
 /// True when host has no display (`HINT_NO_DISPLAY`).
@@ -328,6 +332,29 @@ pub fn set_no_display(on: bool) {
 
 pub fn no_display() -> bool {
     NO_DISPLAY.load(Ordering::SeqCst)
+}
+
+pub fn set_privacy_screen(on: bool, error: String) {
+    PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+    *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
+    crate::toolbar::on_privacy_changed();
+}
+
+pub fn privacy_screen() -> bool {
+    PRIVACY_SCREEN.load(Ordering::SeqCst)
+}
+
+pub fn privacy_error() -> Option<String> {
+    PRIVACY_ERR.lock().unwrap().clone()
+}
+
+pub fn clear_privacy_error() {
+    *PRIVACY_ERR.lock().unwrap() = None;
+}
+
+pub fn request_privacy_screen(on: bool) {
+    clear_privacy_error();
+    send_ctrl(Msg::SetPrivacyScreen { on });
 }
 
 pub fn send_ctrl(msg: Msg) {
@@ -497,6 +524,8 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         bail!("only one session window per process");
     }
     HAS_FRAME.store(false, Ordering::Release);
+    PRIVACY_SCREEN.store(false, Ordering::SeqCst);
+    *PRIVACY_ERR.lock().unwrap() = None;
     unsafe {
         let inst = GetModuleHandleW(None)?;
         let class = w!("remote-control-session");

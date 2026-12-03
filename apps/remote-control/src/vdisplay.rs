@@ -977,10 +977,32 @@ fn attach_sudo_display(
     let icon_snap = (!before.is_empty()).then(crate::desktop_icons::capture).flatten();
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
 
-    let Some(mut path) = wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) else {
-        // Remove it, or the driver keeps an orphan display nobody tracks.
-        let _ = sudo_remove_display(guid);
-        bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+    let mut path = match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_millis(1200)) {
+        Some(p) => p,
+        None => {
+            // Windows CCD may remember this SudoVDA target as inactive (e.g. after
+            // privacy screen restored physical-only topology or user chose "PC screen only").
+            let _ = sudo_ping();
+            log!(
+                "vdisplay: target {} did not appear active within 1.2 s; switching to Extend topology",
+                out.target_id
+            );
+            unsafe {
+                let rc = SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                if rc != ERROR_SUCCESS.0 as i32 {
+                    log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
+                }
+            }
+            let _ = sudo_ping();
+            match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) {
+                Some(p) => p,
+                None => {
+                    // Remove it, or the driver keeps an orphan display nobody tracks.
+                    let _ = sudo_remove_display(guid);
+                    bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+                }
+            }
+        }
     };
     // SudoVDA drops every display when no IOCTL comes for ~3 s, and the
     // watchdog only pings once this display is listed: ping along the way.
@@ -1818,6 +1840,41 @@ enum DpiApply {
     Failed,
 }
 
+fn dpi_percent_from_rel(min_scale_rel: i32, cur_scale_rel: i32) -> Option<u16> {
+    let recommended_idx = min_scale_rel.unsigned_abs() as i32;
+    let cur_idx = recommended_idx.checked_add(cur_scale_rel)?;
+    usize::try_from(cur_idx).ok().and_then(|i| DPI_SCALE_STEPS.get(i).copied())
+}
+
+/// Queries the current per-monitor DPI scaling percentage (e.g. `100`, `125`, `150`, `175`)
+/// for a display source via `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`.
+pub(crate) fn query_monitor_dpi(adapter_luid: LUID, source_id: u32) -> Option<u16> {
+    let mut get_pkt = DisplayConfigDpiGet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
+            size: size_of::<DisplayConfigDpiGet>() as u32,
+            adapterId: adapter_luid,
+            id: source_id,
+        },
+        min_scale_rel: 0,
+        cur_scale_rel: 0,
+        max_scale_rel: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut get_pkt.header) } != ERROR_SUCCESS.0 as i32 {
+        return None;
+    }
+    dpi_percent_from_rel(get_pkt.min_scale_rel, get_pkt.cur_scale_rel)
+}
+
+/// Applies per-monitor DPI scaling (`target_percent`, snapped to the nearest valid
+/// Windows DPI step) to a display source. Returns `true` if already at that scale or applied.
+pub(crate) fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16) -> bool {
+    if target_percent == 0 {
+        return true;
+    }
+    apply_monitor_dpi(adapter_luid, source_id, snap_dpi(target_percent)) != DpiApply::Failed
+}
+
 fn compute_dpi_scale_rel(
     min_scale_rel: i32,
     cur_scale_rel: i32,
@@ -1993,6 +2050,21 @@ mod tests {
         assert_eq!(compute_dpi_scale_rel(0, 2, 2, 300), Some((2, false)));
         // Invalid step returns None.
         assert_eq!(compute_dpi_scale_rel(0, 0, 4, 110), None);
+    }
+
+    #[test]
+    fn dpi_percent_from_rel_decodes_steps() {
+        // Recommended 100% (min=0), current 100% (cur=0) -> 100.
+        assert_eq!(dpi_percent_from_rel(0, 0), Some(100));
+        // Recommended 175% (min=-3), current 175% (cur=0) -> 175.
+        assert_eq!(dpi_percent_from_rel(-3, 0), Some(175));
+        // Recommended 175% (min=-3), current 150% (cur=-1) -> 150.
+        assert_eq!(dpi_percent_from_rel(-3, -1), Some(150));
+        // Recommended 175% (min=-3), current 200% (cur=1) -> 200.
+        assert_eq!(dpi_percent_from_rel(-3, 1), Some(200));
+        // Out of bounds returns None.
+        assert_eq!(dpi_percent_from_rel(0, -1), None);
+        assert_eq!(dpi_percent_from_rel(0, 99), None);
     }
 
     #[test]

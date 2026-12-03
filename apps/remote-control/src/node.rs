@@ -304,6 +304,8 @@ struct Shared {
     fallback_wake: Notify,
     /// Host virtual display manager (present when `opts.manage_vdisplays` is true).
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
+    /// Host privacy screen controller (exclusive virtual display + physical displays off).
+    privacy: crate::privacy::PrivacyController,
 }
 
 #[derive(Clone)]
@@ -1738,6 +1740,11 @@ impl Node {
                 None,
             )
         });
+        let privacy = crate::privacy::PrivacyController::new(
+            opts.key.clone(),
+            opts.service,
+            vdisplay.clone(),
+        );
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             detoured: detoured.into(),
             meets: Mutex::default(),
@@ -1751,6 +1758,7 @@ impl Node {
             fallback: Default::default(),
             fallback_wake: Notify::new(),
             vdisplay,
+            privacy,
         });
         if let Some(vd) = &sh.vdisplay {
             let weak = Arc::downgrade(&sh);
@@ -1834,6 +1842,8 @@ impl Node {
         // After the sessions on them are gone, and before the service may
         // start: it would not know the controllers' displays (they would
         // never expire), and the persistent ones need pings until it does.
+        // Restore physical displays BEFORE tearing down virtual displays on handoff.
+        self.sh.privacy.shutdown(false);
         if let Some(vd) = &self.sh.vdisplay {
             vd.shutdown(true);
         }
@@ -1888,6 +1898,8 @@ impl Node {
         }
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
         self.sh.close_endpoint(left).await;
+        // Always restore physical displays BEFORE closing SudoVDA virtual displays.
+        self.sh.privacy.shutdown(code == net::CLOSE_SHUTDOWN);
         if let Some(vd) = &self.sh.vdisplay {
             // In service mode, helper stops on user switch / logoff are followed
             // by a new helper within ~0.5s: keeping the persistent displays
@@ -1964,6 +1976,12 @@ impl Node {
                     h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 host::close_sessions(net::CLOSE_DISCONNECTED);
+                let privacy = self.sh.privacy.clone();
+                if privacy.is_active() {
+                    let _ = std::thread::Builder::new()
+                        .name("privacy-disconnect".into())
+                        .spawn(move || privacy.on_host_disconnect());
+                }
                 Ok(String::new())
             }
             "dismiss" => {
@@ -2353,6 +2371,12 @@ impl Node {
         };
         if active_match {
             host::close_sessions(net::CLOSE_DISCONNECTED);
+            let privacy = self.sh.privacy.clone();
+            if privacy.is_active() {
+                let _ = std::thread::Builder::new()
+                    .name("privacy-revoke".into())
+                    .spawn(move || privacy.on_host_disconnect());
+            }
         }
         let removed = self.sh.drop_guest(id, "revoked");
         if removed {
@@ -3338,6 +3362,7 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floo
         device.to_string(),
         name.clone(),
         sh.vdisplay.clone(),
+        sh.privacy.clone(),
         floor,
     )
     .await;
@@ -3531,7 +3556,7 @@ fn can_yield_idle_hosting(host_id: EndpointId, uses: u32, incoming: EndpointId, 
     host_id != incoming && uses == 0 && auto_accept
 }
 
-fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
+fn start_hosting(sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
     if let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
         h.uses += 1;
         h.idle_since = None;
@@ -3541,9 +3566,16 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bar = {
         let cut = cut.clone();
+        let privacy = sh.privacy.clone();
         ctlbar::show(name, move || {
             cut.store(true, std::sync::atomic::Ordering::SeqCst);
             host::close_sessions(net::CLOSE_DISCONNECTED);
+            if privacy.is_active() {
+                let p = privacy.clone();
+                let _ = std::thread::Builder::new()
+                    .name("privacy-ctlbar-disconnect".into())
+                    .spawn(move || p.on_host_disconnect());
+            }
         })
     };
     st.hosting = Some(Hosting { id, name: name.to_string(), _bar: bar, uses: 1, idle_since: None, cut });

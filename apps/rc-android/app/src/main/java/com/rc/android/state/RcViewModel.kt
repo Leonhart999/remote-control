@@ -684,6 +684,17 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeInstallVirtualDisplayDriver() }
     }
 
+    fun togglePrivacyScreen() {
+        val st = _ui.value
+        if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED) {
+            openCreateVirtualDisplay(forNoDisplay = false)
+            return
+        }
+        val next = !st.privacyScreen
+        _ui.update { it.copy(vdisplayError = null) }
+        ioExecutor.execute { RcNative.nativeSetPrivacyScreen(next) }
+    }
+
     fun selectMonitor(index: Int) {
         if (_ui.value.currentMonitorIndex != index) {
             decoder.markStreamSwitch()
@@ -1365,6 +1376,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (message.isNotEmpty()) {
             _ui.update { it.copy(vdisplayError = message) }
             mainHandler.post { showToast(message) }
+        }
+    }
+
+    override fun onPrivacyScreenState(on: Boolean, error: String) {
+        _ui.update { it.copy(privacyScreen = on) }
+        if (error.isNotEmpty()) {
+            mainHandler.post { showToast(error) }
         }
     }
 

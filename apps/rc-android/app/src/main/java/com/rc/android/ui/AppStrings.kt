@@ -138,6 +138,11 @@ data class RcStrings(
     val monKindTemp: String,
     val monKindAuto: String,
     val closeVirtualDisplay: String,
+    val privacyScreen: String,
+    val privacyOnDesc: String,
+    val privacyOffDesc: String,
+    val privacyActiveBtn: String,
+    val privacyTurnOnBtn: String,
     val createVirtualDisplay: String,
 
     // Fullscreen
@@ -319,6 +324,11 @@ val ZhRcStrings = RcStrings(
     monKindTemp = "临时",
     monKindAuto = "自动",
     closeVirtualDisplay = "关闭虚拟屏",
+    privacyScreen = "隐私屏",
+    privacyOnDesc = "物理屏已熄灭 · 断开自动锁屏恢复",
+    privacyOffDesc = "熄灭对方物理屏，断开后自动锁屏",
+    privacyActiveBtn = "已开启 · 关闭",
+    privacyTurnOnBtn = "开启",
     createVirtualDisplay = "新建虚拟屏",
 
     fsTrackpad = "触控板",
@@ -483,6 +493,11 @@ val EnRcStrings = RcStrings(
     monKindTemp = "Temp",
     monKindAuto = "Auto",
     closeVirtualDisplay = "Close virtual display",
+    privacyScreen = "Privacy Screen",
+    privacyOnDesc = "Physical screen off · locks on disconnect",
+    privacyOffDesc = "Blanks remote physical screen; locks on drop",
+    privacyActiveBtn = "Active · Off",
+    privacyTurnOnBtn = "Turn On",
     createVirtualDisplay = "New virtual display",
 
     fsTrackpad = "Trackpad",

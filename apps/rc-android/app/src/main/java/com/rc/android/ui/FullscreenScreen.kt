@@ -195,6 +195,7 @@ fun FullscreenScreen(
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
+    onTogglePrivacyScreen: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
@@ -1430,6 +1431,18 @@ fun FullscreenScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (state.privacyScreen) {
+                                    Text(
+                                        text = s.privacyScreen,
+                                        color = c.green,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(c.green.copy(alpha = 0.18f))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                             if (activeWin != null && activeWin.title.isNotEmpty()) {
                                 Text(
@@ -1460,6 +1473,9 @@ fun FullscreenScreen(
                             currentIndex = state.currentMonitorIndex,
                             canCreate = state.sessionPhase == SessionPhase.Connected &&
                                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS,
+                            privacyScreen = state.privacyScreen,
+                            canTogglePrivacy = state.sessionPhase == SessionPhase.Connected,
+                            onTogglePrivacyScreen = onTogglePrivacyScreen,
                             onSelectMonitor = { idx ->
                                 onSelectMonitor(idx)
                                 onMenuExpandedChange(false)

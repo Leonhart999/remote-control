@@ -186,6 +186,7 @@ pub async fn session(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    privacy: crate::privacy::PrivacyController,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
@@ -194,17 +195,31 @@ pub async fn session(
     }
     let id = conn.stable_id();
     ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
-    let r = stream(&conn, send, &mut recv, hello, cfg, service, peer_id.clone(), peer_name, vdisplay.clone(), floor).await;
+    let r = stream(
+        &conn,
+        send,
+        &mut recv,
+        hello,
+        cfg,
+        service,
+        peer_id.clone(),
+        peer_name,
+        vdisplay.clone(),
+        privacy.clone(),
+        floor,
+    )
+    .await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
     let still_active = {
         let mut peers = ACTIVE_PEERS.lock().unwrap();
         peers.retain(|(sid, _)| *sid != id);
         peers.iter().any(|(_, p)| p == &peer_id)
     };
-    if !still_active
-        && let Some(vd) = &vdisplay
-    {
-        vd.on_peer_disconnected(&peer_id);
+    if !still_active {
+        privacy.on_peer_disconnected(&peer_id);
+        if let Some(vd) = &vdisplay {
+            vd.on_peer_disconnected(&peer_id);
+        }
     }
     r
 }
@@ -241,6 +256,7 @@ async fn stream(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    privacy: crate::privacy::PrivacyController,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
@@ -254,6 +270,7 @@ async fn stream(
     if let Some(vd) = &vdisplay {
         vd.on_peer_connected(&peer_id);
     }
+    let privacy_active = privacy.on_peer_connected(&peer_id);
 
     // Plan §3.7 initial monitor selection (rules 1-6) before capture starts.
     let init_driver_state = match &vdisplay {
@@ -329,6 +346,9 @@ async fn stream(
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let _ = wtx.send(driver_status_msg(init_driver_state));
+    if privacy_active {
+        let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
+    }
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         std::thread::Builder::new().name("capture".into()).spawn(move || pipeline::run(cfg, tx, sh, info))?
@@ -399,6 +419,7 @@ async fn stream(
         clip.as_deref(),
         &audio_host,
         vdisplay.as_ref(),
+        &privacy,
         &peer_id,
         &peer_name,
         read_only,
@@ -660,6 +681,7 @@ async fn control_loop(
     clip: Option<&ClipSync>,
     audio_host: &AudioHost,
     vdisplay: Option<&VirtualDisplayManager>,
+    privacy: &crate::privacy::PrivacyController,
     peer_id: &str,
     peer_name: &str,
     read_only: bool,
@@ -889,6 +911,16 @@ async fn control_loop(
                     });
                     continue;
                 };
+                if privacy.is_active() && vd.list().len() <= 1 {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr(
+                            "隐私屏开启期间无法关闭最后一个虚拟屏，请先关闭隐私屏",
+                            "Cannot close the last virtual display while privacy screen is active; disable privacy screen first",
+                        )
+                        .into(),
+                    });
+                    continue;
+                }
                 let res = tokio::task::spawn_blocking(move || vd.close_by_id(&id)).await;
                 match res {
                     Ok(Ok(_)) => {
@@ -951,6 +983,64 @@ async fn control_loop(
                                 }
                             }
                         });
+                    }
+                }
+            }
+            Msg::SetPrivacyScreen { on } => {
+                if read_only {
+                    let _ = wtx.send(Msg::PrivacyScreenState {
+                        on: privacy.is_active(),
+                        error: crate::i18n::tr("只读连接无法开关隐私屏", "Read-only connection cannot toggle privacy screen").into(),
+                    });
+                    continue;
+                }
+                let p = privacy.clone();
+                let cid = peer_id.to_string();
+                let pname = peer_name.to_string();
+                if on {
+                    let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname)).await;
+                    match res {
+                        Ok(Ok(target_id)) => {
+                            sh.target_window.store(0, Ordering::Release);
+                            crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
+                        }
+                        Ok(Err(e)) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("{e:#}"),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("internal error: {e}"),
+                            });
+                        }
+                    }
+                } else {
+                    let res = tokio::task::spawn_blocking(move || p.disable(false)).await;
+                    match res {
+                        Ok(Ok(())) => {
+                            sh.target_window.store(0, Ordering::Release);
+                            crate::monitors::set_wanted_id(&sh.monitors, None, true);
+                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new() });
+                        }
+                        Ok(Err(e)) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("{e:#}"),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("internal error: {e}"),
+                            });
+                        }
                     }
                 }
             }

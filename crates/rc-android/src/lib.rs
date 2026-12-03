@@ -297,6 +297,19 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_privacy_screen_state(&self, on: bool, error: &str) {
+        self.with_env(|env, obj| {
+            if let Ok(err) = env.new_string(error) {
+                let _ = env.call_method(
+                    obj,
+                    "onPrivacyScreenState",
+                    "(ZLjava/lang/String;)V",
+                    &[JValue::Bool(if on { 1 } else { 0 }), JValue::Object(&err)],
+                );
+            }
+        });
+    }
+
     fn on_vdisplay_pref(&self, pref_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(pref_json) {
@@ -931,6 +944,17 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInstallVi
 ) {
     if let Some(eng) = get_engine() {
         eng.install_virtual_display_driver();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivacyScreen(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    on: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_privacy_screen(on != 0);
     }
 }
 

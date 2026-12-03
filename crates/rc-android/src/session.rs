@@ -65,6 +65,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_pos(&self, visible: bool, x: i32, y: i32);
     fn on_vdriver_status(&self, status: i32, error: &str);
     fn on_vdisplay_error(&self, message: &str);
+    fn on_privacy_screen_state(&self, on: bool, error: &str);
     fn on_vdisplay_pref(&self, pref_json: &str);
     fn on_audio_state(&self, audio_json: &str);
     fn on_audio_pcm(&self, sample_rate: i32, channels: i32, pcm16: &[u8]);
@@ -1291,6 +1292,9 @@ async fn run_session(
                 }
                 Msg::VirtualDisplayError { message } => {
                     cb.on_vdisplay_error(&message);
+                }
+                Msg::PrivacyScreenState { on, error } => {
+                    cb.on_privacy_screen_state(on, &error);
                 }
                 Msg::HostAudioState { volume, muted } => {
                     (peer.audio.on_host_audio_state)(volume, muted);
