@@ -654,6 +654,7 @@ fun MonitorManagementSection(
     currentIndex: Int,
     canCreate: Boolean,
     privacyScreen: Boolean = false,
+    pendingPrivacy: Boolean? = null,
     canTogglePrivacy: Boolean = false,
     onTogglePrivacyScreen: () -> Unit = {},
     onSelectMonitor: (Int) -> Unit,
@@ -684,7 +685,7 @@ fun MonitorManagementSection(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = s.privacyScreen,
+                    text = if (privacyScreen) s.privacyActive else s.privacyScreen,
                     color = if (privacyScreen) c.green else RcInk.primary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -693,7 +694,7 @@ fun MonitorManagementSection(
                     text = if (privacyScreen) s.privacyOnDesc else s.privacyOffDesc,
                     color = RcInk.secondary,
                     fontSize = 11.sp,
-                    maxLines = 1,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -707,11 +708,15 @@ fun MonitorManagementSection(
                         color = if (privacyScreen) c.red.copy(alpha = 0.45f) else Color.Transparent,
                         shape = RoundedCornerShape(999.dp),
                     )
-                    .liquidPress(enabled = canTogglePrivacy, pressedScale = 0.94f, onClick = onTogglePrivacyScreen)
+                    .liquidPress(enabled = canTogglePrivacy && pendingPrivacy == null, pressedScale = 0.94f, onClick = onTogglePrivacyScreen)
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             ) {
                 Text(
-                    text = if (privacyScreen) s.privacyActiveBtn else s.privacyTurnOnBtn,
+                    text = when (pendingPrivacy) {
+                        true -> s.privacyStarting
+                        false -> s.privacyStopping
+                        null -> if (privacyScreen) s.privacyActiveBtn else s.privacyTurnOnBtn
+                    },
                     color = if (privacyScreen) c.red else Color.White,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,

@@ -181,6 +181,7 @@ static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String:
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
 /// True when host privacy screen is active (`Msg::PrivacyScreenState`).
 static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
+static PRIVACY_REQUEST: Mutex<Option<(bool, std::time::Instant)>> = Mutex::new(None);
 /// Last privacy screen error sent by host (`Msg::PrivacyScreenState`).
 static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
 /// Visible top-level windows reported by the host (on-demand when the display menu opens).
@@ -335,6 +336,7 @@ pub fn no_display() -> bool {
 }
 
 pub fn set_privacy_screen(on: bool, error: String) {
+    *PRIVACY_REQUEST.lock().unwrap() = None;
     PRIVACY_SCREEN.store(on, Ordering::SeqCst);
     *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::on_privacy_changed();
@@ -352,9 +354,23 @@ pub fn clear_privacy_error() {
     *PRIVACY_ERR.lock().unwrap() = None;
 }
 
+pub fn pending_privacy() -> Option<bool> {
+    let mut request = PRIVACY_REQUEST.lock().unwrap();
+    if request.is_some_and(|(_, when)| when.elapsed().as_secs() >= 15) {
+        *request = None;
+        *PRIVACY_ERR.lock().unwrap() = Some(crate::i18n::tr("主机尚未确认，请重试", "No confirmation from host. Try again.").into());
+    }
+    request.map(|(on, _)| on)
+}
+
 pub fn request_privacy_screen(on: bool) {
+    if pending_privacy().is_some() { return; }
     clear_privacy_error();
-    send_ctrl(Msg::SetPrivacyScreen { on });
+    let mut request = PRIVACY_REQUEST.lock().unwrap();
+    if STATE.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on }).is_ok()) {
+        *request = Some((on, std::time::Instant::now()));
+    }
+
 }
 
 pub fn send_ctrl(msg: Msg) {

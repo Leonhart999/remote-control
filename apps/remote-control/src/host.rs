@@ -218,7 +218,7 @@ pub async fn session(
     if !still_active {
         privacy.on_peer_disconnected(&peer_id);
         if let Some(vd) = &vdisplay {
-            vd.on_peer_disconnected(&peer_id);
+            vd.on_peer_disconnected(&peer_id, privacy.protected_display().as_deref());
         }
     }
     r
@@ -347,7 +347,7 @@ async fn stream(
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let _ = wtx.send(driver_status_msg(init_driver_state));
     if privacy_active {
-        let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
+        let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: privacy.lock_error() });
     }
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
@@ -1003,9 +1003,9 @@ async fn control_loop(
                         Ok(Ok(target_id)) => {
                             sh.target_window.store(0, Ordering::Release);
                             crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
                             tokio::time::sleep(Duration::from_millis(150)).await;
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
-                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
                         }
                         Ok(Err(e)) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {
@@ -1026,8 +1026,8 @@ async fn control_loop(
                         Ok(Ok(())) => {
                             sh.target_window.store(0, Ordering::Release);
                             crate::monitors::set_wanted_id(&sh.monitors, None, true);
-                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new() });
+                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
                         Ok(Err(e)) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {

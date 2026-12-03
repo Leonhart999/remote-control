@@ -487,6 +487,7 @@ struct Look {
     vdriver_error: String,
     vdisplay_error: Option<String>,
     privacy_screen: bool,
+    privacy_pending: Option<bool>,
     privacy_error: Option<String>,
     no_display: bool,
     audio_enabled: bool,
@@ -514,6 +515,7 @@ fn look() -> Look {
         vdriver_error,
         vdisplay_error: window::vdisplay_error(),
         privacy_screen: window::privacy_screen(),
+        privacy_pending: window::pending_privacy(),
         privacy_error: window::privacy_error(),
         no_display: window::no_display(),
         audio_enabled: audio::config::viewer_enabled(),
@@ -1017,7 +1019,7 @@ fn tip(part: Part, look: &Look) -> Option<String> {
                 if is_en() {
                     format!("Privacy screen ON (physical display off) · {base}")
                 } else {
-                    format!("隐私屏已开启（对方物理屏已熄灭）· {base}")
+                    format!("隐私屏已开启 · {base}")
                 }
             } else {
                 base
@@ -2538,10 +2540,11 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
     // Privacy screen toggle section at top of Displays menu.
     if look.input {
         let pv_h = px(44);
-        let btn_txt = if look.privacy_screen {
-            tr("已开启 · 关闭", "Active · Off")
-        } else {
-            tr("开启", "Turn on")
+        let btn_txt = match look.privacy_pending {
+            Some(true) => tr("正在开启…", "Turning on…"),
+            Some(false) => tr("正在关闭…", "Turning off…"),
+            None if look.privacy_screen => tr("关闭", "Turn off"),
+            None => tr("开启", "Turn on"),
         };
         let btn_w = c.text_width(btn_txt, f_xs) + px(22);
         let btn_h = px(24);
@@ -2555,15 +2558,15 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         });
         elems.push(MonElem::Text {
             r: rect(pad + px(12), y + px(5), btn_l - px(8), y + px(23)),
-            text: tr("隐私屏", "Privacy Screen").into(),
+            text: if look.privacy_screen { tr("隐私屏已开启", "Privacy screen on") } else { tr("隐私屏", "Privacy screen") }.into(),
             color: if look.privacy_screen { pal.green_fg } else { pal.text },
             center: false,
             font: MonFont::Bold,
         });
         let pv_sub = if look.privacy_screen {
-            tr("物理屏已熄灭 · 断开自动锁屏恢复", "Physical screen off · locks on drop")
+            tr("断开 12 秒未重连，将锁定对方电脑", "Locks PC after 12 s without reconnecting")
         } else {
-            tr("熄灭对方物理屏，断开后自动锁屏", "Blanks physical screen; locks on drop")
+            tr("开启后，对方屏幕不再显示桌面", "Hides the desktop on the remote screen")
         };
         elems.push(MonElem::Text {
             r: rect(pad + px(12), y + px(23), btn_l - px(8), y + px(39)),
@@ -2579,7 +2582,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
             action: MonAction::TogglePrivacy,
             style: if look.privacy_screen { BtnStyle::Danger } else { BtnStyle::Primary },
             active: false,
-            disabled: false,
+            disabled: look.privacy_pending.is_some(),
             font: MonFont::Tiny,
         });
         y += pv_h + px(6);
@@ -4826,6 +4829,7 @@ mod tests {
             vdriver_error: String::new(),
             vdisplay_error: None,
             privacy_screen: false,
+            privacy_pending: None,
             privacy_error: None,
             no_display: false,
             audio_enabled: true,

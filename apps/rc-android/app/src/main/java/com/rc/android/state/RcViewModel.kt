@@ -684,14 +684,25 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeInstallVirtualDisplayDriver() }
     }
 
+    private val privacyTimeout = Runnable {
+        val st = _ui.value
+        if (st.pendingPrivacy != null) {
+            _ui.update { it.copy(pendingPrivacy = null) }
+            showToast(com.rc.android.ui.resolveRcStrings(st.appLanguage).privacyTimeout)
+        }
+    }
+
     fun togglePrivacyScreen() {
         val st = _ui.value
+        if (st.pendingPrivacy != null) return
         if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED) {
             openCreateVirtualDisplay(forNoDisplay = false)
             return
         }
         val next = !st.privacyScreen
-        _ui.update { it.copy(vdisplayError = null) }
+        _ui.update { it.copy(vdisplayError = null, pendingPrivacy = next) }
+        mainHandler.removeCallbacks(privacyTimeout)
+        mainHandler.postDelayed(privacyTimeout, 15_000L)
         ioExecutor.execute { RcNative.nativeSetPrivacyScreen(next) }
     }
 
@@ -1112,6 +1123,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             maybeAutoOpenNoDisplay(
                 st.copy(
                     sessionPhase = phase,
+                    pendingPrivacy = if (phase == SessionPhase.Connected) st.pendingPrivacy else null,
                     sessionMessage = message,
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
@@ -1380,7 +1392,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onPrivacyScreenState(on: Boolean, error: String) {
-        _ui.update { it.copy(privacyScreen = on) }
+        mainHandler.removeCallbacks(privacyTimeout)
+        _ui.update { it.copy(privacyScreen = on, pendingPrivacy = null) }
         if (error.isNotEmpty()) {
             mainHandler.post { showToast(error) }
         }

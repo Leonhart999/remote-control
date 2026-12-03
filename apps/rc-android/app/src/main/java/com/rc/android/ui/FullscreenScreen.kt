@@ -1474,6 +1474,7 @@ fun FullscreenScreen(
                             canCreate = state.sessionPhase == SessionPhase.Connected &&
                                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS,
                             privacyScreen = state.privacyScreen,
+                            pendingPrivacy = state.pendingPrivacy,
                             canTogglePrivacy = state.sessionPhase == SessionPhase.Connected,
                             onTogglePrivacyScreen = onTogglePrivacyScreen,
                             onSelectMonitor = { idx ->

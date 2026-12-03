@@ -168,6 +168,7 @@ struct ActivePrivacy {
     icon_snap: Option<desktop_icons::Snapshot>,
     auto_guard_pause: Option<desktop_icons::AutoGuardPause>,
     input_blocker: Option<InputBlocker>,
+    lock_failed: bool,
 }
 
 struct Inner {
@@ -352,6 +353,7 @@ impl PrivacyController {
             icon_snap,
             auto_guard_pause: Some(auto_guard_pause),
             input_blocker: blocker,
+            lock_failed: false,
         });
         log!(
             "privacy: enabled (virtual={} {}, primary={}x{}@{}Hz dpi={}%, had_physical={had_physical})",
@@ -378,7 +380,19 @@ impl PrivacyController {
         log!("privacy: disabling (lock_first={lock_first}, had_physical={})", active.had_physical);
 
         if lock_first {
-            lock_workstation_and_wait(self.inner.service);
+            let locked = lock_workstation_and_wait(self.inner.service);
+            if active.had_physical && !locked {
+                log!("privacy: could not confirm the workstation lock; keeping physical displays off");
+                active.lock_failed = true;
+                *self.inner.state.lock().unwrap() = Some(active);
+                bail!(
+                    "{}",
+                    tr(
+                        "未确认 Windows 已锁定，物理屏保持关闭",
+                        "Could not confirm the Windows lock; physical displays remain off",
+                    )
+                );
+            }
             // In service mode (SYSTEM), attach this thread to the active input desktop
             // (Winlogon) so SetDisplayConfig succeeds directly on the lock screen.
             let _ = crate::desktop::follow();
@@ -436,6 +450,16 @@ impl PrivacyController {
 
         log!("privacy: disabled and displays restored");
         Ok(())
+    }
+
+    pub fn protected_display(&self) -> Option<String> {
+        self.inner.state.lock().unwrap().as_ref().map(|a| a.target_vdisp_id.clone())
+    }
+
+    pub fn lock_error(&self) -> String {
+        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.lock_failed) {
+            tr("上次断开后未能确认锁屏，隐私屏仍开启", "Windows lock was not confirmed after disconnect. Privacy screen remains on.").into()
+        } else { String::new() }
     }
 
     /// Called when `peer_id` connects: cancels any pending disconnect grace timer
@@ -739,11 +763,29 @@ fn restore_display_config(
     }
 }
 
-/// Locks Windows and waits briefly for the desktop to leave `Default` (so the
-/// unlocked desktop is never visible when physical displays come back on).
-fn lock_workstation_and_wait(service: bool) {
-    if !crate::desktop::user_desktop_shown() {
-        return;
+/// A secure desktop can also be a UAC prompt. Only WTS can confirm the session lock.
+fn session_locked() -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTSFreeMemory,
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    };
+    let mut buf = windows::core::PWSTR::null();
+    let mut len = 0;
+    unsafe {
+        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION,
+            WTSSessionInfoEx, &mut buf, &mut len).is_err() || buf.is_null() { return false; }
+        let locked = len as usize >= size_of::<WTSINFOEXW>() && {
+            let info = &*buf.0.cast::<WTSINFOEXW>();
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+        };
+        WTSFreeMemory(buf.0.cast());
+        locked
+    }
+}
+
+fn lock_workstation_and_wait(service: bool) -> bool {
+    if session_locked() {
+        return true;
     }
     let locked = if service {
         // Service helper runs as SYSTEM; LockWorkStation requires the interactive user's security context.
@@ -764,24 +806,25 @@ fn lock_workstation_and_wait(service: bool) {
     }
     let deadline = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < deadline {
-        if !crate::desktop::user_desktop_shown() {
+        if session_locked() {
             log!("privacy: workstation locked before restoring physical displays");
-            return;
+            return true;
         }
         thread::sleep(Duration::from_millis(100));
     }
     // Second fallback in service mode if impersonated LockWorkStation was ignored.
-    if service && crate::desktop::user_desktop_shown() {
+    if service {
         let _ = spawn_lock_as_user();
         let deadline2 = Instant::now() + Duration::from_millis(1200);
         while Instant::now() < deadline2 {
-            if !crate::desktop::user_desktop_shown() {
+            if session_locked() {
                 log!("privacy: workstation locked via rundll32 fallback");
-                return;
+                return true;
             }
             thread::sleep(Duration::from_millis(100));
         }
     }
+    false
 }
 
 fn spawn_lock_as_user() -> Result<()> {
