@@ -3,8 +3,9 @@
 //! below it the picture, a child window the render thread draws into (see
 //! present.rs). Mouse events on the picture and keyboard events in the
 //! window go to the host.
-//! While the window has focus and input is captured, a low-level keyboard
-//! hook sends system keys (Win, Alt+Tab, Ctrl+Esc) to the host too.
+//! While the window is in full screen, has focus and input is captured, a
+//! low-level keyboard hook sends system keys (Win, Alt+Tab, Ctrl+Esc) to the
+//! host too; in windowed mode system keys and local global hotkeys stay local.
 //! Ctrl+Alt+Shift+Q closes the window (Alt+F4 goes to the host);
 //! Ctrl+Alt+Shift+Z releases keyboard and mouse until the picture is clicked;
 //! Ctrl+Alt+Shift+Left / Right / 1..9 switch the host's display;
@@ -33,7 +34,7 @@ use windows::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_MENU, VK_SHIFT,
+                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -712,6 +713,9 @@ fn toggle_fullscreen_on_ui(hwnd: HWND) {
     unsafe {
         match before {
             Some(wp) => {
+                send(Msg::ReleaseAll);
+                ROUTER.with_borrow_mut(KeyRouter::clear);
+                remove_hook();
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPlacement(hwnd, &wp);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -726,6 +730,13 @@ fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 *FULL.lock().unwrap() = Some(wp);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+                if GetForegroundWindow() == hwnd {
+                    let pic = picture();
+                    if !pic.is_invalid() && GetFocus() != pic {
+                        let _ = SetFocus(Some(pic));
+                    }
+                    install_hook();
+                }
                 log!("full screen on");
             }
         }
@@ -782,12 +793,30 @@ fn hook_on() -> bool {
     HOOK.get().is_some()
 }
 
+/// Low-level keyboard hook is only active in full screen (like Windows mstsc):
+/// windowed mode leaves `Win`, `Alt+Tab`, and local global hotkeys to this PC.
+fn should_install_hook(captured: bool, is_fullscreen: bool) -> bool {
+    captured && is_fullscreen
+}
+
+/// Only hide the local pointer on `Msg::CursorHidden` in full screen; windowed
+/// mode falls back to the local arrow so the user never flies blind.
+fn should_hide_cursor(is_fullscreen: bool) -> bool {
+    is_fullscreen
+}
+
+/// In windowed mode (hook off), keep `Win` and `Win+<key>` chords local so
+/// pressing `Win`, `Win+D`, or `Win+Shift+S` never leaks a Start Menu tap to the host.
+fn is_local_win_chord(vk: u32, pressed: bool, win_down: bool) -> bool {
+    vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 || (pressed && win_down)
+}
+
 fn install_hook() {
     #[cfg(feature = "preview")]
     if PREVIEW_MODE.load(Ordering::Relaxed) {
         return;
     }
-    if hook_on() || !captured() {
+    if hook_on() || !should_install_hook(captured(), fullscreen()) {
         return;
     }
     let r = unsafe {
@@ -900,7 +929,7 @@ fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
     let mut to_destroy = drain_evicted_built(&evicted);
     let id = match c.shown {
         Shown::Local => return (None, to_destroy),
-        Shown::Hidden => return (Some(None), to_destroy),
+        Shown::Hidden => return (if should_hide_cursor(fullscreen()) { Some(None) } else { None }, to_destroy),
         Shown::Remote(id) => id,
     };
     let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
@@ -995,7 +1024,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let test = STATE.get().is_some_and(|s| s.hook_test) && kb.dwExtraInfo == HOOK_TEST_MARK;
     // Injected events include a host on this same computer replaying our own
     // keys; sending them again would loop.
-    if (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0 && !test) || !active() {
+    if (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0 && !test) || !active() || !fullscreen() {
         return false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
@@ -1125,6 +1154,9 @@ fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     }
     if hook_on() {
         return true;
+    }
+    if is_local_win_chord(vk, pressed, down(VK_LWIN) || down(VK_RWIN)) {
+        return false;
     }
     if hotkey && vk == 'Z' as u32 {
         release();
@@ -1537,7 +1569,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::viewer_cursor_target_size;
+    use super::{is_local_win_chord, should_hide_cursor, should_install_hook, viewer_cursor_target_size};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
     #[test]
     fn cursor_target_size_matches_host_physical_screen_proportion() {
@@ -1562,5 +1595,25 @@ mod tests {
             viewer_cursor_target_size(72, 72, (2880, 1920), (2176, 1180), Some((2880, 1920))),
             (44, 44)
         );
+    }
+
+    #[test]
+    fn windowed_mode_keeps_hook_off_and_cursor_visible() {
+        assert!(!should_install_hook(true, false));
+        assert!(!should_install_hook(false, true));
+        assert!(should_install_hook(true, true));
+
+        assert!(!should_hide_cursor(false));
+        assert!(should_hide_cursor(true));
+
+        let lwin = VK_LWIN.0 as u32;
+        let rwin = VK_RWIN.0 as u32;
+        assert!(is_local_win_chord(lwin, true, false));
+        assert!(is_local_win_chord(lwin, false, false));
+        assert!(is_local_win_chord(rwin, true, false));
+        assert!(is_local_win_chord('S' as u32, true, true));
+        // Key releases of non-Win keys still pass through so held remote keys never stick.
+        assert!(!is_local_win_chord('S' as u32, false, true));
+        assert!(!is_local_win_chord('S' as u32, true, false));
     }
 }
