@@ -517,6 +517,28 @@ impl Drop for StreamingBoost {
     }
 }
 
+/// Sends a benign zero-delta relative mouse move so DWM / Winlogon composes a
+/// fresh frame when DXGI Desktop Duplication starts on an idle post-RDP screen.
+fn nudge_desktop_composition() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
 /// Runs until `sh.stop` is set. Rebuilds everything after a desktop switch,
 /// mode change or error.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>) {
@@ -546,7 +568,8 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 cached_gpu = None;
                 parked = None;
                 let s = format!("{e:#}");
-                sh.no_display.store(s.contains(crate::monitors::NO_DISPLAY), Ordering::Relaxed);
+                let no_disp = s.contains(crate::monitors::NO_DISPLAY) || crate::monitors::probe(&sh.monitors).is_empty();
+                sh.no_display.store(no_disp, Ordering::Relaxed);
                 if s != last_err {
                     log!("capture: {s} (retrying)");
                     last_err = s;
@@ -1304,6 +1327,8 @@ fn stream(
     let mut no_output_since: Option<Instant> = None;
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
+    let stream_start = Instant::now();
+    let mut nudged_display = false;
     let mut desktop_checked = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {
         // The viewer picked another display: at once, not at the next 200 ms check.
@@ -1422,7 +1447,20 @@ fn stream(
                 last_new_frame = Instant::now();
                 refining = false;
             }
-            Grab::Timeout => {}
+            Grab::Timeout => {
+                if frames == 0 && !have_image {
+                    let elapsed = stream_start.elapsed();
+                    if !nudged_display && elapsed >= Duration::from_millis(1500) {
+                        nudged_display = true;
+                        log!("no initial frame after 1.5 s; waking display to prompt desktop composition");
+                        crate::power::wake_screen();
+                        nudge_desktop_composition();
+                    } else if elapsed >= Duration::from_secs(4) {
+                        log!("no initial frame after 4 s; reopening capture");
+                        return Ok(Next::Capture);
+                    }
+                }
+            }
             Grab::Lost => return Ok(Next::Capture),
             Grab::FormatMismatch { actual_fp16 } => {
                 if !actual_fp16 {

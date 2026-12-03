@@ -168,6 +168,7 @@ volumes:
 
 ```powershell
 remote-control set relay rcr1… public off host-only on   # 加入自建中转、关公网辅助、只被控
+remote-control set allow <主控设备ID或连接码>              # 授权主控机免确认连接（可重复多次添加多台运维机）
 remote-control set relay rcr1A… relay rcr1B…             # 多中转自动择优
 remote-control install-service                           # 安装后台服务（需管理员）
 ```
@@ -175,22 +176,33 @@ remote-control install-service                           # 安装后台服务（
 <details>
 <summary>查看全部 <code>set</code> 参数与批量部署 <code>.bat</code> 模板</summary>
 
-| 设置 | 值 | 对应界面 |
+| 设置 | 值 | 对应界面 / 说明 |
 |---|---|---|
 | `relay` | 中转码 `rcr1…` | 自建中转 |
+| `allow` | 主控设备 ID（64 位十六进制）或 `rc1…` 连接码 | 授权为「我的电脑」免确认连接，可重复多次添加多台运维机，热生效无需重启服务 |
+| `revoke` | 主控设备 ID 或 `rc1…` 连接码 | 撤销该主控机授权并断开其连接 |
 | `public` / `lan` | `on` / `off` | 公网辅助连接 / 局域网发现 |
 | `name` | 名称（`""` 用计算机名） | 设备名称 |
 | `language` | `auto` / `zh` / `en` | 语言 |
 | `boot` / `lock` / `awake` | `on` / `off` | 开机自启 / 锁屏控制 / 接通电源不睡眠（需后台服务） |
 | `host-only` | `on` / `off` | 只被控（仅命令行可开关，隐藏主控入口） |
 
+> 在主控电脑或手机的 **「设置 → 本机 → 设备 ID」** 点击复制（或在主控电脑运行 `remote-control id`），即可获取 64 位设备 ID；也可直接粘贴主控端生成的 `rc1…` 连接码。
+
 把 `部署.bat` 和 `remote-control.exe` 放同一文件夹（需要后台服务时右键「以管理员身份运行」）：
 
 ```bat
 @echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on
+"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <主控机1的ID或rc1连接码>
 "%~dp0remote-control.exe" install-service
 pause
+```
+
+后续新增第二台运维机或移除离职运维机时，无需重装，直接在被控机（或经远程终端）运行即可热生效：
+
+```powershell
+remote-control set allow <新运维机ID或rc1连接码>
+remote-control set revoke <旧运维机ID>
 ```
 
 </details>

@@ -5886,6 +5886,28 @@ impl App {
                         ui.painter().galley(at, g, pal().green.gamma_multiply(k.clamp(0.0, 1.0)));
                     }
                 });
+            if !snap.me.is_empty() {
+                let short_id = if snap.me.len() > 16 {
+                    format!("{}…{}", &snap.me[..8], &snap.me[snap.me.len() - 8..])
+                } else {
+                    snap.me.clone()
+                };
+                Item::new(Lead::Icon(ic::COPY), tr("设备 ID", "Device ID"))
+                    .desc(tr(
+                        "用于批量部署免确认授权（remote-control set allow <ID>）",
+                        "For batch deployment auto-accept (remote-control set allow <ID>)",
+                    ))
+                    .right_width(276.0)
+                    .show(ui, |ui| {
+                        if Btn::new(tr("复制", "Copy")).height(28.0).show(ui).clicked() {
+                            ui.ctx().copy_text(snap.me.clone());
+                            theme_toast = Some(tr("已复制本机设备 ID", "Device ID copied").into());
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&short_id).font(FontId::monospace(12.5)).color(pal().text2))
+                            .on_hover_text(&snap.me);
+                    });
+            }
             let cur_lang = i18n::pref();
             Item::new(Lead::Icon(ic::GLOBE), tr("语言", "Language"))
                 .desc(tr(

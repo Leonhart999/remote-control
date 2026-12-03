@@ -168,6 +168,7 @@ volumes:
 
 ```powershell
 remote-control set relay rcr1… public off host-only on   # Join private relay, disable public assist, host only
+remote-control set allow <controller-id-or-rc1-code>     # Authorize controller for auto-accept (repeatable)
 remote-control set relay rcr1A… relay rcr1B…             # Multiple relays with auto-selection
 remote-control install-service                           # Install background service (admin)
 ```
@@ -175,22 +176,33 @@ remote-control install-service                           # Install background se
 <details>
 <summary>All <code>set</code> options &amp; batch <code>deploy.bat</code> template</summary>
 
-| Setting | Value | In the window |
+| Setting | Value | In the window / Notes |
 |---|---|---|
 | `relay` | relay code `rcr1…` | Private Relays |
+| `allow` | 64-char hex device ID or `rc1…` code | Authorize controller as "My PC" (auto-accept); repeatable, hot-reloaded without restarting the service |
+| `revoke` | device ID or `rc1…` code | Revoke controller authorization and disconnect active sessions |
 | `public` / `lan` | `on` / `off` | Public Relay Assist / LAN Discovery |
 | `name` | name (`""` for computer name) | Device Name |
 | `language` | `auto` / `zh` / `en` | Language |
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
 | `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
 
+> Copy your controller's 64-char Device ID under **Settings → This Device → Device ID** (PC or Android), run `remote-control id` on the controller PC, or pass its `rc1…` connection code.
+
 Place `deploy.bat` next to `remote-control.exe` (**Run as administrator** if installing the service):
 
 ```bat
 @echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on
+"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <controller-id-or-rc1-code>
 "%~dp0remote-control.exe" install-service
 pause
+```
+
+To authorize additional ops machines or revoke an old one later (live, no service restart needed):
+
+```powershell
+remote-control set allow <second-controller-id-or-rc1-code>
+remote-control set revoke <old-controller-id>
 ```
 
 </details>

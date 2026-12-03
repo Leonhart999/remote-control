@@ -55,10 +55,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -79,6 +84,7 @@ import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
+    localDeviceId: String,
     customName: String,
     modelName: String,
     maxNameLen: Int,
@@ -141,6 +147,10 @@ fun SettingsScreen(
                 SectionHead(s.secThisDevice)
                 SettingsGroup {
                     NameRow(customName, modelName, maxNameLen, onSetName)
+                    if (localDeviceId.isNotBlank()) {
+                        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+                        DeviceIdRow(localDeviceId)
+                    }
                 }
                 Footnote(s.deviceNameFootnote)
 
@@ -459,6 +469,65 @@ private fun NameRow(customName: String, modelName: String, maxLen: Int, onSetNam
                     },
             )
         }
+    }
+}
+
+@Composable
+private fun DeviceIdRow(localDeviceId: String) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val ctx = LocalContext.current
+    var copiedTick by remember { mutableIntStateOf(0) }
+    var showCopied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedTick) {
+        if (copiedTick == 0) return@LaunchedEffect
+        showCopied = true
+        delay(1_500L)
+        showCopied = false
+    }
+
+    val shortId = remember(localDeviceId) {
+        if (localDeviceId.length > 16) {
+            "${localDeviceId.take(8)}…${localDeviceId.takeLast(8)}"
+        } else {
+            localDeviceId
+        }
+    }
+
+    fun copyId() {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("device_id", localDeviceId))
+        copiedTick++
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .liquidPress(pressedScale = 0.985f, onClick = { copyId() })
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = s.deviceIdLabel, color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = shortId,
+            color = c.label2,
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = if (showCopied) s.copiedTick else s.copyBtn,
+            color = if (showCopied) c.greenText else c.accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 

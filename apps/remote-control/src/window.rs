@@ -26,8 +26,8 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow, ScreenToClient,
+            BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
         UI::{
@@ -183,6 +183,14 @@ static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
 static REMOTE_WINDOWS: Mutex<Vec<WindowDesc>> = Mutex::new(Vec::new());
 /// True when host has no display (`HINT_NO_DISPLAY`).
 static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
+/// True once DXGI `Presenter` has presented at least one video frame into `PICTURE`.
+/// Until then, `picture_proc` paints a clean dark canvas in `WM_PAINT` so the
+/// uninitialized child window never shows solid white or lets background windows bleed through.
+static HAS_FRAME: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_frame_shown() {
+    HAS_FRAME.store(true, Ordering::Release);
+}
 /// Host-local cursor position in normalized stream coordinates (0..=65535), when not driven by controller.
 static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
 static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -488,6 +496,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     if STATE.set(state).is_err() {
         bail!("only one session window per process");
     }
+    HAS_FRAME.store(false, Ordering::Release);
     unsafe {
         let inst = GetModuleHandleW(None)?;
         let class = w!("remote-control-session");
@@ -1369,6 +1378,21 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 std::mem::take(&mut c.evicted)
             };
             destroy_cursors(drain_evicted_built(&leftover));
+        }
+        WM_PAINT => {
+            if !HAS_FRAME.load(Ordering::Acquire) {
+                unsafe {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if !hdc.0.is_null() {
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &ps.rcPaint, brush);
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_ERASEBKGND => return LRESULT(1),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

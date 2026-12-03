@@ -251,6 +251,7 @@ class MainActivity : ComponentActivity() {
                                     exit = fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { it / 3 },
                                 ) {
                                     SettingsScreen(
+                                        localDeviceId = state.localDeviceId,
                                         customName = state.customName,
                                         modelName = state.modelName,
                                         maxNameLen = RcViewModel.MAX_NAME_LEN,

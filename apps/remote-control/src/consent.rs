@@ -45,6 +45,8 @@ pub enum Kind {
     /// Not in the device list: met with a connection code, or on the LAN.
     New { via_code: bool },
     Trusted,
+    /// Headless / closed-lobby request to remember each other (`meet::EVENT_ASK`).
+    Remember,
 }
 
 /// Only allow or deny: the popup never changes what the device is to this
@@ -197,8 +199,11 @@ fn look() -> Look {
     }
 }
 
-fn allow_label() -> &'static str {
-    tr("允许", "Allow")
+fn allow_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Remember => tr("同意", "Agree"),
+        _ => tr("允许", "Allow"),
+    }
 }
 
 fn deny_label() -> &'static str {
@@ -242,14 +247,14 @@ impl Geo {
 }
 
 impl Popup {
-    /// 拒绝, then 允许 at the right edge: 30 high, at least 76 wide, 8 apart.
-    fn layout(dpi: f32) -> [(Hit, [f32; 4]); 2] {
+    /// 拒绝, then 允许/同意 at the right edge: 30 high, at least 76 wide, 8 apart.
+    fn layout(dpi: f32, kind: Kind) -> [(Hit, [f32; 4]); 2] {
         let mut m = Canvas::offscreen(1, 1, COLORREF(0));
         let f = m.font_weight((13.0 * dpi).round() as i32, 600);
         let width = |s: &str| (m.text_width(s, f) as f32 / dpi + 28.0).max(76.0);
         let (top, bottom) = (82.0, 112.0);
         let allow_r = WIDTH - PAD;
-        let allow_l = allow_r - width(allow_label());
+        let allow_l = allow_r - width(allow_label(kind));
         let deny_r = allow_l - 8.0;
         let deny_l = deny_r - width(deny_label());
         [(Hit::Deny, [deny_l, top, deny_r, bottom]), (Hit::Allow, [allow_l, top, allow_r, bottom])]
@@ -410,7 +415,7 @@ fn run(mut popup: Popup, hwnd_out: &AtomicIsize, cancelled: &AtomicBool) -> wind
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let at = (sw / 2 - ((SIDE + WIDTH / 2.0) * dpi).round() as i32, sh / 2 - ((TOP + HEIGHT / 2.0) * dpi).round() as i32);
         if let Some(p) = self::popup(hwnd) {
-            p.buttons = Popup::layout(dpi);
+            p.buttons = Popup::layout(dpi, p.kind);
             p.at = at;
             p.size = size;
             p.anim = Some((Anim::Open, Instant::now()));
@@ -618,10 +623,11 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     let mut c = Canvas::offscreen(w, h, look.bg);
     let font = |v: f32| (v * g.k).round() as i32;
     let (title, body, button) = (c.font_weight(font(15.0), 600), c.font(font(13.0), false), c.font(font(13.0), false));
-    let heading = if is_en() {
-        format!("{} wants to control this PC", p.name)
-    } else {
-        format!("{} 请求控制本机", p.name)
+    let heading = match (p.kind, is_en()) {
+        (Kind::Remember, true) => format!("{} wants to remember this PC", p.name),
+        (Kind::Remember, false) => format!("{} 请求互相记住本机", p.name),
+        (_, true) => format!("{} wants to control this PC", p.name),
+        (_, false) => format!("{} 请求控制本机", p.name),
     };
     // 20 from the top; lines 20.25 and 19.5 high, 4 apart.
     c.text(&g.rect([PAD, 20.0, WIDTH - PAD, 40.25]), &heading, title, look.title, false);
@@ -629,6 +635,7 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         Kind::Trusted => tr("信任设备", "Trusted device"),
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),
+        Kind::Remember => tr("同意后仅互相可见，控制仍需确认", "Visible after agreeing; control still asks"),
     };
     let left = if is_en() {
         format!("{what} · Auto-deny in {}s", p.left_s)
@@ -639,7 +646,7 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     for (hit, at) in p.buttons {
         let lit = p.hover == Some(hit) || p.pressed == Some(hit);
         let (([fill, fill_lit, text], edge), label) = match hit {
-            Hit::Allow => (look.allow, allow_label()),
+            Hit::Allow => (look.allow, allow_label(p.kind)),
             Hit::Deny => (look.deny, deny_label()),
         };
         let b = g.rect(at);

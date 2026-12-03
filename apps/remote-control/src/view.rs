@@ -2053,6 +2053,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     let mut first = sh.first_present.lock().unwrap();
                     if first.is_none() {
                         *first = Some(Instant::now());
+                        window::mark_frame_shown();
                         log!("first picture shown");
                     }
                     drop(first);

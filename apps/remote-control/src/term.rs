@@ -1140,6 +1140,7 @@ pub fn open_for_session() {
 /// A terminal window with `remote-control shell` to `id`: Windows Terminal, else a console window.
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     const CREATE_NEW_CONSOLE: u32 = 0x10;
     let exe = crate::install::live_exe()?;
     let id = id.to_string();
@@ -1147,15 +1148,37 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
     // `shell_inner` sets the sanitized `{name} · 终端` title via OSC 0 once connected.
     // A GUI-subsystem child does not receive ConPTY automatically; `cmd /c start /wait /b`
     // hosts the ConPTY and waits while `remote-control shell` attaches to it.
+    // Never inherit the caller's stdio (a viewer window's stdout is piped to the lobby for `@status`).
     let wt = std::process::Command::new("wt.exe")
         .args(["-w", "new", "new-tab", "--title", tr("终端", "Terminal"), "cmd.exe", "/d", "/c", "start", "remote control", "/wait", "/b"])
         .arg(&exe)
         .args(["shell", &id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn();
     if wt.is_ok() {
         return Ok(());
     }
-    std::process::Command::new(&exe).args(["shell", &id]).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+    let conhost = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "start", "remote control", "/wait", "/b"])
+        .arg(&exe)
+        .args(["shell", &id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn();
+    if conhost.is_ok() {
+        return Ok(());
+    }
+    std::process::Command::new(&exe)
+        .args(["shell", &id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()?;
     Ok(())
 }
 
@@ -1165,30 +1188,83 @@ fn clean_title(s: &str) -> String {
 
 /// Ensures an interactive `shell` invocation has a console when launched from a
 /// GUI-subsystem parent (e.g. `CREATE_NEW_CONSOLE` without a parent console).
-/// Preserves redirected/piped stdio so non-interactive callers still get the
-/// `exec` guidance error instead of a stray console window.
+/// Preserves redirected/piped stdio (pipes or files) so non-interactive callers
+/// still get the `exec` guidance error instead of a stray console window.
 fn ensure_console() {
     use windows::Win32::{
-        Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
+        Foundation::GENERIC_READ,
+        Foundation::GENERIC_WRITE,
+        Storage::FileSystem::{
+            CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
+            OPEN_EXISTING,
+        },
         System::Console::{
-            ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, GetConsoleWindow, GetStdHandle,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, CONSOLE_MODE, GetConsoleMode, GetConsoleWindow,
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
         },
     };
+    use windows::core::w;
     unsafe {
         if !GetConsoleWindow().0.is_null() {
             return;
         }
-        let has_stdio = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE].into_iter().any(|kind| {
-            GetStdHandle(kind)
-                .ok()
-                .is_some_and(|h| !h.is_invalid() && !h.0.is_null() && GetFileType(h) != FILE_TYPE_UNKNOWN)
+        // Already attached to a real console (e.g. ConPTY without a visible console HWND).
+        if let Ok(hin) = GetStdHandle(STD_INPUT_HANDLE) {
+            let mut mode = CONSOLE_MODE(0);
+            if GetConsoleMode(hin, &mut mode).is_ok() {
+                return;
+            }
+        }
+        // Only treat actual pipes or files as non-interactive redirection; `Stdio::null()`
+        // opens `NUL` (`FILE_TYPE_CHAR` without console mode) and must still allocate a console.
+        let redirected = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE].into_iter().any(|kind| {
+            GetStdHandle(kind).ok().is_some_and(|h| {
+                !h.is_invalid()
+                    && !h.0.is_null()
+                    && matches!(GetFileType(h), FILE_TYPE_PIPE | FILE_TYPE_DISK)
+            })
         });
-        if has_stdio {
+        if redirected {
             return;
         }
         if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
             let _ = AllocConsole();
+        }
+        // If inherited handles pointed to NUL, rebind stdin/stdout/stderr to the new console.
+        let need_in = GetStdHandle(STD_INPUT_HANDLE).ok().is_none_or(|h| {
+            let mut m = CONSOLE_MODE(0);
+            GetConsoleMode(h, &mut m).is_err()
+        });
+        if need_in
+            && let Ok(cin) = CreateFileW(
+                w!("CONIN$"),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                Default::default(),
+                None,
+            )
+        {
+            let _ = SetStdHandle(STD_INPUT_HANDLE, cin);
+        }
+        let need_out = GetStdHandle(STD_OUTPUT_HANDLE).ok().is_none_or(|h| {
+            let mut m = CONSOLE_MODE(0);
+            GetConsoleMode(h, &mut m).is_err()
+        });
+        if need_out
+            && let Ok(cout) = CreateFileW(
+                w!("CONOUT$"),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                Default::default(),
+                None,
+            )
+        {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, cout);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, cout);
         }
     }
 }

@@ -1062,6 +1062,47 @@ impl Shared {
                     p.ask = Ask::In;
                     log!("{} ({name}) asks to remember each other", from.fmt_short());
                 }
+                let lobby_ui_visible = st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE);
+                if !cfg!(test)
+                    && should_prompt_remember_popup(lobby_ui_visible, st.asking.is_some(), desktop::user_desktop_shown())
+                {
+                    st.asking = Some(name.clone());
+                    let sh = Arc::clone(self);
+                    let req_name = name.clone();
+                    self.rt.spawn(async move {
+                        let mut asking = consent::ask(&req_name, Kind::Remember, ASK_WAIT);
+                        let answer = tokio::select! {
+                            a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+                            _ = tokio::time::sleep(ASK_WAIT + Duration::from_secs(2)) => {
+                                asking.cancel();
+                                Answer::NoAnswer
+                            }
+                        };
+                        log!("headless remember answer for {req_name}: {answer:?}");
+                        {
+                            let mut st = sh.st.lock().unwrap();
+                            if st.asking.as_deref() == Some(req_name.as_str()) {
+                                st.asking = None;
+                            }
+                            let still_pending =
+                                st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
+                            if still_pending {
+                                match answer {
+                                    Answer::Allow => sh.befriend(&mut st, from, true),
+                                    Answer::Deny | Answer::NoAnswer => {
+                                        if let Some(p) = st.peers.get_mut(&from) {
+                                            p.ask = Ask::None;
+                                            p.say_no = true;
+                                        }
+                                        sh.ensure(&mut st, from);
+                                    }
+                                    Answer::Cancelled => {}
+                                }
+                            }
+                        }
+                        sh.changed();
+                    });
+                }
             }
             meet::EVENT_NO => {
                 if let Some(p) = st.peers.get_mut(&from) {
@@ -1878,6 +1919,10 @@ impl Node {
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.remove(i)),
+            "allow-device" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| {
+                self.allow_device(i, f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""))
+            }),
+            "revoke-device" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.revoke_device(i)),
             "auto" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_auto(i, f.get(2) == Some(&"1"))),
             "remember" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remember(i)),
             "agree" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.agree(i)),
@@ -2263,6 +2308,58 @@ impl Node {
     fn remove(&self, id: EndpointId) -> String {
         self.sh.drop_guest(id, "deleted");
         String::new()
+    }
+
+    /// Authorizes `id` to control this computer without confirmation ("My PC"),
+    /// optionally seeding relay URLs / direct addresses parsed from an `rc1…` code.
+    fn allow_device(&self, id: EndpointId, relays_csv: &str, addrs_csv: &str) -> Result<String> {
+        if id == self.sh.me {
+            return Err(anyhow!("cannot allow this device itself"));
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        let d = st.store.add(id);
+        d.auto_accept = true;
+        d.tell = true;
+        for u in relay_urls(relays_csv) {
+            if !d.relays.contains(&u) {
+                d.relays.push(u);
+            }
+        }
+        for a in addrs_csv.split(',').filter_map(|s| s.trim().parse::<SocketAddr>().ok()) {
+            if !d.addrs.contains(&a) {
+                d.addrs.push(a);
+            }
+        }
+        if let Some(p) = st.peers.get_mut(&id) {
+            p.ask = Ask::None;
+            p.say_no = false;
+        }
+        self.sh.save(&mut st);
+        log!("CLI allow: authorized {} as auto-accept (My PC)", id.fmt_short());
+        self.sh.ensure(&mut st, id);
+        Ok(id.fmt_short().to_string())
+    }
+
+    /// Revokes `id` from the device list, disconnecting any active session from it.
+    fn revoke_device(&self, id: EndpointId) -> String {
+        let active_match = {
+            let st = self.sh.st.lock().unwrap();
+            if let Some(h) = st.hosting.as_ref().filter(|h| h.id == id) {
+                h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if active_match {
+            host::close_sessions(net::CLOSE_DISCONNECTED);
+        }
+        let removed = self.sh.drop_guest(id, "revoked");
+        if removed {
+            id.fmt_short().to_string()
+        } else {
+            format!("{} (not listed)", id.fmt_short())
+        }
     }
 
     /// A relay code (`rcr1…`) pasted in the settings: this computer becomes
@@ -3419,6 +3516,12 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
     }
     start_hosting(sh, &mut st, device, &name);
     Ok(name)
+}
+
+/// Whether an incoming `remember` request (`meet::EVENT_ASK`) should pop up a
+/// native desktop consent dialog instead of waiting silently for a closed lobby.
+fn should_prompt_remember_popup(lobby_ui_visible: bool, asking_busy: bool, user_desktop: bool) -> bool {
+    !lobby_ui_visible && !asking_busy && user_desktop
 }
 
 /// An idle hosting slot (`uses == 0`, only keeping `LINGER` alive after an
@@ -5441,5 +5544,57 @@ mod handoff_tests {
             decoy_task.abort();
             decoy2_task.abort();
         });
+    }
+
+    #[test]
+    fn headless_remember_popup_policy() {
+        assert!(should_prompt_remember_popup(false, false, true));
+        assert!(!should_prompt_remember_popup(true, false, true));
+        assert!(!should_prompt_remember_popup(false, true, true));
+        assert!(!should_prompt_remember_popup(false, false, false));
+    }
+
+    #[test]
+    fn allow_and_revoke_device_requests_mutate_store() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rc-allow-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        let mut opts = crate::host::HostArgs::defaults().node_options(false);
+        opts.key = key.clone();
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = SecretKey::from_bytes(&[42u8; 32]).public();
+
+        // Allowing self must fail.
+        let self_id = node.sh.me;
+        assert!(node.request(&format!("allow-device\t{self_id}\t\t")).starts_with("err\t"));
+
+        // Allowing a controller sets auto_accept + tell and stores optional relay/addr hints.
+        let ans = node.request(&format!(
+            "allow-device\t{peer}\thttps://203.0.113.7:7843/\t192.168.1.99:5555"
+        ));
+        assert!(ans.starts_with("ok\t"), "unexpected answer: {ans}");
+        let saved = Store::load(&store::devices_path(&key)).unwrap();
+        let d = saved.get(&peer).expect("peer must be in devices.txt");
+        assert!(d.auto_accept);
+        assert!(d.tell);
+        assert_eq!(d.relays.len(), 1);
+        assert_eq!(d.addrs.len(), 1);
+
+        // Revoking removes it (marks forgotten until peer learns).
+        let rev = node.request(&format!("revoke-device\t{peer}"));
+        assert!(rev.starts_with("ok\t"), "unexpected revoke answer: {rev}");
+        let saved2 = Store::load(&store::devices_path(&key)).unwrap();
+        assert!(saved2.get(&peer).is_none());
+        assert!(saved2.is_forgotten(&peer));
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
