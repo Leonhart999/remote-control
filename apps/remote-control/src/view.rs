@@ -1413,7 +1413,7 @@ fn run_connected(
             })?;
             continue;
         }
-        bail!("{}", refusal(&conn).or(open_err).unwrap_or_else(|| tr("连接失败", "Connection failed").into()));
+        bail!("{}", conn.close_reason().and_then(refusal).or(open_err).unwrap_or_else(|| tr("连接失败", "Connection failed").into()));
     };
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
@@ -1839,9 +1839,9 @@ fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<&'static str> {
 }
 
 /// Why the host closed the connection, in words, if it did.
-fn refusal(conn: &iroh::endpoint::Connection) -> Option<String> {
-    use iroh::endpoint::ConnectionError;
-    Some(match conn.close_reason()? {
+fn refusal(reason: ConnectionError) -> Option<String> {
+    Some(match reason {
+        ConnectionError::LocallyClosed => return None,
         ConnectionError::ApplicationClosed(c) => close_text(c.error_code.into_inner() as u32).to_string(),
         ConnectionError::TimedOut => silent_text().to_string(),
         e => format!("{}{e}", tr("连接断开：", "Disconnected: ")),
@@ -2701,6 +2701,13 @@ mod tests {
             error_code: code.into(),
             reason: Default::default(),
         })
+    }
+
+    #[test]
+    fn local_close_preserves_startup_error_and_peer_close_reports_its_reason() {
+        assert_eq!(refusal(ConnectionError::LocallyClosed), None);
+        assert_eq!(refusal(app_close(net::CLOSE_DENIED)).as_deref(), Some(close_text(net::CLOSE_DENIED)));
+        assert_eq!(refusal(ConnectionError::TimedOut).as_deref(), Some(silent_text()));
     }
 
     #[test]
