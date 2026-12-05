@@ -104,7 +104,7 @@ final class AppModel: ObservableObject {
     private var playingAudio = false
     private let pictureInPicture = PictureInPictureCoordinator()
     @Published private(set) var pictureInPicturePhase: PictureInPicturePhase = .idle
-    @Published private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy()
+    private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy()
     private let volumeCommands = AudioVolumeCommands()
     private var localAudioVolume = LocalAudioVolume()
     @Published private var monitorSwitch = MonitorSwitchGate()
